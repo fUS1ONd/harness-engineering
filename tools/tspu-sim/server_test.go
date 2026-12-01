@@ -111,6 +111,11 @@ func startMockHTTPUpstream(t *testing.T) string {
 
 func startTestProxy(t *testing.T, policy *Policy, origDst netip.AddrPort, upstreamAddr string) (string, *Server) {
 	t.Helper()
+	return startTestProxyWithLimiter(t, policy, origDst, upstreamAddr, nil)
+}
+
+func startTestProxyWithLimiter(t *testing.T, policy *Policy, origDst netip.AddrPort, upstreamAddr string, limiter *TCPPenaltyBox) (string, *Server) {
+	t.Helper()
 	srv := NewServer(ServerConfig{
 		Policy:   policy,
 		Resolver: staticResolver{dst: origDst},
@@ -120,6 +125,7 @@ func startTestProxy(t *testing.T, policy *Policy, origDst netip.AddrPort, upstre
 		},
 		DialTimeout:      3 * time.Second,
 		BlackholeTimeout: 5 * time.Second,
+		RateLimiter:      limiter,
 	})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -683,4 +689,142 @@ func TestWhiteIPStrictSNIHTTPAbsoluteFormAndConflictingHosts(t *testing.T) {
 			t.Fatalf("unexpected HTTP status: %d", resp.StatusCode)
 		}
 	})
+}
+
+func mustTestPenaltyBox(t *testing.T, cfg TCPLimitConfig) *TCPPenaltyBox {
+	t.Helper()
+	box, err := NewTCPPenaltyBox(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewTCPPenaltyBox: %v", err)
+	}
+	return box
+}
+
+func TestServerCountsBlockedTCPAttempts(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	limiter := mustTestPenaltyBox(t, TCPLimitConfig{
+		Cap:         10,
+		ReactionLag: time.Second,
+		Block:       10 * time.Second,
+		Window:      60 * time.Second,
+	})
+	proxyAddr, _ := startTestProxyWithLimiter(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream, limiter)
+
+	for i := 1; i <= 2; i++ {
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		ch := buildClientHelloRecord(t, "a.invalid")
+		if _, err := conn.Write(ch); err != nil {
+			t.Fatalf("write ClientHello: %v", err)
+		}
+		assertBlackholeTimeout(t, conn)
+		_ = conn.Close()
+
+		if got := limiter.Snapshot().Entries; got != i {
+			t.Fatalf("entries after blocked attempt #%d = %d, want %d", i, got, i)
+		}
+	}
+	if snap := limiter.Snapshot(); snap.HardScheduled {
+		t.Fatalf("HARD scheduled below cap: %+v", snap)
+	}
+}
+
+func TestServerDoesNotSpendBudgetOnWhiteIPAllows(t *testing.T) {
+	tlsUpstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	limiter := mustTestPenaltyBox(t, TCPLimitConfig{
+		Cap:         2,
+		ReactionLag: time.Second,
+		Block:       10 * time.Second,
+		Window:      60 * time.Second,
+	})
+	proxyAddr, _ := startTestProxyWithLimiter(t, policy, netip.MustParseAddrPort("87.250.250.242:443"), tlsUpstream, limiter)
+
+	for i := 0; i < 4; i++ {
+		rawConn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: "ya.ru", InsecureSkipVerify: true})
+		_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+		data, err := io.ReadAll(tlsConn)
+		_ = tlsConn.Close()
+		if err != nil {
+			t.Fatalf("TLS read #%d: %v", i, err)
+		}
+		if string(data) != "OK-TLS" {
+			t.Fatalf("TLS read #%d = %q, want OK-TLS", i, string(data))
+		}
+	}
+	snap := limiter.Snapshot()
+	if snap.Entries != 0 || snap.HardScheduled || snap.HardActive {
+		t.Fatalf("white IP allows spent budget: %+v", snap)
+	}
+}
+
+func TestServerHardBlackholesWhiteIPAndResetRestoresIt(t *testing.T) {
+	tlsUpstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	limiter := mustTestPenaltyBox(t, TCPLimitConfig{
+		Cap:         1,
+		ReactionLag: 0,
+		Block:       30 * time.Second,
+		Window:      60 * time.Second,
+	})
+	proxyAddr, _ := startTestProxyWithLimiter(t, policy, netip.MustParseAddrPort("87.250.250.242:443"), tlsUpstream, limiter)
+
+	assertWhiteIPAllowed := func(t *testing.T) {
+		t.Helper()
+		rawConn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		tlsConn := tls.Client(rawConn, &tls.Config{ServerName: "ya.ru", InsecureSkipVerify: true})
+		_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+		data, err := io.ReadAll(tlsConn)
+		_ = tlsConn.Close()
+		if err != nil {
+			t.Fatalf("TLS read: %v", err)
+		}
+		if string(data) != "OK-TLS" {
+			t.Fatalf("got %q, want OK-TLS", string(data))
+		}
+	}
+
+	assertWhiteIPAllowed(t)
+
+	if got := limiter.Evaluate(DecisionBlackhole); got != DecisionBlackhole {
+		t.Fatalf("trigger returned %v", got)
+	}
+	if !limiter.Snapshot().HardActive {
+		t.Fatalf("HARD not active after reaching cap with zero lag")
+	}
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	if _, err := conn.Write(buildClientHelloRecord(t, "ya.ru")); err != nil {
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	assertBlackholeTimeout(t, conn)
+	_ = conn.Close()
+
+	limiter.Reset()
+	assertWhiteIPAllowed(t)
 }

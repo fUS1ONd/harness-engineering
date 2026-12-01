@@ -20,7 +20,19 @@ func main() {
 	iface := flag.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
 	blackholeTimeout := flag.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
 	dialTimeout := flag.Duration("dial-timeout", defaultDialTimeout, "upstream dial timeout")
+	rateLimit := registerRateLimitFlags(flag.CommandLine)
 	flag.Parse()
+
+	rateLimitConfig, err := rateLimit.resolve()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid rate-limit configuration: %v\n", err)
+		os.Exit(2)
+	}
+	rateLimiter, err := NewTCPPenaltyBox(rateLimitConfig.TCP, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tcp penalty-box error: %v\n", err)
+		os.Exit(2)
+	}
 
 	allowIPs, err := ParseAllowIPs(*allowIPsFlag)
 	if err != nil {
@@ -51,13 +63,16 @@ func main() {
 		DialContext:      dialer.DialContext,
 		DialTimeout:      *dialTimeout,
 		BlackholeTimeout: *blackholeTimeout,
+		RateLimiter:      rateLimiter,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("tspu-sim listening on %s (sni-policy=%s, allow-ips=%d, so-mark=0x%x, iface=%q)",
-		ln.Addr(), sniPolicy, len(allowIPs), *soMark, *iface)
+	log.Printf("tspu-sim listening on %s (sni-policy=%s, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s)",
+		ln.Addr(), sniPolicy, len(allowIPs), *soMark, *iface,
+		rateLimitConfig.Preset, rateLimitConfig.TCP.Cap, rateLimitConfig.TCP.ReactionLag,
+		rateLimitConfig.TCP.Block, rateLimitConfig.TCP.Window)
 
 	if err := srv.Serve(ctx, ln); err != nil {
 		log.Fatalf("serve: %v", err)
