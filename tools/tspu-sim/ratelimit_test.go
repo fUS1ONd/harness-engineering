@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -56,6 +57,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			want: RateLimitConfig{
 				Preset: RateLimitPresetMTS,
 				TCP:    TCPLimitConfig{Cap: 1080, ReactionLag: 19 * time.Second, Block: 140 * time.Second, Window: 240 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 1500, Window: 300 * time.Second, QuietRecovery: 30 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
@@ -63,6 +65,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			want: RateLimitConfig{
 				Preset: RateLimitPresetMTS,
 				TCP:    TCPLimitConfig{Cap: 1080, ReactionLag: 19 * time.Second, Block: 140 * time.Second, Window: 240 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 1500, Window: 300 * time.Second, QuietRecovery: 30 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
@@ -70,6 +73,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			want: RateLimitConfig{
 				Preset: RateLimitPresetFast,
 				TCP:    TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
@@ -77,6 +81,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			want: RateLimitConfig{
 				Preset: RateLimitPresetFast,
 				TCP:    TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
@@ -84,12 +89,13 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			want: RateLimitConfig{
 				Preset: RateLimitPresetOff,
 				TCP:    TCPLimitConfig{},
+				ICMP:   ICMPLimitConfig{},
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.preset, func(t *testing.T) {
-			got, err := ResolveRateLimitConfig(tc.preset, TCPLimitOverrides{})
+			got, err := ResolveRateLimitConfig(tc.preset, RateLimitOverrides{})
 			if err != nil {
 				t.Fatalf("ResolveRateLimitConfig(%q): %v", tc.preset, err)
 			}
@@ -100,7 +106,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 	}
 
 	for _, raw := range []string{"", "bogus", "mts2", "mtss"} {
-		if _, err := ResolveRateLimitConfig(raw, TCPLimitOverrides{}); err == nil {
+		if _, err := ResolveRateLimitConfig(raw, RateLimitOverrides{}); err == nil {
 			t.Fatalf("ResolveRateLimitConfig(%q): expected error", raw)
 		}
 	}
@@ -108,7 +114,7 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 
 func TestResolveRateLimitConfigOverrides(t *testing.T) {
 	t.Run("zero value keeps preset", func(t *testing.T) {
-		got, err := ResolveRateLimitConfig("fast", TCPLimitOverrides{})
+		got, err := ResolveRateLimitConfig("fast", RateLimitOverrides{})
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
 		}
@@ -116,14 +122,26 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 		if got.TCP != want {
 			t.Fatalf("got %+v, want %+v", got.TCP, want)
 		}
+		wantICMP := ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
+		if got.ICMP != wantICMP {
+			t.Fatalf("got icmp %+v, want %+v", got.ICMP, wantICMP)
+		}
 	})
 
 	t.Run("all fields overridden", func(t *testing.T) {
-		got, err := ResolveRateLimitConfig("fast", TCPLimitOverrides{
-			Cap:         ptr(1081),
-			ReactionLag: ptr(19 * time.Second),
-			Block:       ptr(140 * time.Second),
-			Window:      ptr(240 * time.Second),
+		got, err := ResolveRateLimitConfig("fast", RateLimitOverrides{
+			TCP: TCPLimitOverrides{
+				Cap:         ptr(1081),
+				ReactionLag: ptr(19 * time.Second),
+				Block:       ptr(140 * time.Second),
+				Window:      ptr(240 * time.Second),
+			},
+			ICMP: ICMPLimitOverrides{
+				Cap:           ptr(9),
+				Window:        ptr(time.Minute),
+				QuietRecovery: ptr(5 * time.Second),
+				MuteDropRate:  ptr(0.5),
+			},
 		})
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
@@ -132,13 +150,17 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 		if got.TCP != want {
 			t.Fatalf("got %+v, want %+v", got.TCP, want)
 		}
+		wantICMP := ICMPLimitConfig{Cap: 9, Window: time.Minute, QuietRecovery: 5 * time.Second, MuteDropRate: 0.5}
+		if got.ICMP != wantICMP {
+			t.Fatalf("got icmp %+v, want %+v", got.ICMP, wantICMP)
+		}
 		if got.Preset != RateLimitPresetFast {
 			t.Fatalf("preset = %q, want %q", got.Preset, RateLimitPresetFast)
 		}
 	})
 
 	t.Run("partial override keeps preset values", func(t *testing.T) {
-		got, err := ResolveRateLimitConfig("mts", TCPLimitOverrides{Window: ptr(300 * time.Second)})
+		got, err := ResolveRateLimitConfig("mts", RateLimitOverrides{TCP: TCPLimitOverrides{Window: ptr(300 * time.Second)}})
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
 		}
@@ -146,10 +168,13 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 		if got.TCP != want {
 			t.Fatalf("got %+v, want %+v", got.TCP, want)
 		}
+		if got.ICMP.Cap != 1500 {
+			t.Fatalf("tcp override leaked into icmp config: %+v", got.ICMP)
+		}
 	})
 
 	t.Run("cap zero disables window and ignores timings", func(t *testing.T) {
-		got, err := ResolveRateLimitConfig("mts", TCPLimitOverrides{Cap: ptr(0)})
+		got, err := ResolveRateLimitConfig("mts", RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(0)}})
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
 		}
@@ -158,12 +183,27 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 		}
 	})
 
+	t.Run("icmp cap zero disables icmp window", func(t *testing.T) {
+		got, err := ResolveRateLimitConfig("mts", RateLimitOverrides{ICMP: ICMPLimitOverrides{Cap: ptr(0)}})
+		if err != nil {
+			t.Fatalf("ResolveRateLimitConfig: %v", err)
+		}
+		if got.ICMP.Cap != 0 || got.ICMP.Enabled() {
+			t.Fatalf("expected disabled ICMP window, got %+v", got.ICMP)
+		}
+		if !got.TCP.Enabled() {
+			t.Fatalf("icmp override leaked into tcp config: %+v", got.TCP)
+		}
+	})
+
 	t.Run("off preset can be re-enabled by full override", func(t *testing.T) {
-		got, err := ResolveRateLimitConfig("off", TCPLimitOverrides{
-			Cap:         ptr(5),
-			ReactionLag: ptr(time.Duration(0)),
-			Block:       ptr(time.Second),
-			Window:      ptr(2 * time.Second),
+		got, err := ResolveRateLimitConfig("off", RateLimitOverrides{
+			TCP: TCPLimitOverrides{
+				Cap:         ptr(5),
+				ReactionLag: ptr(time.Duration(0)),
+				Block:       ptr(time.Second),
+				Window:      ptr(2 * time.Second),
+			},
 		})
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
@@ -176,41 +216,52 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 	t.Run("negative overrides are rejected", func(t *testing.T) {
 		cases := []struct {
 			name string
-			ov   TCPLimitOverrides
+			ov   RateLimitOverrides
 		}{
-			{name: "negative cap", ov: TCPLimitOverrides{Cap: ptr(-1)}},
-			{name: "cap below sentinel", ov: TCPLimitOverrides{Cap: ptr(-2)}},
-			{name: "negative reaction lag", ov: TCPLimitOverrides{ReactionLag: ptr(-5 * time.Second)}},
-			{name: "negative block", ov: TCPLimitOverrides{Block: ptr(-10 * time.Second)}},
-			{name: "negative window", ov: TCPLimitOverrides{Window: ptr(-time.Minute)}},
+			{name: "negative cap", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(-1)}}},
+			{name: "cap below sentinel", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(-2)}}},
+			{name: "negative reaction lag", ov: RateLimitOverrides{TCP: TCPLimitOverrides{ReactionLag: ptr(-5 * time.Second)}}},
+			{name: "negative block", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Block: ptr(-10 * time.Second)}}},
+			{name: "negative window", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Window: ptr(-time.Minute)}}},
+			{name: "negative icmp cap", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{Cap: ptr(-1)}}},
+			{name: "negative icmp window", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{Window: ptr(-time.Minute)}}},
+			{name: "negative icmp quiet recovery", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{QuietRecovery: ptr(-time.Second)}}},
+			{name: "icmp drop rate above one", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{MuteDropRate: ptr(1.01)}}},
+			{name: "negative icmp drop rate", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{MuteDropRate: ptr(-0.1)}}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				if cfg, err := ResolveRateLimitConfig("mts", tc.ov); err == nil {
-					t.Fatalf("expected error, got config %+v", cfg.TCP)
+					t.Fatalf("expected error, got config %+v", cfg)
 				}
 			})
 		}
 	})
 
 	errorCases := []struct {
-		name string
-		ov   TCPLimitOverrides
+		name   string
+		preset string
+		ov     RateLimitOverrides
 	}{
-		{name: "block not set while enabled", ov: TCPLimitOverrides{Cap: ptr(5)}},
-		{name: "zero block while enabled", ov: TCPLimitOverrides{Cap: ptr(5), Block: ptr(time.Duration(0)), Window: ptr(2 * time.Second)}},
-		{name: "zero window while enabled", ov: TCPLimitOverrides{Cap: ptr(5), Block: ptr(time.Second), Window: ptr(time.Duration(0))}},
-		{name: "window shorter than block", ov: TCPLimitOverrides{Cap: ptr(5), Block: ptr(10 * time.Second), Window: ptr(5 * time.Second)}},
+		{name: "block not set while enabled", preset: "off", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(5)}}},
+		{name: "zero block while enabled", preset: "off", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(5), Block: ptr(time.Duration(0)), Window: ptr(2 * time.Second)}}},
+		{name: "zero window while enabled", preset: "off", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(5), Block: ptr(time.Second), Window: ptr(time.Duration(0))}}},
+		{name: "window shorter than block", preset: "off", ov: RateLimitOverrides{TCP: TCPLimitOverrides{Cap: ptr(5), Block: ptr(10 * time.Second), Window: ptr(5 * time.Second)}}},
+		{name: "icmp quiet above window", preset: "mts", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{QuietRecovery: ptr(301 * time.Second)}}},
+		{name: "icmp zero window while enabled", preset: "mts", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{Cap: ptr(5), Window: ptr(time.Duration(0))}}},
+		{name: "icmp zero drop rate while enabled", preset: "mts", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{Cap: ptr(5), MuteDropRate: ptr(0.0)}}},
+		{name: "icmp nan drop rate", preset: "mts", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{MuteDropRate: ptr(math.NaN())}}},
+		{name: "icmp inf drop rate", preset: "mts", ov: RateLimitOverrides{ICMP: ICMPLimitOverrides{MuteDropRate: ptr(math.Inf(1))}}},
 	}
 	for _, tc := range errorCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ResolveRateLimitConfig("off", tc.ov); err == nil {
+			if _, err := ResolveRateLimitConfig(tc.preset, tc.ov); err == nil {
 				t.Fatalf("expected error for overrides %+v", tc.ov)
 			}
 		})
 	}
 
-	if _, err := ResolveRateLimitConfig("fast", TCPLimitOverrides{}); err != nil {
+	if _, err := ResolveRateLimitConfig("fast", RateLimitOverrides{}); err != nil {
 		t.Fatalf("baseline resolve: %v", err)
 	}
 }
@@ -711,5 +762,130 @@ func TestPenaltyBoxConcurrentAccess(t *testing.T) {
 	snap := box.Snapshot()
 	if snap.Entries != 0 || snap.HardScheduled || snap.HardActive || !snap.HardUntil.IsZero() {
 		t.Fatalf("reset left state behind: %+v", snap)
+	}
+}
+
+func TestICMPRateLimitFlags(t *testing.T) {
+	mtsICMP := ICMPLimitConfig{Cap: 1500, Window: 300 * time.Second, QuietRecovery: 30 * time.Second, MuteDropRate: 0.85}
+	fastICMP := ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantICMP ICMPLimitConfig
+		wantErr  bool
+	}{
+		{name: "defaults to mts", args: nil, wantICMP: mtsICMP},
+		{name: "fast preset", args: []string{"--rate-limit", "fast"}, wantICMP: fastICMP},
+		{name: "off preset", args: []string{"--rate-limit", "off"}, wantICMP: ICMPLimitConfig{}},
+		{
+			name:     "point overrides",
+			args:     []string{"--rate-limit", "fast", "--icmp-cap", "9", "--icmp-window", "1m", "--icmp-quiet-recovery", "5s", "--icmp-mute-drop-rate", "0.5"},
+			wantICMP: ICMPLimitConfig{Cap: 9, Window: time.Minute, QuietRecovery: 5 * time.Second, MuteDropRate: 0.5},
+		},
+		{
+			name:     "zero cap disables preset window",
+			args:     []string{"--rate-limit", "mts", "--icmp-cap", "0"},
+			wantICMP: ICMPLimitConfig{Cap: 0, Window: 300 * time.Second, QuietRecovery: 30 * time.Second, MuteDropRate: 0.85},
+		},
+		{
+			name:     "off preset re-enabled through flags",
+			args:     []string{"--rate-limit", "off", "--icmp-cap", "5", "--icmp-window", "1s", "--icmp-quiet-recovery", "0s", "--icmp-mute-drop-rate", "1"},
+			wantICMP: ICMPLimitConfig{Cap: 5, Window: time.Second, QuietRecovery: 0, MuteDropRate: 1},
+		},
+		{name: "negative cap", args: []string{"--icmp-cap", "-1"}, wantErr: true},
+		{name: "negative window", args: []string{"--icmp-window", "-1m"}, wantErr: true},
+		{name: "negative quiet recovery", args: []string{"--icmp-quiet-recovery", "-1s"}, wantErr: true},
+		{name: "drop rate above one", args: []string{"--icmp-mute-drop-rate", "1.5"}, wantErr: true},
+		{name: "negative drop rate", args: []string{"--icmp-mute-drop-rate", "-0.5"}, wantErr: true},
+		{name: "zero drop rate with enabled cap", args: []string{"--rate-limit", "fast", "--icmp-mute-drop-rate", "0"}, wantErr: true},
+		{name: "quiet recovery above window", args: []string{"--rate-limit", "fast", "--icmp-quiet-recovery", "46s"}, wantErr: true},
+		{name: "zero window with enabled cap", args: []string{"--rate-limit", "fast", "--icmp-window", "0s"}, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("tspu-sim", flag.ContinueOnError)
+			rf := registerRateLimitFlags(fs)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("Parse(%v): %v", tc.args, err)
+			}
+			cfg, err := rf.resolve()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got config %+v", cfg.ICMP)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolve(%v): %v", tc.args, err)
+			}
+			if cfg.ICMP != tc.wantICMP {
+				t.Fatalf("resolve(%v) = %+v, want %+v", tc.args, cfg.ICMP, tc.wantICMP)
+			}
+		})
+	}
+
+	t.Run("unset flags keep icmp preset", func(t *testing.T) {
+		fs := flag.NewFlagSet("tspu-sim", flag.ContinueOnError)
+		rf := registerRateLimitFlags(fs)
+		if err := fs.Parse([]string{"--rate-limit", "fast"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		cfg, err := rf.resolve()
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if cfg.ICMP != fastICMP {
+			t.Fatalf("resolve = %+v, want %+v", cfg.ICMP, fastICMP)
+		}
+	})
+}
+
+func TestICMPRuntimeFlags(t *testing.T) {
+	parse := func(t *testing.T, args ...string) (ICMPRuntimeConfig, error) {
+		t.Helper()
+		fs := flag.NewFlagSet("tspu-sim", flag.ContinueOnError)
+		rf := registerRateLimitFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("Parse(%v): %v", args, err)
+		}
+		return rf.icmpRuntime()
+	}
+
+	got, err := parse(t)
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if got.NFLogGroup != 42 || got.MuteChain != "RUMAP_WL_ICMP_MUTE" {
+		t.Fatalf("defaults = %+v", got)
+	}
+
+	got, err = parse(t, "--icmp-nflog-group", "0", "--icmp-mute-chain", "TEST_ICMP")
+	if err != nil {
+		t.Fatalf("explicit values: %v", err)
+	}
+	if got.NFLogGroup != 0 || got.MuteChain != "TEST_ICMP" {
+		t.Fatalf("explicit values = %+v", got)
+	}
+
+	got, err = parse(t, "--icmp-nflog-group", "65535")
+	if err != nil {
+		t.Fatalf("max group: %v", err)
+	}
+	if got.NFLogGroup != 65535 {
+		t.Fatalf("max group = %+v", got)
+	}
+
+	for _, args := range [][]string{
+		{"--icmp-nflog-group", "-1"},
+		{"--icmp-nflog-group", "65536"},
+		{"--icmp-mute-chain", ""},
+		{"--icmp-mute-chain", "bad chain"},
+		{"--icmp-mute-chain", "CHAIN_NAME_THAT_IS_WAY_TOO_LONG"},
+	} {
+		if _, err := parse(t, args...); err == nil {
+			t.Fatalf("expected error for %v", args)
+		}
 	}
 }

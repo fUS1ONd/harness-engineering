@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +34,19 @@ type TCPLimitConfig struct {
 
 func (c TCPLimitConfig) Enabled() bool { return c.Cap > 0 }
 
+type ICMPLimitConfig struct {
+	Cap           int
+	Window        time.Duration
+	QuietRecovery time.Duration
+	MuteDropRate  float64
+}
+
+func (c ICMPLimitConfig) Enabled() bool { return c.Cap > 0 }
+
 type RateLimitConfig struct {
 	Preset RateLimitPreset
 	TCP    TCPLimitConfig
+	ICMP   ICMPLimitConfig
 }
 
 type TCPLimitOverrides struct {
@@ -43,6 +54,23 @@ type TCPLimitOverrides struct {
 	ReactionLag *time.Duration
 	Block       *time.Duration
 	Window      *time.Duration
+}
+
+type ICMPLimitOverrides struct {
+	Cap           *int
+	Window        *time.Duration
+	QuietRecovery *time.Duration
+	MuteDropRate  *float64
+}
+
+type RateLimitOverrides struct {
+	TCP  TCPLimitOverrides
+	ICMP ICMPLimitOverrides
+}
+
+type ICMPRuntimeConfig struct {
+	NFLogGroup int
+	MuteChain  string
 }
 
 func presetTCPLimit(preset RateLimitPreset) TCPLimitConfig {
@@ -62,6 +90,27 @@ func presetTCPLimit(preset RateLimitPreset) TCPLimitConfig {
 			ReactionLag: 19 * time.Second,
 			Block:       140 * time.Second,
 			Window:      240 * time.Second,
+		}
+	}
+}
+
+func presetICMPLimit(preset RateLimitPreset) ICMPLimitConfig {
+	switch preset {
+	case RateLimitPresetFast:
+		return ICMPLimitConfig{
+			Cap:           150,
+			Window:        45 * time.Second,
+			QuietRecovery: 10 * time.Second,
+			MuteDropRate:  0.85,
+		}
+	case RateLimitPresetOff:
+		return ICMPLimitConfig{}
+	default:
+		return ICMPLimitConfig{
+			Cap:           1500,
+			Window:        300 * time.Second,
+			QuietRecovery: 30 * time.Second,
+			MuteDropRate:  0.85,
 		}
 	}
 }
@@ -107,29 +156,93 @@ func validateTCPLimit(c TCPLimitConfig) error {
 	return nil
 }
 
-func ResolveRateLimitConfig(presetRaw string, overrides TCPLimitOverrides) (RateLimitConfig, error) {
+func validateICMPLimit(c ICMPLimitConfig) error {
+	if c.Cap < 0 {
+		return fmt.Errorf("icmp cap must be >= 0, got %d", c.Cap)
+	}
+	if c.Window < 0 {
+		return fmt.Errorf("icmp window must be >= 0, got %s", c.Window)
+	}
+	if c.QuietRecovery < 0 {
+		return fmt.Errorf("icmp quiet recovery must be >= 0, got %s", c.QuietRecovery)
+	}
+	if math.IsNaN(c.MuteDropRate) || math.IsInf(c.MuteDropRate, 0) {
+		return fmt.Errorf("icmp mute drop rate must be a finite number, got %v", c.MuteDropRate)
+	}
+	if c.MuteDropRate < 0 || c.MuteDropRate > 1 {
+		return fmt.Errorf("icmp mute drop rate must be in [0, 1], got %v", c.MuteDropRate)
+	}
+	if c.Cap == 0 {
+		return nil
+	}
+	if c.Window == 0 {
+		return fmt.Errorf("icmp window must be > 0 with icmp cap %d", c.Cap)
+	}
+	if c.QuietRecovery > c.Window {
+		return fmt.Errorf("icmp quiet recovery must be <= icmp window with icmp cap %d, got quiet=%s window=%s", c.Cap, c.QuietRecovery, c.Window)
+	}
+	if c.MuteDropRate <= 0 {
+		return fmt.Errorf("icmp mute drop rate must be > 0 with icmp cap %d, got %v", c.Cap, c.MuteDropRate)
+	}
+	return nil
+}
+
+func validateICMPChainName(name string) error {
+	if name == "" {
+		return fmt.Errorf("icmp mute chain must not be empty")
+	}
+	if len(name) > 28 {
+		return fmt.Errorf("icmp mute chain %q must be at most 28 characters", name)
+	}
+	for _, r := range name {
+		valid := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.'
+		if !valid {
+			return fmt.Errorf("icmp mute chain %q contains invalid character %q", name, r)
+		}
+	}
+	return nil
+}
+
+func ResolveRateLimitConfig(presetRaw string, overrides RateLimitOverrides) (RateLimitConfig, error) {
 	preset, err := ParseRateLimitPreset(presetRaw)
 	if err != nil {
 		return RateLimitConfig{}, err
 	}
 
 	tcp := presetTCPLimit(preset)
-	if overrides.Cap != nil {
-		tcp.Cap = *overrides.Cap
+	if overrides.TCP.Cap != nil {
+		tcp.Cap = *overrides.TCP.Cap
 	}
-	if overrides.ReactionLag != nil {
-		tcp.ReactionLag = *overrides.ReactionLag
+	if overrides.TCP.ReactionLag != nil {
+		tcp.ReactionLag = *overrides.TCP.ReactionLag
 	}
-	if overrides.Block != nil {
-		tcp.Block = *overrides.Block
+	if overrides.TCP.Block != nil {
+		tcp.Block = *overrides.TCP.Block
 	}
-	if overrides.Window != nil {
-		tcp.Window = *overrides.Window
+	if overrides.TCP.Window != nil {
+		tcp.Window = *overrides.TCP.Window
 	}
 	if err := validateTCPLimit(tcp); err != nil {
 		return RateLimitConfig{}, err
 	}
-	return RateLimitConfig{Preset: preset, TCP: tcp}, nil
+
+	icmp := presetICMPLimit(preset)
+	if overrides.ICMP.Cap != nil {
+		icmp.Cap = *overrides.ICMP.Cap
+	}
+	if overrides.ICMP.Window != nil {
+		icmp.Window = *overrides.ICMP.Window
+	}
+	if overrides.ICMP.QuietRecovery != nil {
+		icmp.QuietRecovery = *overrides.ICMP.QuietRecovery
+	}
+	if overrides.ICMP.MuteDropRate != nil {
+		icmp.MuteDropRate = *overrides.ICMP.MuteDropRate
+	}
+	if err := validateICMPLimit(icmp); err != nil {
+		return RateLimitConfig{}, err
+	}
+	return RateLimitConfig{Preset: preset, TCP: tcp, ICMP: icmp}, nil
 }
 
 type rateLimitFlags struct {
@@ -139,6 +252,13 @@ type rateLimitFlags struct {
 	tcpLag    *time.Duration
 	tcpBlock  *time.Duration
 	tcpWindow *time.Duration
+
+	icmpCap           *int
+	icmpWindow        *time.Duration
+	icmpQuietRecovery *time.Duration
+	icmpMuteDropRate  *float64
+	icmpNFLogGroup    *int
+	icmpMuteChain     *string
 }
 
 func registerRateLimitFlags(fs *flag.FlagSet) *rateLimitFlags {
@@ -149,24 +269,50 @@ func registerRateLimitFlags(fs *flag.FlagSet) *rateLimitFlags {
 		tcpLag:    fs.Duration("tcp-lag", 0, "override TCP reaction lag (unset keeps preset)"),
 		tcpBlock:  fs.Duration("tcp-block", 0, "override TCP HARD block duration (unset keeps preset)"),
 		tcpWindow: fs.Duration("tcp-window", 0, "override TCP sliding window (unset keeps preset)"),
+
+		icmpCap:           fs.Int("icmp-cap", 0, "override ICMP unique-IP threshold (unset keeps preset, 0 = disable ICMP window)"),
+		icmpWindow:        fs.Duration("icmp-window", 0, "override ICMP window (unset keeps preset)"),
+		icmpQuietRecovery: fs.Duration("icmp-quiet-recovery", 0, "override ICMP quiet recovery (unset keeps preset)"),
+		icmpMuteDropRate:  fs.Float64("icmp-mute-drop-rate", 0, "override ICMP mute drop probability in [0, 1] (unset keeps preset)"),
+		icmpNFLogGroup:    fs.Int("icmp-nflog-group", 42, "NFLOG group used to observe outgoing ICMP echo requests (0 = disable observer)"),
+		icmpMuteChain:     fs.String("icmp-mute-chain", "RUMAP_WL_ICMP_MUTE", "iptables chain driven by the ICMP mute state"),
 	}
 }
 
 func (f *rateLimitFlags) resolve() (RateLimitConfig, error) {
-	var overrides TCPLimitOverrides
+	var overrides RateLimitOverrides
 	f.fs.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "tcp-cap":
-			overrides.Cap = f.tcpCap
+			overrides.TCP.Cap = f.tcpCap
 		case "tcp-lag":
-			overrides.ReactionLag = f.tcpLag
+			overrides.TCP.ReactionLag = f.tcpLag
 		case "tcp-block":
-			overrides.Block = f.tcpBlock
+			overrides.TCP.Block = f.tcpBlock
 		case "tcp-window":
-			overrides.Window = f.tcpWindow
+			overrides.TCP.Window = f.tcpWindow
+		case "icmp-cap":
+			overrides.ICMP.Cap = f.icmpCap
+		case "icmp-window":
+			overrides.ICMP.Window = f.icmpWindow
+		case "icmp-quiet-recovery":
+			overrides.ICMP.QuietRecovery = f.icmpQuietRecovery
+		case "icmp-mute-drop-rate":
+			overrides.ICMP.MuteDropRate = f.icmpMuteDropRate
 		}
 	})
 	return ResolveRateLimitConfig(*f.preset, overrides)
+}
+
+func (f *rateLimitFlags) icmpRuntime() (ICMPRuntimeConfig, error) {
+	if *f.icmpNFLogGroup < 0 || *f.icmpNFLogGroup > 65535 {
+		return ICMPRuntimeConfig{}, fmt.Errorf("icmp nflog group must be in [0, 65535], got %d", *f.icmpNFLogGroup)
+	}
+	chain := strings.TrimSpace(*f.icmpMuteChain)
+	if err := validateICMPChainName(chain); err != nil {
+		return ICMPRuntimeConfig{}, err
+	}
+	return ICMPRuntimeConfig{NFLogGroup: *f.icmpNFLogGroup, MuteChain: chain}, nil
 }
 
 type TCPPenaltySnapshot struct {
