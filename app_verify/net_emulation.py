@@ -745,18 +745,26 @@ class NetEmulationClient:
     def _ensure_remote_tspu_sim(self, local_bin: Path, local_sha256: str) -> bool:
         if self._read_remote_sha256(TSPU_SIM_REMOTE_BIN) == local_sha256:
             return False
-        self._run_adb(["push", str(local_bin), TSPU_SIM_REMOTE_BIN])
-        self._run_shell(["chmod", "755", TSPU_SIM_REMOTE_BIN])
+        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.tmp"
+        self._run_adb(["push", str(local_bin), remote_tmp])
+        self._run_shell(["chmod", "755", remote_tmp])
+        self._run_shell(["mv", "-f", remote_tmp, TSPU_SIM_REMOTE_BIN])
         return True
 
     def _stop_tspu_sim(self) -> None:
-        pid_res = self._run_shell(["cat", TSPU_SIM_REMOTE_PID], check=False)
-        if pid_res.returncode == 0:
-            raw_pid = pid_res.stdout_text.strip()
-            if raw_pid.isdigit() and int(raw_pid) > 0:
-                self._run_shell(["kill", raw_pid], check=False)
-        self._run_shell(["pkill", "-x", "tspu-sim"], check=False)
-        self._run_shell(["rm", "-f", TSPU_SIM_REMOTE_PID], check=False)
+        pid_file = shlex.quote(TSPU_SIM_REMOTE_PID)
+        stop_script = (
+            "pkill -x tspu-sim 2>/dev/null || true; "
+            "i=0; "
+            "while pgrep -x tspu-sim >/dev/null 2>&1 && [ $i -lt 20 ]; do "
+            "sleep 0.05; i=$((i + 1)); "
+            "done; "
+            "if pgrep -x tspu-sim >/dev/null 2>&1; then "
+            "pkill -9 -x tspu-sim 2>/dev/null || true; "
+            "fi; "
+            f"rm -f {pid_file}"
+        )
+        self._run_shell(["sh", "-c", stop_script], check=False)
 
     def _start_tspu_sim(
         self,
@@ -1062,22 +1070,36 @@ class NetEmulationClient:
             goarch = self._detect_goarch()
             local_bin, local_sha256 = self._ensure_local_tspu_sim_binary(goarch)
             self._ensure_remote_tspu_sim(local_bin, local_sha256)
-            self._start_tspu_sim(
-                allow_ips=allowed_ips(whitelist),
-                cell_interface=cell_interface,
-                sni_policy=normalized_sni_policy,
-                allow_sni=normalized_allow_sni,
-            )
-            # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
-            self._replace_nat_chain(
-                build_nat_rules(
-                    normalized,
-                    port=self.tspu_sim_port,
-                    so_mark=self.tspu_sim_so_mark,
-                ),
-                cell_interface,
-            )
-            self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
+            nat_touched = False
+            try:
+                self._start_tspu_sim(
+                    allow_ips=allowed_ips(whitelist),
+                    cell_interface=cell_interface,
+                    sni_policy=normalized_sni_policy,
+                    allow_sni=normalized_allow_sni,
+                )
+                # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
+                nat_touched = True
+                self._replace_nat_chain(
+                    build_nat_rules(
+                        normalized,
+                        port=self.tspu_sim_port,
+                        so_mark=self.tspu_sim_so_mark,
+                    ),
+                    cell_interface,
+                )
+                self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
+            except Exception:
+                if nat_touched:
+                    try:
+                        self._cleanup_nat_chain()
+                    except Exception:
+                        pass
+                try:
+                    self._stop_tspu_sim()
+                except Exception:
+                    pass
+                raise
         else:
             assert cell_interface is not None
             self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)

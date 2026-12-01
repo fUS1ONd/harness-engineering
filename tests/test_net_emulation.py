@@ -171,7 +171,9 @@ class _FakeAdb:
         self.go_build_calls: list[tuple[list[str], dict[str, str] | None]] = []
         self.push_calls: list[tuple[str, str]] = []
         self.chmod_calls: list[tuple[str, str]] = []
+        self.mv_calls: list[tuple[str, str]] = []
         self.tspu_sim_launches: list[list[str]] = []
+        self.stop_scripts: list[str] = []
         self.killed_pids: list[int] = []
         self.pkill_calls: int = 0
 
@@ -193,6 +195,11 @@ class _FakeAdb:
             return _ok()
         if rest[:1] == ["push"] and len(rest) == 3:
             local_path, remote_path = rest[1], rest[2]
+            if remote_path == TSPU_SIM_REMOTE_BIN and self.tspu_sim_running:
+                return _fail(
+                    f"adb: error: failed to copy '{local_path}' to '{remote_path}': "
+                    "remote couldn't create file: Text file busy"
+                )
             self.push_calls.append((local_path, remote_path))
             self.remote_files[remote_path] = Path(local_path).read_bytes()
             return _ok("1 file pushed.\n")
@@ -223,6 +230,13 @@ class _FakeAdb:
         if remote[:1] == ["chmod"] and len(remote) == 3:
             self.chmod_calls.append((remote[1], remote[2]))
             return _ok()
+        if remote[:2] == ["mv", "-f"] and len(remote) == 4:
+            src, dst = remote[2], remote[3]
+            if src not in self.remote_files:
+                return _fail(f"mv: {src}: No such file or directory")
+            self.mv_calls.append((src, dst))
+            self.remote_files[dst] = self.remote_files.pop(src)
+            return _ok()
         if remote[:1] == ["cat"] and len(remote) == 2:
             if remote[1] == TSPU_SIM_REMOTE_LOG:
                 return _ok(self.tspu_sim_log)
@@ -251,7 +265,7 @@ class _FakeAdb:
             self.tspu_sim_running = False
             return _ok() if was_running else _fail("")
         if remote[:2] == ["sh", "-c"] and len(remote) == 3:
-            return self._handle_launch_script(remote[2])
+            return self._handle_shell_script(remote[2])
         if remote[:2] == ["svc", "wifi"]:
             action = remote[2]
             self.svc_calls.append(action)
@@ -273,7 +287,13 @@ class _FakeAdb:
             out_path.write_bytes(self.built_binary_bytes)
         return _ok()
 
-    def _handle_launch_script(self, script: str) -> CommandResult:
+    def _handle_shell_script(self, script: str) -> CommandResult:
+        if script.startswith("pkill -x tspu-sim"):
+            self.stop_scripts.append(script)
+            self.pkill_calls += 1
+            self.tspu_sim_running = False
+            self.remote_files.pop(TSPU_SIM_REMOTE_PID, None)
+            return _ok()
         prefix = "nohup "
         if not script.startswith(prefix) or " </dev/null" not in script:
             return _fail(f"unexpected sh -c script: {script}")
@@ -669,9 +689,11 @@ class TspuSimDeliveryAndLifecycleTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(build_env["GOOS"], "linux")
         self.assertEqual(build_env["GOARCH"], "amd64")
 
+        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.tmp"
         self.assertEqual(len(fake.push_calls), 1)
-        self.assertEqual(fake.push_calls[0][1], TSPU_SIM_REMOTE_BIN)
-        self.assertEqual(fake.chmod_calls, [("755", TSPU_SIM_REMOTE_BIN)])
+        self.assertEqual(fake.push_calls[0][1], remote_tmp)
+        self.assertEqual(fake.chmod_calls, [("755", remote_tmp)])
+        self.assertEqual(fake.mv_calls, [(remote_tmp, TSPU_SIM_REMOTE_BIN)])
         self.assertTrue(fake.tspu_sim_running)
         self.assertIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
 
@@ -682,8 +704,12 @@ class TspuSimDeliveryAndLifecycleTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(len(fake.go_build_calls), 1)
         self.assertEqual(len(fake.push_calls), 1)
         self.assertEqual(len(fake.chmod_calls), 1)
+        self.assertEqual(len(fake.mv_calls), 1)
         self.assertEqual(len(fake.tspu_sim_launches), 2)
-        self.assertIn(first_pid, fake.killed_pids)
+        self.assertEqual(fake.killed_pids, [])
+        self.assertGreaterEqual(len(fake.stop_scripts), 2)
+        self.assertIn("pgrep -x tspu-sim", fake.stop_scripts[-1])
+        self.assertIn("pkill -9 -x tspu-sim", fake.stop_scripts[-1])
         self.assertNotEqual(fake.tspu_sim_pid, first_pid)
         self.assertIn("--sni-policy", fake.tspu_sim_launches[-1])
         self.assertIn("strict-sni", fake.tspu_sim_launches[-1])
@@ -697,13 +723,55 @@ class TspuSimDeliveryAndLifecycleTests(_ClientTestMixin, unittest.TestCase):
         )
         self._client(fake).apply_profile("soft")
 
+        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.tmp"
         self.assertEqual(len(fake.go_build_calls), 1)
         _, build_env = fake.go_build_calls[0]
         assert build_env is not None
         self.assertEqual(build_env["GOARCH"], "arm64")
         self.assertEqual(len(fake.push_calls), 1)
+        self.assertEqual(fake.push_calls[0][1], remote_tmp)
+        self.assertEqual(fake.chmod_calls, [("755", remote_tmp)])
+        self.assertEqual(fake.mv_calls, [(remote_tmp, TSPU_SIM_REMOTE_BIN)])
         self.assertEqual(fake.remote_files[TSPU_SIM_REMOTE_BIN], b"new-binary-v2")
-        self.assertEqual(fake.chmod_calls, [("755", TSPU_SIM_REMOTE_BIN)])
+
+    def test_soft_updates_binary_atomically_while_tspu_sim_is_running(self) -> None:
+        fake = _FakeAdb(
+            uname_m="x86_64",
+            built_binary_bytes=b"updated-binary-v3",
+            remote_binary_bytes=b"running-binary-v2",
+            tspu_sim_pid=4321,
+        )
+        status = self._client(fake).apply_profile("soft")
+
+        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.tmp"
+        self.assertEqual(status.profile, "soft")
+        self.assertEqual(fake.push_calls[0][1], remote_tmp)
+        self.assertEqual(fake.chmod_calls, [("755", remote_tmp)])
+        self.assertEqual(fake.mv_calls, [(remote_tmp, TSPU_SIM_REMOTE_BIN)])
+        self.assertEqual(fake.remote_files[TSPU_SIM_REMOTE_BIN], b"updated-binary-v3")
+        self.assertTrue(fake.tspu_sim_running)
+        self.assertEqual(fake.killed_pids, [])
+
+    def test_soft_rolls_back_tspu_sim_and_nat_on_iptables_failure(self) -> None:
+        for fail_table in ("nat", "filter"):
+            with self.subTest(fail_table=fail_table):
+                fake = _FakeAdb()
+                orig_iptables = fake._iptables_command
+
+                def fail_apply(argv: list[str], *, table: str = "filter") -> CommandResult:
+                    if table == fail_table and argv[:1] == ["-I"]:
+                        return _fail(f"simulated {fail_table} failure")
+                    return orig_iptables(argv, table=table)
+
+                fake._iptables_command = fail_apply  # type: ignore[method-assign]
+                with self.assertRaisesRegex(StandError, f"simulated {fail_table} failure"):
+                    self._client(fake).apply_profile("soft")
+
+                self.assertFalse(fake.tspu_sim_running)
+                self.assertNotIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
+                self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+                self.assertNotIn(NAT_STAGING_CHAIN, fake.nat_chains)
+                self.assertEqual(fake.nat_output_rules, [])
 
     def test_soft_skips_push_when_remote_sha256_already_matches(self) -> None:
         payload = b"already-installed-binary"
@@ -717,6 +785,7 @@ class TspuSimDeliveryAndLifecycleTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(len(fake.go_build_calls), 1)
         self.assertEqual(fake.push_calls, [])
         self.assertEqual(fake.chmod_calls, [])
+        self.assertEqual(fake.mv_calls, [])
         self.assertTrue(fake.tspu_sim_running)
 
     def test_arch_falls_back_to_ro_product_cpu_abi(self) -> None:
@@ -821,7 +890,8 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
         self.assertEqual(fake.nat_output_rules, [])
         self.assertFalse(fake.tspu_sim_running)
-        self.assertIn(soft_pid, fake.killed_pids)
+        self.assertEqual(fake.killed_pids, [])
+        self.assertGreaterEqual(fake.pkill_calls, 2)
         self.assertNotIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
 
     def test_switching_profiles_never_leaves_cell_traffic_unfiltered(self) -> None:
@@ -929,7 +999,8 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(fake.output_rules, [])
         self.assertEqual(fake.nat_output_rules, [])
         self.assertFalse(fake.tspu_sim_running)
-        self.assertIn(5151, fake.killed_pids)
+        self.assertEqual(fake.killed_pids, [])
+        self.assertGreaterEqual(fake.pkill_calls, 1)
         self.assertNotIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
         self.assertEqual(fake.svc_calls, ["disable"])
         self.assertFalse(status.wifi_enabled)
@@ -1168,7 +1239,8 @@ class ResetTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(fake.output_rules, [])
         self.assertEqual(fake.nat_output_rules, [])
         self.assertFalse(fake.tspu_sim_running)
-        self.assertIn(6161, fake.killed_pids)
+        self.assertEqual(fake.killed_pids, [])
+        self.assertGreaterEqual(fake.pkill_calls, 1)
         self.assertNotIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
         self.assertEqual(fake.svc_calls, ["enable"])
         self.assertTrue(status.wifi_enabled)
