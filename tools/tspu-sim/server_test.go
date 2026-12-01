@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -415,4 +417,270 @@ func TestBlackholeClientCloseCleansUpGoroutine(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("goroutine leak: ActiveConns() = %d, want 0", srv.ActiveConns())
+}
+
+type recordingConn struct {
+	net.Conn
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (r *recordingConn) Read(p []byte) (int, error) {
+	n, err := r.Conn.Read(p)
+	if n > 0 {
+		r.mu.Lock()
+		r.buf.Write(p[:n])
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *recordingConn) Recorded() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]byte(nil), r.buf.Bytes()...)
+}
+
+func TestNonWhiteIPCoalescedRound2NotForwardedToUpstream(t *testing.T) {
+	cert := generateSelfSignedCert(t)
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	recordedCh := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		rc := &recordingConn{Conn: c}
+		defer func() {
+			_ = c.Close()
+			recordedCh <- rc.Recorded()
+		}()
+		tlsConn := tls.Server(rc, tlsCfg)
+		_ = tlsConn.Handshake()
+	}()
+
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	proxyAddr, _ := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), ln.Addr().String())
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	ch := buildClientHelloRecord(t, "")
+	ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+	coalesced := append(append([]byte(nil), ch...), ccs...)
+	if _, err := conn.Write(coalesced); err != nil {
+		t.Fatalf("write coalesced ClientHello+CCS: %v", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		t.Fatalf("expected ServerHello header in round 1, got err: %v", err)
+	}
+	if hdr[0] != 0x16 || hdr[1] != 0x03 {
+		t.Fatalf("expected TLS Handshake record, got %x", hdr)
+	}
+	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+	body := make([]byte, recLen)
+	if _, err := io.ReadFull(conn, body); err != nil {
+		t.Fatalf("read ServerHello body: %v", err)
+	}
+	if len(body) < 1 || body[0] != 0x02 {
+		t.Fatalf("expected ServerHello (0x02), got handshake type 0x%02x", body[0])
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	drain := make([]byte, 8192)
+	for {
+		if _, err := conn.Read(drain); err != nil {
+			break
+		}
+	}
+
+	assertBlackholeTimeout(t, conn)
+	_ = conn.Close()
+
+	select {
+	case got := <-recordedCh:
+		if !bytes.Equal(got, ch) {
+			t.Fatalf("upstream received %d bytes, want exact ClientHello (%d bytes); trailing leaked?", len(got), len(ch))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for upstream to finish")
+	}
+}
+
+func TestWhiteIPCoalescedTrailingForwardedInProxyFull(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	ch := buildClientHelloRecord(t, "ya.ru")
+	trailing := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+	coalesced := append(append([]byte(nil), ch...), trailing...)
+
+	receivedCh := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, len(coalesced))
+		_, _ = io.ReadFull(c, buf)
+		receivedCh <- buf
+	}()
+
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	proxyAddr, _ := startTestProxy(t, policy, netip.MustParseAddrPort("87.250.250.242:443"), ln.Addr().String())
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write(coalesced); err != nil {
+		t.Fatalf("write coalesced: %v", err)
+	}
+
+	select {
+	case got := <-receivedCh:
+		if !bytes.Equal(got, coalesced) {
+			t.Fatalf("upstream received %d bytes, want %d bytes", len(got), len(coalesced))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for upstream bytes")
+	}
+}
+
+func TestNonWhiteIPFragmentedClientHelloAcrossRecords(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	proxyAddr, _ := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+	t.Run("with-sni-blackholes", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		single := buildClientHelloRecord(t, "ya.ru")
+		twoRecs := splitTLSRecordIntoTwo(t, single, len(single[5:])/2)
+		if _, err := conn.Write(twoRecs); err != nil {
+			t.Fatalf("write fragmented ClientHello: %v", err)
+		}
+		assertBlackholeTimeout(t, conn)
+	})
+
+	t.Run("without-sni-passes-round1", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		single := buildClientHelloRecord(t, "")
+		twoRecs := splitTLSRecordIntoTwo(t, single, len(single[5:])/2)
+		if _, err := conn.Write(twoRecs); err != nil {
+			t.Fatalf("write fragmented ClientHello: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			t.Fatalf("expected ServerHello header in round 1, got err: %v", err)
+		}
+		if hdr[0] != 0x16 || hdr[1] != 0x03 {
+			t.Fatalf("expected TLS Handshake record, got %x", hdr)
+		}
+	})
+}
+
+func TestWhiteIPStrictSNIHTTPAbsoluteFormAndConflictingHosts(t *testing.T) {
+	httpUpstream := startMockHTTPUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyStrictSNI, ParseAllowSNI("ya.ru"))
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	httpProxy, _ := startTestProxy(t, policy, netip.MustParseAddrPort("87.250.250.242:80"), httpUpstream)
+
+	t.Run("absolute-form-non-white-blackholes", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", httpProxy, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		req := "GET http://evil.example/path HTTP/1.1\r\nHost: ya.ru\r\nConnection: close\r\n\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("write HTTP: %v", err)
+		}
+		assertBlackholeTimeout(t, conn)
+	})
+
+	t.Run("conflicting-hosts-blackholes", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", httpProxy, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		req := "GET / HTTP/1.1\r\nHost: ya.ru\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("write HTTP: %v", err)
+		}
+		assertBlackholeTimeout(t, conn)
+	})
+
+	t.Run("absolute-form-white-allows", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", httpProxy, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		req := "GET http://ya.ru/path HTTP/1.1\r\nHost: ya.ru\r\nConnection: close\r\n\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("write HTTP: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected HTTP status: %d", resp.StatusCode)
+		}
+	})
 }

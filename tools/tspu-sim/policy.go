@@ -14,7 +14,7 @@ const (
 )
 
 func ParseSNIPolicy(raw string) (SNIPolicy, error) {
-	switch SNIPolicy(strings.TrimSpace(raw)) {
+	switch SNIPolicy(strings.ToLower(strings.TrimSpace(raw))) {
 	case SNIPolicyIPOnly:
 		return SNIPolicyIPOnly, nil
 	case SNIPolicyStrictSNI:
@@ -177,7 +177,5 @@ func (p *Policy) Decide(dstIP netip.Addr, info InspectResult) Decision {
 
 func normalizeDomain(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.TrimPrefix(s, ".")
-	s = strings.TrimSuffix(s, ".")
-	return s
+	return strings.Trim(s, ".")
 }

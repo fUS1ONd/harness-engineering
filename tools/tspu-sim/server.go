@@ -79,6 +79,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 				s.wg.Wait()
 				return nil
 			}
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				s.wg.Wait()
+				return nil
+			case <-timer.C:
+			}
 			continue
 		}
 		s.wg.Add(1)
@@ -103,18 +111,21 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 	stopInit := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
 	})
-	initial, info, err := ReadAndInspectFirstMessage(client)
+	initial, trailing, info, err := ReadAndInspectFirstMessage(client)
 	stopInit()
-	if err != nil && len(initial) == 0 {
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil && len(initial) == 0 && len(trailing) == 0 {
 		return
 	}
 	_ = client.SetReadDeadline(time.Time{})
 
 	switch s.policy.Decide(dst.Addr(), info) {
 	case DecisionAllow:
-		s.proxyFull(ctx, client, dst, initial)
+		s.proxyFull(ctx, client, dst, initial, trailing)
 	case DecisionPassRound1ThenBlackhole:
-		s.proxyRound1ThenBlackhole(ctx, client, dst, initial)
+		s.proxyRound1ThenBlackhole(ctx, client, dst, initial, trailing)
 	default:
 		s.holdBlackhole(ctx, client)
 	}
@@ -126,7 +137,7 @@ func (s *Server) dialUpstream(ctx context.Context, dst netip.AddrPort) (net.Conn
 	return s.dialContext(dialCtx, "tcp", dst.String())
 }
 
-func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrPort, initial []byte) {
+func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte) {
 	upstream, err := s.dialUpstream(ctx, dst)
 	if err != nil {
 		return
@@ -141,6 +152,11 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 
 	if _, err := upstream.Write(initial); err != nil {
 		return
+	}
+	if len(trailing) > 0 {
+		if _, err := upstream.Write(trailing); err != nil {
+			return
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -162,7 +178,7 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 	wg.Wait()
 }
 
-func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, dst netip.AddrPort, initial []byte) {
+func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte) {
 	upstream, err := s.dialUpstream(ctx, dst)
 	if err != nil {
 		return
@@ -183,9 +199,11 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 	// в клиентский сокет не должно уйти ни одного дополнительного байта.
 	var mu sync.Mutex
 	blocked := false
+	hasTrailing := len(trailing) > 0
 	u2cDone := make(chan struct{})
 	go func() {
 		defer close(u2cDone)
+		defer upstream.Close()
 		buf := make([]byte, 32*1024)
 		for {
 			n, rerr := upstream.Read(buf)
@@ -199,6 +217,12 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 				mu.Unlock()
 				if werr != nil {
 					return
+				}
+				// Если клиент уже склеил 2-й раунд в первый TCP-пакет, отдаём ему
+				// ответ 1-го раунда от upstream и закрываем upstream после короткой паузы,
+				// не пересылая trailing в upstream.
+				if hasTrailing {
+					_ = upstream.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 				}
 			}
 			if rerr != nil {

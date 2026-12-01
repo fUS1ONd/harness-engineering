@@ -151,13 +151,42 @@ func TestPolicyDecide(t *testing.T) {
 }
 
 func TestParseSNIPolicyValidation(t *testing.T) {
-	if p, err := ParseSNIPolicy("ip-only"); err != nil || p != SNIPolicyIPOnly {
-		t.Fatalf("ParseSNIPolicy(ip-only) = (%q, %v)", p, err)
+	cases := []struct {
+		raw  string
+		want SNIPolicy
+	}{
+		{"ip-only", SNIPolicyIPOnly},
+		{"IP-ONLY", SNIPolicyIPOnly},
+		{"  Ip-Only \t", SNIPolicyIPOnly},
+		{"strict-sni", SNIPolicyStrictSNI},
+		{"STRICT-SNI", SNIPolicyStrictSNI},
+		{"  Strict-SNI  ", SNIPolicyStrictSNI},
 	}
-	if p, err := ParseSNIPolicy("strict-sni"); err != nil || p != SNIPolicyStrictSNI {
-		t.Fatalf("ParseSNIPolicy(strict-sni) = (%q, %v)", p, err)
+	for _, tc := range cases {
+		if p, err := ParseSNIPolicy(tc.raw); err != nil || p != tc.want {
+			t.Fatalf("ParseSNIPolicy(%q) = (%q, %v), want (%q, nil)", tc.raw, p, err, tc.want)
+		}
 	}
 	if _, err := ParseSNIPolicy("invalid"); err == nil {
 		t.Fatalf("expected error for invalid sni-policy")
+	}
+}
+
+func TestNormalizeDomain(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"Example.COM", "example.com"},
+		{".ya.ru.", "ya.ru"},
+		{"...Ya.Ru...", "ya.ru"},
+		{"  ..sub.VK.COM..  ", "sub.vk.com"},
+		{"...", ""},
+		{"   ", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeDomain(tc.raw); got != tc.want {
+			t.Fatalf("normalizeDomain(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

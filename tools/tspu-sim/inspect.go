@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/url"
 	"strings"
 )
 
@@ -14,8 +15,8 @@ const (
 	tlsExtServerName        = 0x0000
 	tlsNameTypeHostName     = 0x00
 
-	maxTLSRecordLen  = 32768
-	maxHTTPHeaderLen = 16384
+	maxClientHelloRecord = 32768
+	maxHTTPHeaderLen     = 16384
 )
 
 var httpMethods = [][]byte{
@@ -30,87 +31,149 @@ var httpMethods = [][]byte{
 	[]byte("TRACE "),
 }
 
-func ReadAndInspectFirstMessage(r io.Reader) ([]byte, InspectResult, error) {
+func ReadAndInspectFirstMessage(r io.Reader) ([]byte, []byte, InspectResult, error) {
 	buf := make([]byte, 0, 2048)
 	tmp := make([]byte, 2048)
 
-	n, err := r.Read(tmp)
+	n, rerr := r.Read(tmp)
 	if n > 0 {
 		buf = append(buf, tmp[:n]...)
 	}
 	if len(buf) == 0 {
-		return nil, InspectResult{Kind: TrafficUnknown}, err
+		return nil, nil, InspectResult{Kind: TrafficUnknown}, rerr
 	}
 
 	if buf[0] == tlsContentTypeHandshake {
-		for len(buf) < 5 {
-			if err != nil {
-				return buf, InspectResult{Kind: TrafficUnknown}, nil
+		ensure := func(target int) bool {
+			for len(buf) < target {
+				if rerr != nil {
+					return false
+				}
+				need := target - len(buf)
+				if need > len(tmp) {
+					need = len(tmp)
+				}
+				n, rerr = r.Read(tmp[:need])
+				if n > 0 {
+					buf = append(buf, tmp[:n]...)
+				}
+				if n == 0 && rerr == nil {
+					return false
+				}
 			}
-			n, err = r.Read(tmp)
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
-			}
+			return true
 		}
-		if buf[1] != 0x03 {
-			return buf, InspectResult{Kind: TrafficUnknown}, nil
-		}
-		recLen := int(binary.BigEndian.Uint16(buf[3:5]))
-		if recLen == 0 || recLen > maxTLSRecordLen {
-			return buf, InspectResult{Kind: TrafficUnknown}, nil
-		}
-		target := 5 + recLen
-		for len(buf) < target {
-			if err != nil {
-				return buf, InspectResult{Kind: TrafficUnknown}, nil
+
+		var hs []byte
+		offset := 0
+		for {
+			if !ensure(offset + 5) {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
 			}
-			need := target - len(buf)
-			if need > len(tmp) {
-				need = len(tmp)
+			if buf[offset] != tlsContentTypeHandshake || buf[offset+1] != 0x03 {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
 			}
-			n, err = r.Read(tmp[:need])
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
+			recLen := int(binary.BigEndian.Uint16(buf[offset+3 : offset+5]))
+			if recLen == 0 || len(hs)+recLen > maxClientHelloRecord || offset+5+recLen > maxClientHelloRecord {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
 			}
+			recEnd := offset + 5 + recLen
+			if !ensure(recEnd) {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
+			}
+			hs = append(hs, buf[offset+5:recEnd]...)
+			offset = recEnd
+
+			if len(hs) < 4 {
+				continue
+			}
+			if hs[0] != tlsHandshakeClientHello {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
+			}
+			hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if hsLen < 38 || 4+hsLen > maxClientHelloRecord {
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
+			}
+			if len(hs) < 4+hsLen {
+				continue
+			}
+
+			initial := buf[:offset:offset]
+			var trailing []byte
+			if len(buf) > offset {
+				trailing = buf[offset:]
+			}
+			return initial, trailing, parseTLSClientHelloHandshake(hs[:4+hsLen]), nil
 		}
-		return buf, ParseTLSClientHello(buf[:target]), nil
 	}
 
 	if couldBeHTTP(buf) {
 		for len(buf) < maxHTTPHeaderLen {
 			if !couldBeHTTP(buf) {
-				return buf, InspectResult{Kind: TrafficUnknown}, nil
+				return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
 			}
 			if hasHTTPMethod(buf) && hasHTTPHeaderEnd(buf) {
 				break
 			}
-			if err != nil {
+			if rerr != nil {
 				break
 			}
-			n, err = r.Read(tmp)
+			need := maxHTTPHeaderLen - len(buf)
+			if need > len(tmp) {
+				need = len(tmp)
+			}
+			n, rerr = r.Read(tmp[:need])
 			if n > 0 {
 				buf = append(buf, tmp[:n]...)
 			}
+			if n == 0 && rerr == nil {
+				break
+			}
 		}
-		if hasHTTPMethod(buf) {
-			return buf, ParseHTTPHost(buf), nil
+		if hasHTTPMethod(buf) && hasHTTPHeaderEnd(buf) {
+			return buf, nil, ParseHTTPHost(buf), nil
 		}
 	}
 
-	return buf, InspectResult{Kind: TrafficUnknown}, nil
+	return buf, nil, InspectResult{Kind: TrafficUnknown}, nil
 }
 
-func ParseTLSClientHello(record []byte) InspectResult {
-	if len(record) < 5 || record[0] != tlsContentTypeHandshake || record[1] != 0x03 {
-		return InspectResult{Kind: TrafficUnknown}
-	}
-	recLen := int(binary.BigEndian.Uint16(record[3:5]))
-	if recLen < 4 || len(record) < 5+recLen {
-		return InspectResult{Kind: TrafficUnknown}
-	}
+func ParseTLSClientHello(data []byte) InspectResult {
+	var hs []byte
+	offset := 0
+	for offset < len(data) {
+		if len(data)-offset < 5 {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		if data[offset] != tlsContentTypeHandshake || data[offset+1] != 0x03 {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		recLen := int(binary.BigEndian.Uint16(data[offset+3 : offset+5]))
+		if recLen == 0 || len(hs)+recLen > maxClientHelloRecord || offset+5+recLen > len(data) {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		hs = append(hs, data[offset+5:offset+5+recLen]...)
+		offset += 5 + recLen
 
-	hs := record[5 : 5+recLen]
-	if hs[0] != tlsHandshakeClientHello {
+		if len(hs) < 4 {
+			continue
+		}
+		if hs[0] != tlsHandshakeClientHello {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+		if hsLen < 38 || 4+hsLen > maxClientHelloRecord {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		if len(hs) >= 4+hsLen {
+			return parseTLSClientHelloHandshake(hs[:4+hsLen])
+		}
+	}
+	return InspectResult{Kind: TrafficUnknown}
+}
+
+func parseTLSClientHelloHandshake(hs []byte) InspectResult {
+	if len(hs) < 4 || hs[0] != tlsHandshakeClientHello {
 		return InspectResult{Kind: TrafficUnknown}
 	}
 	hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
@@ -221,6 +284,36 @@ func ParseHTTPHost(data []byte) InspectResult {
 	}
 
 	lines := strings.Split(string(headerBlock), "\n")
+	if len(lines) == 0 {
+		return InspectResult{Kind: TrafficUnknown}
+	}
+
+	reqLine := strings.TrimRight(lines[0], "\r")
+	fields := strings.Fields(reqLine)
+	if len(fields) < 2 {
+		return InspectResult{Kind: TrafficUnknown}
+	}
+	method, target := fields[0], fields[1]
+
+	var targetHost string
+	if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Host == "" {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		targetHost = normalizeDomain(u.Hostname())
+		if targetHost == "" {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+	} else if method == "CONNECT" && !strings.HasPrefix(target, "/") {
+		targetHost = extractHTTPHost(target)
+		if targetHost == "" {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+	}
+
+	var headerHost string
+	seenHost := false
 	for i := 1; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		colon := strings.IndexByte(line, ':')
@@ -231,18 +324,40 @@ func ParseHTTPHost(data []byte) InspectResult {
 		if !strings.EqualFold(name, "Host") {
 			continue
 		}
-		val := strings.TrimSpace(line[colon+1:])
-		if host, _, err := net.SplitHostPort(val); err == nil {
-			val = host
-		} else {
-			val = strings.TrimPrefix(strings.TrimSuffix(val, "]"), "[")
+		val := extractHTTPHost(line[colon+1:])
+		if val == "" {
+			return InspectResult{Kind: TrafficUnknown}
 		}
+		if seenHost && val != headerHost {
+			return InspectResult{Kind: TrafficUnknown}
+		}
+		headerHost = val
+		seenHost = true
+	}
+
+	if targetHost != "" {
 		return InspectResult{
 			Kind: TrafficHTTP,
-			Host: normalizeDomain(val),
+			Host: targetHost,
 		}
 	}
-	return InspectResult{Kind: TrafficHTTP}
+	return InspectResult{
+		Kind: TrafficHTTP,
+		Host: headerHost,
+	}
+}
+
+func extractHTTPHost(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(val); err == nil {
+		val = host
+	} else {
+		val = strings.TrimPrefix(strings.TrimSuffix(val, "]"), "[")
+	}
+	return normalizeDomain(val)
 }
 
 func couldBeHTTP(buf []byte) bool {
