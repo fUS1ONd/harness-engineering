@@ -32,7 +32,7 @@
   - `python3 scripts/app-verify.py --json debug reset-state` — сбросить локальную БД, настройки и debug-overlay.
   - `python3 scripts/app-verify.py --json debug dump-diagnostics [--output <local.json>] [--device-output-path <path>]` — read-only дамп диагностики приложения (локальное сохранение на VPS через `--output`; запись в `cacheDir` на устройстве через `--device-output-path`, алиас `--output-path`).
   - Все подкоманды принимают `--device <serial>` и `--package <pkg>` (по умолчанию `ru.rumap.android.debug`).
-- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через `iptables`-цепочки `RUMAP_WL` (`filter`) и `RUMAP_WL_NAT` (`nat`) вместе с Go-перехватчиком `tspu-sim` в фазе `soft` (подробности ниже; архитектура — [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md)).
+- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через `iptables`-цепочки `RUMAP_WL` (`filter`/`OUTPUT`), `RUMAP_WL_IN` (`filter`/`INPUT`) и `RUMAP_WL_NAT` (`nat`) вместе с Go-перехватчиком `tspu-sim` в фазе `soft` (подробности ниже; архитектура — [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md) и [ADR-0003](../docs/adr/0003-tspu-sim-rate-limits.md)).
 - **Реальные VPN-клиенты (`vpn`):** автоматизация установки, импорта подписок, Split Tunneling / Per-App Proxy и управления `tun0` для **Koala Clash** (`com.koala.clash`) и **Happ** (`su.happ.proxyutility`) на KVM-эмуляторе `ssh home` (подробности ниже).
 - **Отчёт и GitHub Issues:** `report` рендерит Markdown/сводку из `run.json`, `issues dedup` сверяет находки с открытыми issue, `issues create` заводит issue только после `--confirm-owner-approval` (см. ниже).
 
@@ -43,8 +43,10 @@
 [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md)) строго на сотовом интерфейсе `$CELL_IF`
 (определяется динамически из `dumpsys connectivity`: `radio0`, `rmnet_data0` и т.п.):
 - В таблице `filter` создаётся цепочка `RUMAP_WL` (`OUTPUT -o $CELL_IF`).
-- В фазе `soft` дополнительно создаётся цепочка `RUMAP_WL_NAT` в таблице `nat` (`OUTPUT -o $CELL_IF -p tcp`)
-  и запускается Go-перехватчик **`tspu-sim`** (`tools/tspu-sim/`).
+- В фазе `soft` дополнительно создаются цепочка `RUMAP_WL_IN` в `filter` (`INPUT -i $CELL_IF`),
+  цепочка `RUMAP_WL_NAT` в таблице `nat` (`OUTPUT -o $CELL_IF -p tcp`) и запускается Go-перехватчик
+  **`tspu-sim`** (`tools/tspu-sim/`), а при срабатывании ICMP-лимита — динамическая цепочка
+  `RUMAP_WL_ICMP_MUTE` в начале `INPUT` (`-I INPUT 1 -i $CELL_IF`).
 - Loopback (`lo`), Wi-Fi (`wlan*`), VPN (`tun*`), DNS (`UDP:53`) и диапазон эмулятора `10.0.2.0/24`
   не затрагиваются; внутри цепочек первыми всегда стоят страховочные `RETURN` для `127.0.0.0/8` и
   `10.0.2.0/24` (а в `RUMAP_WL_NAT` — ещё и исключение собственного трафика перехватчика по `SO_MARK` `0x55`).
@@ -61,8 +63,13 @@
   пакеты с `SO_MARK` `0x55`, а весь остальной `TCP:443` и `TCP:80` на `$CELL_IF` перенаправляет
   (`REDIRECT --to-ports 18443`) в `tspu-sim`. Перехватчик читает исходный адрес через `SO_ORIGINAL_DST`
   и открывает upstream-соединения с `SO_MARK` `0x55` и привязкой к `$CELL_IF` (`SO_BINDTODEVICE`).
-- **`iptables` (`filter`, `RUMAP_WL`):** пропускает страховочные сети и **белые IP**, а `UDP:443` (QUIC)
-  и `ICMP` (`echo-request`) к **не-белым IP** отбрасывает (`DROP`). DNS (`UDP:53`) и остальные порты не ограничиваются.
+- **`iptables` (`filter`, `RUMAP_WL` и `RUMAP_WL_IN`):**
+  - `RUMAP_WL` (`OUTPUT -o $CELL_IF`) пропускает страховочные сети и **белые IP**, отбрасывает `UDP:443` (QUIC)
+    к не-белым IP и отправляет копии исходящих `ICMP echo-request` к не-белым IP в `NFLOG` (`--nflog-group 42`)
+    для учёта уникальных адресов в `tspu-sim`.
+  - `RUMAP_WL_IN` (`INPUT -i $CELL_IF`) пропускает страховочные сети и **белые IP** (`-s <ip> -j RETURN`),
+    а входящие `ICMP echo-reply` от не-белых IP отбрасывает (`DROP`) — это даёт честный тихий таймаут вместо
+    синхронного `EPERM` в `sendto()` на ядре Android. DNS (`UDP:53`) и остальные порты не ограничиваются.
 - **DPI-поведение `tspu-sim`:**
   - `TCP SYN-ACK` на порты `443`/`80` проходит (рукопожатие завершает `tspu-sim`).
   - Для **не-белого IP**:
@@ -77,31 +84,61 @@
       (включая любой SNI или его отсутствие).
     - `strict-sni` — соединение к белому IP проксируется только при совпадении SNI / `Host:` со списком
       `--allow-sni`, иначе применяется **тихий сброс (blackhole)**.
+- **Оконные лимиты TCP и ICMP** (архитектура — [ADR-0003](../docs/adr/0003-tspu-sim-rate-limit-windows.md)):
+  - **TCP penalty-box:** каждая заблокированная попытка (`blackhole` или `pass-round1-then-blackhole`)
+    занимает строку в окне `tcp-window`. При достижении `tcp-cap` через реакционный лаг `tcp-lag`
+    включается временный `HARD` на `tcp-block` (все TCP, включая белые IP, уходят в `blackhole`;
+    суб-пороговый трафик блок не продлевает; счётчик полностью очищается к `tcp-window`).
+  - **ICMP-окно:** считает уникальные не-белые IPv4 в открытом окне `icmp-window` через `NFLOG`.
+    При достижении `icmp-cap` включается динамическая цепочка `RUMAP_WL_ICMP_MUTE` в начале `INPUT`
+    с вероятностным `DROP` (`icmp-mute-drop-rate`, по умолчанию `0.85`) входящих `echo-reply`
+    (включая белые IP), при сохранении TCP в `soft`. Немота снимается по истечении `icmp-window`
+    либо досрочно через `icmp-quiet-recovery` тишины по запрещённым IP.
+
+Пресеты оконных лимитов (`--rate-limit`, в фазе `soft` по умолчанию `mts`):
+
+| Пресет | TCP (`cap` / `lag` / `block` / `window`) | ICMP (`cap` / `window` / `quiet_recovery` / `mute_drop_rate`) | Назначение |
+| --- | --- | --- | --- |
+| `mts` | `1080` / `19s` / `140s` / `240s` | `1500` / `300s` / `30s` / `0.85` | Реалистичный профиль МТС по умолчанию в `soft`. |
+| `fast` | `120` / `3s` / `30s` / `150s` | `120` / `150s` / `10s` / `0.85` | Ускоренный прогон всех 3 фаз автокалибровки (`tcp_cap` → `cooldown` → `icmp_cap`). |
+| `off` | отключено | отключено | Только статическая DPI-фильтрация без оконных лимитов. |
+
+Любой параметр пресета можно переопределить точечными флагами в `net set soft` / `net profile soft`:
+`--tcp-cap <N>`, `--tcp-lag <dur>`, `--tcp-block <dur>`, `--tcp-window <dur>`,
+`--icmp-cap <N>`, `--icmp-window <dur>`, `--icmp-quiet-recovery <dur>`, `--icmp-mute-drop-rate <0..1>`
+(длительности принимают число секунд или Go-duration, например `19` или `19s`).
 
 Профили:
 
 | Профиль | Что делает |
 | --- | --- |
-| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT`, очищает и удаляет обе цепочки и останавливает `tspu-sim` (идемпотентно). |
-| `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (пробой 1-го `ClientHello` без SNI + тихий сброс на 2-м раунде; немедленный blackhole для любых SNI/`Host:` к не-белым IP; политика белых IP `ip-only` или `strict-sni`), а `UDP:443` и `ICMP` к не-белым IP блокируются в `RUMAP_WL`. |
+| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT` и `INPUT -> RUMAP_WL_IN` / `RUMAP_WL_ICMP_MUTE`, очищает и удаляет цепочки и останавливает `tspu-sim` (идемпотентно). |
+| `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (DPI + оконные лимиты `--rate-limit mts|fast|off`), `UDP:443` режется и `ICMP echo-request` логируется в `NFLOG` в `RUMAP_WL`, а входящие `ICMP echo-reply` от не-белых IP режутся в `RUMAP_WL_IN`. |
 | `hard` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443`; `ICMP` (`echo-request`) разрешён только к белому списку + `--allow-ip`, остальной режется. |
 | `down` | Чистый `iptables` (без `tspu-sim`): режет `TCP:443` и `ICMP` (`echo-request`) полностью. |
 
 ```bash
-# Применить профиль soft по умолчанию (политика белых IP ip-only); --allow-ip можно повторять или перечислять через запятую
-python3 scripts/app-verify.py --json net profile soft \
+# Применить профиль soft с пресетом mts по умолчанию (net set — алиас net profile)
+python3 scripts/app-verify.py --json net set soft \
   --allow-ip 1.2.3.4 --allow-ip 5.6.7.8 --wifi off
 
-# Применить профиль soft со строгой проверкой SNI на белых IP (--allow-sni повторяемый или через запятую)
-python3 scripts/app-verify.py --json net profile soft \
+# Применить профиль soft с ускоренным пресетом fast для 3-фазной автокалибровки (с примером переопределения)
+python3 scripts/app-verify.py --json net set soft --rate-limit fast \
+  --tcp-block 25s --wifi off
+
+# Применить профиль soft со строгой проверкой SNI на белых IP и отключёнными окнами
+python3 scripts/app-verify.py --json net profile soft --rate-limit off \
   --sni-policy strict-sni --allow-sni ya.ru,vk.com --wifi off
 
 python3 scripts/app-verify.py --json net profile hard --wifi on --device 127.0.0.1:15565
 
-# Текущий профиль по фактическим правилам filter+nat, состоянию tspu-sim, $CELL_IF, Wi-Fi, сотовой сети и VPN
+# Текущий профиль: правила filter/input/nat, состояние tspu-sim и живые счётчики окон (rate_limits)
 python3 scripts/app-verify.py --json net status
 
-# Гарантированно снять ограничения (filter+nat), остановить tspu-sim и вернуть Wi-Fi
+# Мгновенно сбросить счётчики TCP/ICMP-окон и активные блокировки без перезапуска эмулятора
+python3 scripts/app-verify.py --json net reset-buckets
+
+# Гарантированно снять ограничения (filter+input+nat+ICMP mute), остановить tspu-sim и вернуть Wi-Fi
 python3 scripts/app-verify.py --json net reset
 ```
 
@@ -110,16 +147,21 @@ python3 scripts/app-verify.py --json net reset
 валидируется как IPv4 (некорректный адрес возвращает `StandError`). `--sni-policy ip-only|strict-sni`
 задаёт политику белых IP в фазе `soft` (по умолчанию `ip-only`), `--allow-sni` задаёт список разрешённых
 SNI-доменов для `strict-sni` (повторяемый или через запятую). `--wifi on|off` вызывает
-`svc wifi enable|disable`. При переключении профилей правила `filter` и `nat` подменяются атомарно, а
-при переходе на `off`/`hard`/`down` или `net reset` цепочка `RUMAP_WL_NAT` удаляется и процесс `tspu-sim`
-гарантированно останавливается.
+`svc wifi enable|disable`. При переключении профилей правила `filter`, `input` и `nat` подменяются
+атомарно, а при переходе на `off`/`hard`/`down` или `net reset` цепочки `RUMAP_WL_NAT`, `RUMAP_WL_IN` и
+`RUMAP_WL_ICMP_MUTE` удаляются и процесс `tspu-sim` гарантированно останавливается.
 
 `net status` возвращает в JSON: `profile` (`off`/`soft`/`hard`/`down`/`custom`), `chain` (`RUMAP_WL`),
-`nat_chain` (`RUMAP_WL_NAT`), `allowed_ips`, `cell_if`, `wifi_enabled`, `wifi_connected`,
-`wifi_interface`, `cellular_connected`, `vpn_active`, `vpn_interface`, `rules` (правила `filter`),
-`nat_rules` (правила `nat`) и объект `tspu_sim` (`running`, `pid`, `port`, `sni_policy`, `allow_sni`).
-В текстовом режиме выводятся статус `tspu_sim` (`running (pid=..., port=..., sni_policy=..., allow_sni=...)`
-или `stopped (port=...)`) и раздельные секции `filter_rules (RUMAP_WL)` и `nat_rules (RUMAP_WL_NAT)`.
+`in_chain` (`RUMAP_WL_IN`), `nat_chain` (`RUMAP_WL_NAT`), `allowed_ips`, `cell_if`, `wifi_enabled`,
+`wifi_connected`, `wifi_interface`, `cellular_connected`, `vpn_active`, `vpn_interface`,
+`rules` (правила `RUMAP_WL`), `in_rules` (правила `RUMAP_WL_IN`), `nat_rules` (правила `RUMAP_WL_NAT`),
+объект `tspu_sim` (`running`, `pid`, `port`, `sni_policy`, `allow_sni`, `control_listen`) и блок
+`rate_limits` (живой снимок `GET /status` контрольного интерфейса `tspu-sim`: `preset`, `tcp` и `icmp`
+со счётчиками, флагами `hard_active`/`mute_active`, таймерами и конфигом; `null`, если `tspu-sim` не запущен).
+В текстовом режиме выводятся статус `tspu_sim`, строки `rate_limits.preset` / `rate_limits.tcp` / `rate_limits.icmp`
+и раздельные секции `filter_rules (RUMAP_WL)`, `input_rules (RUMAP_WL_IN)` и `nat_rules (RUMAP_WL_NAT)`.
+Команда `net reset-buckets` вызывает `POST /reset` локального контрольного интерфейса `tspu-sim`
+(`127.0.0.1:18444`), мгновенно обнуляя оба окна и снимая активный временный `HARD` / `ICMP`-немоту.
 
 ## Реальные VPN-клиенты (`vpn`: Koala Clash и Happ)
 

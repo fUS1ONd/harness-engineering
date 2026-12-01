@@ -24,13 +24,17 @@ from .issues import (
 )
 from .net_emulation import (
     CHAIN_NAME,
+    DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_SNI_POLICY,
+    IN_CHAIN_NAME,
     NAT_CHAIN_NAME,
     PROFILES,
+    RATE_LIMIT_PRESETS,
     SNI_POLICIES,
     WIFI_ACTIONS,
     NetEmulationClient,
     NetStatus,
+    RateLimitOptions,
 )
 from .report import load_verification_report, render_chat_summary, render_markdown_report
 from .vpn_clients import SUBSCRIPTION_URL_ENV, VPN_CLIENTS, VpnClientsManager
@@ -213,7 +217,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     net_sub = p_net.add_subparsers(dest="net_command", required=True)
 
-    p_net_profile = net_sub.add_parser("profile", help="Применить профиль БС к сотовому интерфейсу")
+    p_net_profile = net_sub.add_parser(
+        "profile",
+        aliases=["set"],
+        help="Применить профиль БС к сотовому интерфейсу",
+    )
     p_net_profile.add_argument("profile", choices=PROFILES, help="Профиль: off, soft, hard или down")
     p_net_profile.add_argument(
         "--allow-ip",
@@ -250,6 +258,48 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Включить (on) или выключить (off) Wi-Fi",
     )
+    p_net_profile.add_argument(
+        "--rate-limit",
+        choices=RATE_LIMIT_PRESETS,
+        default=None,
+        dest="rate_limit",
+        metavar="PRESET",
+        help=(
+            "Пресет оконных лимитов для профиля soft "
+            f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--tcp-cap", type=int, default=None, help="Порог TCP penalty-box (0 отключает окно)"
+    )
+    p_net_profile.add_argument(
+        "--tcp-lag", default=None, metavar="DURATION", help="Реакционный лаг TCP (секунды или 19s)"
+    )
+    p_net_profile.add_argument(
+        "--tcp-block", default=None, metavar="DURATION", help="Длительность HARD-блока TCP (секунды или 140s)"
+    )
+    p_net_profile.add_argument(
+        "--tcp-window", default=None, metavar="DURATION", help="Окно TCP penalty-box (секунды или 240s)"
+    )
+    p_net_profile.add_argument(
+        "--icmp-cap", type=int, default=None, help="Порог уникальных IP ICMP-окна (0 отключает окно)"
+    )
+    p_net_profile.add_argument(
+        "--icmp-window", default=None, metavar="DURATION", help="Окно ICMP (секунды или 300s)"
+    )
+    p_net_profile.add_argument(
+        "--icmp-quiet-recovery",
+        default=None,
+        metavar="DURATION",
+        help="Снятие ICMP-немоты после тишины (секунды или 30s)",
+    )
+    p_net_profile.add_argument(
+        "--icmp-mute-drop-rate",
+        type=float,
+        default=None,
+        metavar="RATE",
+        help="Вероятность DROP в ICMP-немоте в диапазоне [0, 1]",
+    )
     _add_net_common_args(p_net_profile)
 
     p_net_status = net_sub.add_parser("status", help="Показать текущий профиль БС, Wi-Fi, сотовую сеть и VPN")
@@ -257,6 +307,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_net_reset = net_sub.add_parser("reset", help="Снять ограничения БС и вернуть Wi-Fi в исходное состояние")
     _add_net_common_args(p_net_reset)
+
+    p_net_reset_buckets = net_sub.add_parser(
+        "reset-buckets",
+        help="Сбросить окна TCP/ICMP tspu-sim и снять активные блокировки",
+    )
+    _add_net_common_args(p_net_reset_buckets)
 
     p_vpn = sub.add_parser(
         "vpn",
@@ -678,6 +734,28 @@ def _run_debug_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int
         return 1
 
 
+def _render_rate_limits_lines(rate_limits: dict[str, Any]) -> list[str]:
+    tcp = rate_limits.get("tcp") or {}
+    icmp = rate_limits.get("icmp") or {}
+    hard_until = tcp.get("hard_until") or "-"
+    mute_until = icmp.get("mute_until") or "-"
+    return [
+        f"rate_limits.preset: {rate_limits.get('preset')}",
+        (
+            "rate_limits.tcp: "
+            f"count={tcp.get('count')}/{tcp.get('cap')} "
+            f"hard_active={str(bool(tcp.get('hard_active'))).lower()} "
+            f"hard_until={hard_until}"
+        ),
+        (
+            "rate_limits.icmp: "
+            f"unique_count={icmp.get('unique_count')}/{icmp.get('cap')} "
+            f"mute_active={str(bool(icmp.get('mute_active'))).lower()} "
+            f"mute_until={mute_until}"
+        ),
+    ]
+
+
 def _render_net_status_text(status: NetStatus) -> str:
     sim = status.tspu_sim
     if sim.running:
@@ -700,9 +778,14 @@ def _render_net_status_text(status: NetStatus) -> str:
         f"vpn_interface: {status.vpn_interface}",
         f"allowed_ips: {json.dumps(list(status.allowed_ips), ensure_ascii=False)}",
         f"tspu_sim: {sim_line}",
-        f"filter_rules ({CHAIN_NAME}): {len(status.rules)}",
     ]
+    if status.rate_limits is not None:
+        lines.extend(_render_rate_limits_lines(status.rate_limits))
+    lines.append(f"filter_rules ({CHAIN_NAME}): {len(status.rules)}")
     for rule in status.rules:
+        lines.append(f"  {rule}")
+    lines.append(f"input_rules ({IN_CHAIN_NAME}): {len(status.in_rules)}")
+    for rule in status.in_rules:
         lines.append(f"  {rule}")
     lines.append(f"nat_rules ({NAT_CHAIN_NAME}): {len(status.nat_rules)}")
     for rule in status.nat_rules:
@@ -722,13 +805,33 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
             adb_bin=args.adb_bin,
             timeout_s=args.adb_timeout,
         )
-        if args.net_command == "profile":
+        if args.net_command == "reset-buckets":
+            rate_limits = client.reset_buckets()
+            if args.as_json:
+                _emit({"ok": True, "rate_limits": rate_limits}, as_json=True, stream=out)
+            else:
+                out.write("\n".join(_render_rate_limits_lines(rate_limits)) + "\n")
+            return 0
+
+        if args.net_command in ("profile", "set"):
+            rate_options = RateLimitOptions(
+                preset=getattr(args, "rate_limit", None) or DEFAULT_RATE_LIMIT_PRESET,
+                tcp_cap=getattr(args, "tcp_cap", None),
+                tcp_lag=getattr(args, "tcp_lag", None),
+                tcp_block=getattr(args, "tcp_block", None),
+                tcp_window=getattr(args, "tcp_window", None),
+                icmp_cap=getattr(args, "icmp_cap", None),
+                icmp_window=getattr(args, "icmp_window", None),
+                icmp_quiet_recovery=getattr(args, "icmp_quiet_recovery", None),
+                icmp_mute_drop_rate=getattr(args, "icmp_mute_drop_rate", None),
+            )
             status = client.apply_profile(
                 args.profile,
                 allow_ips=args.allow_ip,
                 wifi=args.wifi,
                 sni_policy=args.sni_policy,
                 allow_sni=args.allow_sni,
+                rate_limit=rate_options,
             )
         elif args.net_command == "status":
             status = client.status()

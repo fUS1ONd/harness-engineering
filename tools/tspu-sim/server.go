@@ -26,6 +26,7 @@ type ServerConfig struct {
 	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	DialTimeout      time.Duration
 	BlackholeTimeout time.Duration
+	RateLimiter      *TCPPenaltyBox
 }
 
 type Server struct {
@@ -34,6 +35,7 @@ type Server struct {
 	dialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTimeout      time.Duration
 	blackholeTimeout time.Duration
+	rateLimiter      *TCPPenaltyBox
 
 	activeConns atomic.Int64
 	wg          sync.WaitGroup
@@ -59,6 +61,7 @@ func NewServer(cfg ServerConfig) *Server {
 		dialContext:      dialFn,
 		dialTimeout:      dialTimeout,
 		blackholeTimeout: blackholeTimeout,
+		rateLimiter:      cfg.RateLimiter,
 	}
 }
 
@@ -121,7 +124,11 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 	}
 	_ = client.SetReadDeadline(time.Time{})
 
-	switch s.policy.Decide(dst.Addr(), info) {
+	decision := s.policy.Decide(dst.Addr(), info)
+	if s.rateLimiter != nil {
+		decision = s.rateLimiter.Evaluate(decision)
+	}
+	switch decision {
 	case DecisionAllow:
 		s.proxyFull(ctx, client, dst, initial, trailing)
 	case DecisionPassRound1ThenBlackhole:

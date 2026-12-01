@@ -701,7 +701,16 @@ class CliTests(unittest.TestCase):
                     b"-A RUMAP_WL -d 10.0.2.0/24 -j RETURN\n"
                     b"-A RUMAP_WL -d 77.88.55.242/32 -j RETURN\n"
                     b"-A RUMAP_WL -p udp -m udp --dport 443 -j DROP\n"
-                    b"-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP\n",
+                    b"-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42\n",
+                )
+            if cmd == "iptables -w 5 -S RUMAP_WL_IN":
+                return CommandResult(
+                    0,
+                    b"-N RUMAP_WL_IN\n"
+                    b"-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP\n",
                 )
             if cmd == "iptables -w 5 -t nat -S RUMAP_WL_NAT":
                 return CommandResult(
@@ -713,10 +722,16 @@ class CliTests(unittest.TestCase):
                     b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 18443\n"
                     b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 18443\n",
                 )
-            if cmd in ("iptables -w 5 -S RUMAP_WL_NEXT", "iptables -w 5 -t nat -S RUMAP_WL_NAT_NEXT"):
+            if cmd in (
+                "iptables -w 5 -S RUMAP_WL_NEXT",
+                "iptables -w 5 -S RUMAP_WL_IN_NEXT",
+                "iptables -w 5 -t nat -S RUMAP_WL_NAT_NEXT",
+            ):
                 return CommandResult(1, stderr=b"iptables: No chain/target/match by that name.\n")
             if cmd == "iptables -w 5 -S OUTPUT":
                 return CommandResult(0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -j RUMAP_WL\n")
+            if cmd == "iptables -w 5 -S INPUT":
+                return CommandResult(0, b"-P INPUT ACCEPT\n-A INPUT -i rmnet_data0 -j RUMAP_WL_IN\n")
             if cmd == "iptables -w 5 -t nat -S OUTPUT":
                 return CommandResult(
                     0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -p tcp -j RUMAP_WL_NAT\n"
@@ -729,6 +744,48 @@ class CliTests(unittest.TestCase):
                 )
             if cmd == "settings get global wifi_on":
                 return CommandResult(0, b"0\n")
+            if cmd == (
+                "/data/local/tmp/tspu-sim --control-cmd status "
+                "--control-listen 127.0.0.1:18444"
+            ):
+                return CommandResult(
+                    0,
+                    json.dumps(
+                        {
+                            "preset": "mts",
+                            "tcp": {
+                                "enabled": True,
+                                "count": 0,
+                                "cap": 1080,
+                                "hard_active": False,
+                                "hard_scheduled": False,
+                                "hard_start": None,
+                                "hard_until": None,
+                                "config": {
+                                    "cap": 1080,
+                                    "reaction_lag_sec": 19,
+                                    "block_sec": 140,
+                                    "window_sec": 240,
+                                },
+                            },
+                            "icmp": {
+                                "enabled": True,
+                                "unique_count": 0,
+                                "cap": 1500,
+                                "mute_active": False,
+                                "mute_until": None,
+                                "window_start": None,
+                                "last_forbidden_at": None,
+                                "config": {
+                                    "cap": 1500,
+                                    "window_sec": 300,
+                                    "quiet_recovery_sec": 30,
+                                    "mute_drop_rate": 0.85,
+                                },
+                            },
+                        }
+                    ).encode(),
+                )
             if cmd == "pgrep -x tspu-sim":
                 return CommandResult(0, b"9100\n")
             if cmd == shlex.join(["sh", "-c", "tr '\\0' '\\n' < /proc/9100/cmdline"]):
@@ -770,6 +827,7 @@ class CliTests(unittest.TestCase):
                     "port": 18443,
                     "sni_policy": "strict-sni",
                     "allow_sni": ["ya.ru", "vk.com"],
+                    "control_listen": "127.0.0.1:18444",
                 },
             )
 
