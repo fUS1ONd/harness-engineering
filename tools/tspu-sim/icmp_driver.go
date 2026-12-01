@@ -1,16 +1,29 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	icmpMuteSafetyLoopback = "127.0.0.0/8"
 	icmpMuteSafetyEmulator = "10.0.2.0/24"
+
+	iptablesTimeout = 10 * time.Second
+)
+
+const (
+	iptablesMsgNoSuchChain    = "no chain/target/match by that name"
+	iptablesMsgBadRule        = "bad rule"
+	iptablesMsgNoMatchingRule = "does a matching rule exist"
+	iptablesMsgChainExists    = "chain already exists"
 )
 
 type commandRunner func(name string, args ...string) error
@@ -58,6 +71,11 @@ func (d *IptablesICMPDriver) EnableMute(dropRate float64) error {
 	if err := d.iptablesLocked("-F", d.chain); err != nil {
 		return fmt.Errorf("flush icmp mute chain %s: %w", d.chain, err)
 	}
+	// Jump ставится до DROP-правила: сбой на любом шаге ниже не оставит
+	// активного DROP в ядре при выключенной немоте.
+	if err := d.ensureJumpLocked(); err != nil {
+		return err
+	}
 	for _, prefix := range []string{icmpMuteSafetyLoopback, icmpMuteSafetyEmulator} {
 		if err := d.iptablesLocked("-A", d.chain, "-d", prefix, "-j", "RETURN"); err != nil {
 			return fmt.Errorf("add icmp mute safety rule for %s: %w", prefix, err)
@@ -66,17 +84,17 @@ func (d *IptablesICMPDriver) EnableMute(dropRate float64) error {
 	if err := d.iptablesLocked(append([]string{"-A", d.chain}, d.dropRuleLocked(dropRate)...)...); err != nil {
 		return fmt.Errorf("add icmp mute drop rule: %w", err)
 	}
-	return d.ensureJumpLocked()
+	return nil
 }
 
 func (d *IptablesICMPDriver) DisableMute() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if !d.chainExistsLocked() {
-		return nil
-	}
 	if err := d.iptablesLocked("-F", d.chain); err != nil {
+		if isNoSuchChainErr(err) {
+			return nil
+		}
 		return fmt.Errorf("flush icmp mute chain %s: %w", d.chain, err)
 	}
 	return nil
@@ -89,21 +107,25 @@ func (d *IptablesICMPDriver) Cleanup() error {
 	var firstErr error
 	jump := d.jumpArgsLocked()
 	for i := 0; i < 32; i++ {
-		if err := d.iptablesLocked(append([]string{"-C", "OUTPUT"}, jump...)...); err != nil {
+		checkErr := d.iptablesLocked(append([]string{"-C", "OUTPUT"}, jump...)...)
+		if checkErr != nil {
+			if !isRuleMissingErr(checkErr) && firstErr == nil {
+				firstErr = fmt.Errorf("check icmp mute jump: %w", checkErr)
+			}
 			break
 		}
 		if err := d.iptablesLocked(append([]string{"-D", "OUTPUT"}, jump...)...); err != nil {
-			firstErr = fmt.Errorf("remove icmp mute jump: %w", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove icmp mute jump: %w", err)
+			}
 			break
 		}
 	}
-	if d.chainExistsLocked() {
-		if err := d.iptablesLocked("-F", d.chain); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("flush icmp mute chain %s: %w", d.chain, err)
-		}
-		if err := d.iptablesLocked("-X", d.chain); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("delete icmp mute chain %s: %w", d.chain, err)
-		}
+	if err := d.iptablesLocked("-F", d.chain); err != nil && !isNoSuchChainErr(err) && firstErr == nil {
+		firstErr = fmt.Errorf("flush icmp mute chain %s: %w", d.chain, err)
+	}
+	if err := d.iptablesLocked("-X", d.chain); err != nil && !isNoSuchChainErr(err) && firstErr == nil {
+		firstErr = fmt.Errorf("delete icmp mute chain %s: %w", d.chain, err)
 	}
 	return firstErr
 }
@@ -113,14 +135,10 @@ func (d *IptablesICMPDriver) ensureChainLocked() error {
 	if createErr == nil {
 		return nil
 	}
-	if d.chainExistsLocked() {
+	if isChainExistsErr(createErr) {
 		return nil
 	}
 	return fmt.Errorf("create icmp mute chain %s: %w", d.chain, createErr)
-}
-
-func (d *IptablesICMPDriver) chainExistsLocked() bool {
-	return d.iptablesLocked("-L", d.chain) == nil
 }
 
 func (d *IptablesICMPDriver) ensureJumpLocked() error {
@@ -149,7 +167,7 @@ func (d *IptablesICMPDriver) dropRuleLocked(dropRate float64) []string {
 	return append(rule,
 		"-m", "statistic",
 		"--mode", "random",
-		"--probability", fmt.Sprintf("%.4f", dropRate),
+		"--probability", strconv.FormatFloat(dropRate, 'f', -1, 64),
 		"-j", "DROP",
 	)
 }
@@ -161,8 +179,38 @@ func (d *IptablesICMPDriver) iptablesLocked(args ...string) error {
 	return d.runCmd("iptables", full...)
 }
 
+func iptablesErrContains(err error, needles ...string) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, needle := range needles {
+		if strings.Contains(message, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoSuchChainErr(err error) bool {
+	return iptablesErrContains(err, iptablesMsgNoSuchChain)
+}
+
+func isRuleMissingErr(err error) bool {
+	return iptablesErrContains(err, iptablesMsgBadRule, iptablesMsgNoMatchingRule, iptablesMsgNoSuchChain)
+}
+
+func isChainExistsErr(err error) bool {
+	return iptablesErrContains(err, iptablesMsgChainExists)
+}
+
 func execIptablesCommand(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), iptablesTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return nil
 	}

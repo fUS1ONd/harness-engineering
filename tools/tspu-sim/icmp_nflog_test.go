@@ -119,9 +119,15 @@ func TestExtractICMPEchoDstIP(t *testing.T) {
 			packet: buildIPv4Packet(1, 8, "198.51.100.7", nil),
 			ok:     false,
 		},
+		{
+			name:   "non-first fragment is not tracked",
+			packet: buildIPv4Packet(1, 8, "198.51.100.7", nil),
+			ok:     false,
+		},
 	}
 	cases[6].packet[0] = 0x44
 	binary.BigEndian.PutUint16(cases[8].packet[2:4], 26)
+	binary.BigEndian.PutUint16(cases[9].packet[6:8], 185)
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,8 +278,8 @@ func TestNFLOGConfigMessages(t *testing.T) {
 	mode := buildNFLOGConfigModeMessage(7, 42, nflogCopyRange)
 	attrs = decodeNFNLAttrs(t, mode)
 	cfgMode := attrs[nfulnlAttrCfgMode]
-	if len(cfgMode) != 8 {
-		t.Fatalf("mode attribute length = %d, want 8", len(cfgMode))
+	if len(cfgMode) != 6 {
+		t.Fatalf("mode attribute length = %d, want 6", len(cfgMode))
 	}
 	if copyRange := binary.BigEndian.Uint32(cfgMode[0:4]); copyRange != nflogCopyRange {
 		t.Fatalf("copy range = %d, want %d", copyRange, nflogCopyRange)

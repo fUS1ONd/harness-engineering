@@ -127,6 +127,9 @@ func ExtractICMPEchoDstIP(packet []byte) (netip.Addr, bool) {
 	if ihl < 20 || len(packet) < ihl {
 		return netip.Addr{}, false
 	}
+	if binary.BigEndian.Uint16(packet[6:8])&0x1fff != 0 {
+		return netip.Addr{}, false
+	}
 	if packet[9] != 1 {
 		return netip.Addr{}, false
 	}
@@ -146,7 +149,8 @@ func buildNFLOGConfigCmdMessage(seq uint32, family uint8, resID uint16, cmd uint
 }
 
 func buildNFLOGConfigModeMessage(seq uint32, group uint16, copyRange uint32) []byte {
-	payload := make([]byte, 8)
+	// struct nfulnl_msg_config_mode: __be32 copy_range; __u8 copy_mode; __u8 _pad.
+	payload := make([]byte, 6)
 	binary.BigEndian.PutUint32(payload[0:4], copyRange)
 	payload[4] = nfulnlCopyPacket
 	attrs := appendNFNLAttr(nil, nfulnlAttrCfgMode, payload)

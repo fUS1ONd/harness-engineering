@@ -15,7 +15,7 @@ import (
 const (
 	solNetlink = 270
 
-	nflogCopyRange    = 64
+	nflogCopyRange    = 128
 	nflogReadTimeout  = 500 * time.Millisecond
 	nflogAckTimeout   = 2 * time.Second
 	nflogReadBuffer   = 1 << 16
@@ -23,7 +23,7 @@ const (
 )
 
 type NFLOGListener struct {
-	fd         int
+	fd         atomic.Int32
 	group      int
 	onPacket   func(netip.Addr)
 	packetSeen atomic.Uint64
@@ -62,7 +62,8 @@ func OpenNFLOG(group int, onPacket func(netip.Addr)) (*NFLOGListener, error) {
 		return fail(fmt.Errorf("disable nflog enobufs: %w", err))
 	}
 
-	listener := &NFLOGListener{fd: fd, group: group, onPacket: onPacket}
+	listener := &NFLOGListener{group: group, onPacket: onPacket}
+	listener.fd.Store(int32(fd))
 	if err := listener.configure(); err != nil {
 		return fail(err)
 	}
@@ -81,7 +82,11 @@ func (l *NFLOGListener) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		n, _, err := syscall.Recvfrom(l.fd, buf, 0)
+		fd := int(l.fd.Load())
+		if fd < 0 {
+			return nil
+		}
+		n, _, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -106,11 +111,11 @@ func (l *NFLOGListener) Run(ctx context.Context) error {
 }
 
 func (l *NFLOGListener) Close() error {
-	if l.fd < 0 {
+	fd := l.fd.Swap(-1)
+	if fd < 0 {
 		return nil
 	}
-	err := syscall.Close(l.fd)
-	l.fd = -1
+	err := syscall.Close(int(fd))
 	if errors.Is(err, syscall.EBADF) {
 		return nil
 	}
@@ -118,6 +123,11 @@ func (l *NFLOGListener) Close() error {
 }
 
 func (l *NFLOGListener) configure() error {
+	fd := int(l.fd.Load())
+	if fd < 0 {
+		return fmt.Errorf("configure nflog (group %d): socket already closed", l.group)
+	}
+
 	type step struct {
 		name string
 		msg  []byte
@@ -142,24 +152,24 @@ func (l *NFLOGListener) configure() error {
 		}),
 	}
 	for _, step := range steps {
-		if err := syscall.Sendto(l.fd, step.msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
+		if err := syscall.Sendto(fd, step.msg, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK}); err != nil {
 			return fmt.Errorf("configure nflog (%s, group %d): %w", step.name, l.group, err)
 		}
-		if err := l.waitAck(step.seq); err != nil {
+		if err := l.waitAck(fd, step.seq); err != nil {
 			return fmt.Errorf("configure nflog (%s, group %d): %w", step.name, l.group, err)
 		}
 	}
 	return nil
 }
 
-func (l *NFLOGListener) waitAck(seq uint32) error {
+func (l *NFLOGListener) waitAck(fd int, seq uint32) error {
 	deadline := time.Now().Add(nflogAckTimeout)
 	buf := make([]byte, nflogReadBuffer)
 	for {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("no netlink ack for request %d", seq)
 		}
-		n, _, err := syscall.Recvfrom(l.fd, buf, 0)
+		n, _, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
 				continue

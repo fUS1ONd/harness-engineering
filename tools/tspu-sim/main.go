@@ -17,6 +17,13 @@ import (
 const icmpTickInterval = 500 * time.Millisecond
 
 func main() {
+	if err := run(); err != nil {
+		log.Printf("tspu-sim: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	listenAddr := flag.String("listen", ":18443", "TCP listen address")
 	allowIPsFlag := flag.String("allow-ips", "", "comma-separated allowlisted IPv4 addresses and/or CIDRs")
 	sniPolicyFlag := flag.String("sni-policy", string(SNIPolicyIPOnly), "white-IP SNI policy: ip-only or strict-sni")
@@ -30,34 +37,28 @@ func main() {
 
 	rateLimitConfig, err := rateLimit.resolve()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid rate-limit configuration: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("invalid rate-limit configuration: %w", err)
 	}
 	icmpRuntime, err := rateLimit.icmpRuntime()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid icmp configuration: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("invalid icmp configuration: %w", err)
 	}
 	rateLimiter, err := NewTCPPenaltyBox(rateLimitConfig.TCP, nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tcp penalty-box error: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("tcp penalty-box error: %w", err)
 	}
 
 	allowIPs, err := ParseAllowIPs(*allowIPsFlag)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --allow-ips: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("invalid --allow-ips: %w", err)
 	}
 	sniPolicy, err := ParseSNIPolicy(*sniPolicyFlag)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --sni-policy: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("invalid --sni-policy: %w", err)
 	}
 	policy, err := NewPolicy(allowIPs, sniPolicy, ParseAllowSNI(*allowSNIFlag))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "policy error: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("policy error: %w", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -66,8 +67,7 @@ func main() {
 	if rateLimitConfig.ICMP.Enabled() {
 		driver, err := NewIptablesICMPDriver(icmpRuntime.MuteChain, *iface)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "icmp mute driver error: %v\n", err)
-			os.Exit(2)
+			return fmt.Errorf("icmp mute driver error: %w", err)
 		}
 		icmpWindow, err := NewICMPWindow(ICMPWindowOptions{
 			Config:    rateLimitConfig.ICMP,
@@ -75,8 +75,7 @@ func main() {
 			Driver:    driver,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "icmp window error: %v\n", err)
-			os.Exit(2)
+			return fmt.Errorf("icmp window error: %w", err)
 		}
 		var icmpWG sync.WaitGroup
 		defer func() {
@@ -119,8 +118,7 @@ func main() {
 
 	ln, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
-		log.Printf("listen %s: %v", *listenAddr, err)
-		return
+		return fmt.Errorf("listen %s: %w", *listenAddr, err)
 	}
 	defer ln.Close()
 
@@ -142,8 +140,9 @@ func main() {
 		rateLimitConfig.ICMP.MuteDropRate, icmpRuntime.NFLogGroup, icmpRuntime.MuteChain)
 
 	if err := srv.Serve(ctx, ln); err != nil {
-		log.Printf("serve: %v", err)
+		return fmt.Errorf("serve: %w", err)
 	}
+	return nil
 }
 
 func runICMPWindowTicker(ctx context.Context, window *ICMPWindow) {

@@ -231,7 +231,7 @@ func (w *ICMPWindow) refreshLocked(now time.Time) {
 }
 
 func (w *ICMPWindow) quietElapsedLocked(now time.Time) bool {
-	if w.cfg.QuietRecovery <= 0 || w.lastSeen.IsZero() {
+	if !w.muteActive || w.cfg.QuietRecovery <= 0 || w.lastSeen.IsZero() {
 		return false
 	}
 	return !now.Before(w.lastSeen.Add(w.cfg.QuietRecovery))

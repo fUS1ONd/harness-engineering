@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -174,7 +175,7 @@ func TestICMPWindowIgnoresWhiteAndNonIPv4(t *testing.T) {
 	}
 }
 
-func TestICMPWindowRepeatIsFreeAndRefreshesQuietTimer(t *testing.T) {
+func TestICMPWindowRepeatIsFreeAndDoesNotResetOpenWindow(t *testing.T) {
 	clock := newFakeClock()
 	driver := &fakeICMPDriver{}
 	start := clock.Now()
@@ -197,19 +198,83 @@ func TestICMPWindowRepeatIsFreeAndRefreshesQuietTimer(t *testing.T) {
 		t.Fatalf("Tick: %v", err)
 	}
 	if snap := window.Snapshot(); snap.UniqueCount != 2 {
-		t.Fatalf("quiet recovery fired despite repeat traffic: %+v", snap)
+		t.Fatalf("window closed below cap before it expired: %+v", snap)
+	}
+	if enable, _, _, _ := driver.stats(); enable != 0 {
+		t.Fatalf("mute enabled below cap: %d", enable)
 	}
 
-	clock.Advance(2 * time.Second)
+	clock.Advance(4 * time.Second)
 	if err := window.Tick(); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
 	snap = window.Snapshot()
 	if snap.UniqueCount != 0 || !snap.WindowStart.IsZero() {
-		t.Fatalf("window survived quiet recovery: %+v", snap)
+		t.Fatalf("window survived expiry: %+v", snap)
 	}
-	if enable, _, _, _ := driver.stats(); enable != 0 {
-		t.Fatalf("mute enabled below cap: %d", enable)
+}
+
+func TestICMPWindowQuietPauseBelowCapKeepsAccumulating(t *testing.T) {
+	clock := newFakeClock()
+	driver := &fakeICMPDriver{}
+	window := mustICMPWindow(t, ICMPLimitConfig{Cap: 3, Window: 30 * time.Second, QuietRecovery: 5 * time.Second, MuteDropRate: 0.85}, clock, nil, driver)
+
+	recordIPs(t, window, "192.0.2.1", "192.0.2.2")
+	clock.Advance(6 * time.Second)
+	if err := window.Tick(); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if snap := window.Snapshot(); snap.UniqueCount != 2 || snap.MuteActive {
+		t.Fatalf("quiet pause below cap reset the window: %+v", snap)
+	}
+
+	recordIPs(t, window, "192.0.2.3")
+	if enable, _, _, active := driver.stats(); enable != 1 || !active {
+		t.Fatalf("batches did not sum up to the cap: enable=%d active=%v", enable, active)
+	}
+	snap := window.Snapshot()
+	if snap.UniqueCount != 3 || !snap.MuteActive {
+		t.Fatalf("expected mute at cap after two batches: %+v", snap)
+	}
+}
+
+func TestICMPWindowRepeatDuringMutePostponesQuietRecovery(t *testing.T) {
+	clock := newFakeClock()
+	driver := &fakeICMPDriver{}
+	window := mustICMPWindow(t, ICMPLimitConfig{Cap: 2, Window: time.Minute, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}, clock, nil, driver)
+
+	recordIPs(t, window, "192.0.2.1", "192.0.2.2")
+	if !window.Snapshot().MuteActive {
+		t.Fatalf("mute not active at cap")
+	}
+
+	clock.Advance(5 * time.Second)
+	recordIPs(t, window, "192.0.2.1")
+	if snap := window.Snapshot(); !snap.LastForbiddenAt.Equal(clock.Now()) {
+		t.Fatalf("repeat did not refresh last forbidden: %s", snap.LastForbiddenAt)
+	}
+
+	clock.Advance(9 * time.Second)
+	if err := window.Tick(); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	if !window.Snapshot().MuteActive {
+		t.Fatalf("mute lifted before quiet recovery measured from the repeat")
+	}
+	if _, disable, _, active := driver.stats(); disable != 0 || !active {
+		t.Fatalf("driver muted state changed early: disable=%d active=%v", disable, active)
+	}
+
+	clock.Advance(time.Second)
+	if err := window.Tick(); err != nil {
+		t.Fatalf("Tick: %v", err)
+	}
+	snap := window.Snapshot()
+	if snap.MuteActive || snap.UniqueCount != 0 {
+		t.Fatalf("quiet recovery did not clear the window after the shifted deadline: %+v", snap)
+	}
+	if _, disable, _, active := driver.stats(); disable != 1 || active {
+		t.Fatalf("quiet recovery did not disable mute: disable=%d active=%v", disable, active)
 	}
 }
 
@@ -442,7 +507,7 @@ func TestICMPWindowConcurrentAccess(t *testing.T) {
 	driver := &fakeICMPDriver{}
 	window := mustICMPWindow(t, ICMPLimitConfig{Cap: 8, Window: 200 * time.Millisecond, QuietRecovery: 100 * time.Millisecond, MuteDropRate: 0.5}, clock, nil, driver)
 
-	var sawDisabled atomicBool
+	var sawDisabled atomic.Bool
 	const workers = 8
 	const iterations = 200
 	var wg sync.WaitGroup
@@ -499,21 +564,4 @@ func TestICMPWindowConcurrentAccess(t *testing.T) {
 	if _, _, _, active := driver.stats(); active {
 		t.Fatalf("driver mute still active after final reset")
 	}
-}
-
-type atomicBool struct {
-	mu sync.Mutex
-	v  bool
-}
-
-func (b *atomicBool) Store(v bool) {
-	b.mu.Lock()
-	b.v = v
-	b.mu.Unlock()
-}
-
-func (b *atomicBool) Load() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.v
 }
