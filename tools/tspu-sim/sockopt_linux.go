@@ -50,6 +50,9 @@ func (linuxOrigDstResolver) Resolve(conn net.Conn) (netip.AddrPort, error) {
 	if sockErr != nil {
 		return netip.AddrPort{}, sockErr
 	}
+	if int(size) > len(raw) {
+		return netip.AddrPort{}, fmt.Errorf("SO_ORIGINAL_DST sockaddr too large: %d > %d", size, len(raw))
+	}
 	return parseSockaddrIn(raw[:size])
 }
 

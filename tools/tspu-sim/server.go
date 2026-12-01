@@ -167,9 +167,15 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 	if err != nil {
 		return
 	}
+	defer upstream.Close()
+
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.SetDeadline(time.Now())
+		_ = upstream.Close()
+	})
+	defer stop()
 
 	if _, err := upstream.Write(initial); err != nil {
-		_ = upstream.Close()
 		return
 	}
 
@@ -202,20 +208,19 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 	}()
 
 	_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
-	stop := context.AfterFunc(ctx, func() {
-		_ = client.SetReadDeadline(time.Now())
-		_ = upstream.Close()
-	})
 	var round2 [4096]byte
 	n, _ := client.Read(round2[:])
-	stop()
 
+	// Прерываем возможную блокирующую запись в client из u2c до захвата мьютекса,
+	// не закрывая при этом клиентский сокет.
+	_ = client.SetWriteDeadline(time.Now())
 	mu.Lock()
 	blocked = true
 	mu.Unlock()
 	_ = upstream.Close()
 	<-u2cDone
 
+	stop()
 	if n > 0 && ctx.Err() == nil {
 		s.holdBlackhole(ctx, client)
 	}
