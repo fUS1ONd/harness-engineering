@@ -12,8 +12,10 @@ import hashlib
 import ipaddress
 import os
 import re
+import secrets
 import shlex
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -397,7 +399,7 @@ def parse_tspu_sim_cmdline(
     tokens = _split_proc_cmdline(cmdline)
     port = default_port
     sni_policy = DEFAULT_SNI_POLICY
-    allow_sni_raw: list[str] = []
+    allow_sni_raw = ""
 
     idx = 1 if tokens and not tokens[0].startswith("-") else 0
     while idx < len(tokens):
@@ -428,16 +430,16 @@ def parse_tspu_sim_cmdline(
             if candidate:
                 sni_policy = candidate
         elif flag_name == "allow-sni":
-            allow_sni_raw.append(value)
+            # Как flag.StringVar в Go: при повторном флаге побеждает последнее значение.
+            allow_sni_raw = value
 
     allow_sni_list: list[str] = []
     seen: set[str] = set()
-    for raw_entry in allow_sni_raw:
-        for chunk in raw_entry.split(","):
-            domain = chunk.strip().lower().strip(".")
-            if domain and domain not in seen:
-                seen.add(domain)
-                allow_sni_list.append(domain)
+    for chunk in allow_sni_raw.split(","):
+        domain = chunk.strip().lower().strip(".")
+        if domain and domain not in seen:
+            seen.add(domain)
+            allow_sni_list.append(domain)
 
     return port, sni_policy, tuple(allow_sni_list)
 
@@ -593,15 +595,46 @@ def _matches(
     return True
 
 
-def _has_soft_nat_rules(nat_rules: Sequence[Sequence[str]]) -> bool:
+def _parse_mark_value(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    if "/" in raw:
+        value_part, mask_part = raw.split("/", 1)
+        try:
+            if int(mask_part.strip(), 0) != 0xFFFFFFFF:
+                return None
+        except ValueError:
+            return None
+    else:
+        value_part = raw
+    try:
+        return int(value_part.strip(), 0)
+    except ValueError:
+        return None
+
+
+def _has_soft_nat_rules(
+    nat_rules: Sequence[Sequence[str]],
+    *,
+    expected_port: int = TSPU_SIM_PORT,
+    expected_so_mark: int = TSPU_SIM_SO_MARK,
+) -> bool:
+    expected_port_str = str(expected_port)
     has_mark_return = any(
-        "--mark" in tokens and _jump(tokens) == "RETURN" for tokens in nat_rules
+        _option_value(tokens, "-m") == "mark"
+        and _parse_mark_value(_option_value(tokens, "--mark")) == expected_so_mark
+        and _jump(tokens) == "RETURN"
+        for tokens in nat_rules
     )
     has_redirect_443 = any(
-        _matches(tokens, proto="tcp", dport="443", jump="REDIRECT") for tokens in nat_rules
+        _matches(tokens, proto="tcp", dport="443", jump="REDIRECT")
+        and _option_value(tokens, "--to-ports") == expected_port_str
+        for tokens in nat_rules
     )
     has_redirect_80 = any(
-        _matches(tokens, proto="tcp", dport="80", jump="REDIRECT") for tokens in nat_rules
+        _matches(tokens, proto="tcp", dport="80", jump="REDIRECT")
+        and _option_value(tokens, "--to-ports") == expected_port_str
+        for tokens in nat_rules
     )
     return has_mark_return and has_redirect_443 and has_redirect_80
 
@@ -609,6 +642,9 @@ def _has_soft_nat_rules(nat_rules: Sequence[Sequence[str]]) -> bool:
 def detect_profile(
     rule_lines: Sequence[str],
     nat_rule_lines: Sequence[str] | None = None,
+    *,
+    expected_port: int = TSPU_SIM_PORT,
+    expected_so_mark: int = TSPU_SIM_SO_MARK,
 ) -> str:
     """Определяет профиль по фактическим правилам `iptables -S RUMAP_WL` (и `RUMAP_WL_NAT`)."""
     rules = [
@@ -650,7 +686,11 @@ def detect_profile(
     if tcp_drop and icmp_drop and not icmp_return and not tcp_return and not udp_drop:
         return "custom" if nat_rules else "down"
     if udp_drop and icmp_drop and not tcp_drop and not tcp_return:
-        if nat_rules is not None and not _has_soft_nat_rules(nat_rules):
+        if nat_rules is not None and not _has_soft_nat_rules(
+            nat_rules,
+            expected_port=expected_port,
+            expected_so_mark=expected_so_mark,
+        ):
             return "custom"
         return "soft"
     return "custom"
@@ -822,36 +862,44 @@ class NetEmulationClient:
         binary_path = self._tspu_sim_cache_dir / f"tspu-sim-linux-{goarch}-{source_hash[:16]}"
         if not (binary_path.is_file() and binary_path.stat().st_size > 0):
             self._tspu_sim_cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = binary_path.with_suffix(".tmp")
-            build_env = dict(os.environ)
-            build_env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": goarch})
-            result = self.runner.run(
-                [
-                    self.go_bin,
-                    "build",
-                    "-C",
-                    str(self._tspu_sim_src_dir),
-                    "-trimpath",
-                    "-o",
-                    str(tmp_path),
-                    ".",
-                ],
-                timeout=max(self.timeout_s, 120.0),
-                env=build_env,
-            )
-            if result.returncode != 0:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                details = result.stderr_text.strip() or result.stdout_text.strip()
-                raise StandError(
-                    f"Сборка tspu-sim под linux/{goarch} завершилась с ошибкой: "
-                    f"{details or result.returncode}"
+            with tempfile.NamedTemporaryFile(
+                dir=self._tspu_sim_cache_dir,
+                prefix=f"{binary_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+            try:
+                build_env = dict(os.environ)
+                build_env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": goarch})
+                result = self.runner.run(
+                    [
+                        self.go_bin,
+                        "build",
+                        "-C",
+                        str(self._tspu_sim_src_dir),
+                        "-trimpath",
+                        "-o",
+                        str(tmp_path),
+                        ".",
+                    ],
+                    timeout=max(self.timeout_s, 120.0),
+                    env=build_env,
                 )
-            if not (tmp_path.is_file() and tmp_path.stat().st_size > 0):
-                raise StandError(
-                    f"Сборка tspu-sim не создала бинарник по пути {tmp_path}"
-                )
-            os.replace(tmp_path, binary_path)
+                if result.returncode != 0:
+                    details = result.stderr_text.strip() or result.stdout_text.strip()
+                    raise StandError(
+                        f"Сборка tspu-sim под linux/{goarch} завершилась с ошибкой: "
+                        f"{details or result.returncode}"
+                    )
+                if not (tmp_path.is_file() and tmp_path.stat().st_size > 0):
+                    raise StandError(
+                        f"Сборка tspu-sim не создала бинарник по пути {tmp_path}"
+                    )
+                os.replace(tmp_path, binary_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
         return binary_path, _sha256_file(binary_path)
 
     def _read_remote_sha256(self, remote_path: str = TSPU_SIM_REMOTE_BIN) -> str | None:
@@ -867,11 +915,26 @@ class NetEmulationClient:
     def _ensure_remote_tspu_sim(self, local_bin: Path, local_sha256: str) -> bool:
         if self._read_remote_sha256(TSPU_SIM_REMOTE_BIN) == local_sha256:
             return False
-        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.tmp"
-        self._run_adb(["push", str(local_bin), remote_tmp])
-        self._run_shell(["chmod", "755", remote_tmp])
-        self._run_shell(["mv", "-f", remote_tmp, TSPU_SIM_REMOTE_BIN])
+        token = secrets.token_hex(8)
+        remote_tmp = f"{TSPU_SIM_REMOTE_BIN}.{token}.tmp"
+        try:
+            self._run_adb(["push", str(local_bin), remote_tmp])
+            uploaded_sha256 = self._read_remote_sha256(remote_tmp)
+            if uploaded_sha256 != local_sha256:
+                raise StandError(
+                    "Контрольная сумма загруженного tspu-sim не совпала "
+                    f"(ожидалось {local_sha256}, получено {uploaded_sha256!r})"
+                )
+            self._run_shell(["chmod", "755", remote_tmp])
+            self._run_shell(["mv", "-f", remote_tmp, TSPU_SIM_REMOTE_BIN])
+        except Exception:
+            self._run_shell(["rm", "-f", remote_tmp], check=False)
+            raise
         return True
+
+    def _read_tspu_sim_log(self) -> str:
+        log_res = self._run_shell(["cat", TSPU_SIM_REMOTE_LOG], check=False)
+        return log_res.stdout_text.strip()
 
     def _stop_tspu_sim(self) -> None:
         pid_file = shlex.quote(TSPU_SIM_REMOTE_PID)
@@ -883,10 +946,25 @@ class NetEmulationClient:
             "done; "
             "if pgrep -x tspu-sim >/dev/null 2>&1; then "
             "pkill -9 -x tspu-sim 2>/dev/null || true; "
+            "j=0; "
+            "while pgrep -x tspu-sim >/dev/null 2>&1 && [ $j -lt 10 ]; do "
+            "sleep 0.05; j=$((j + 1)); "
+            "done; "
             "fi; "
             f"rm -f {pid_file}"
         )
         self._run_shell(["sh", "-c", stop_script], check=False)
+        remaining = self._run_shell(["pgrep", "-x", "tspu-sim"], check=False)
+        if remaining.returncode == 0:
+            pids = [
+                line.strip()
+                for line in remaining.stdout_text.splitlines()
+                if line.strip()
+            ]
+            if pids:
+                raise StandError(
+                    f"Не удалось остановить процесс tspu-sim (остались PID: {', '.join(pids)})"
+                )
 
     def _start_tspu_sim(
         self,
@@ -919,8 +997,7 @@ class NetEmulationClient:
         pid = int(raw_pid)
         alive = self._run_shell(["kill", "-0", str(pid)], check=False)
         if alive.returncode != 0:
-            log_res = self._run_shell(["cat", TSPU_SIM_REMOTE_LOG], check=False)
-            log_tail = log_res.stdout_text.strip()
+            log_tail = self._read_tspu_sim_log()
             raise StandError(
                 f"Процесс tspu-sim (PID {pid}) не запустился: {log_tail or 'нет вывода в логе'}"
             )
@@ -1009,6 +1086,16 @@ class NetEmulationClient:
                 details.append(f"остались цепочки {', '.join(leftover_chains)}")
             raise StandError(f"Не удалось полностью очистить правила БС: {'; '.join(details)}")
 
+    def _has_nat_artifacts(self) -> bool:
+        if self._read_chain_state(NAT_CHAIN_NAME, table="nat")[0]:
+            return True
+        if self._read_chain_state(NAT_STAGING_CHAIN, table="nat")[0]:
+            return True
+        nat_jumps = self._output_jumps_by_chain(
+            (NAT_CHAIN_NAME, NAT_STAGING_CHAIN), table="nat"
+        )
+        return bool(nat_jumps[NAT_CHAIN_NAME] or nat_jumps[NAT_STAGING_CHAIN])
+
     def _cleanup_nat_chain(self) -> None:
         self._cleanup_table_chains(
             chain=NAT_CHAIN_NAME,
@@ -1016,13 +1103,16 @@ class NetEmulationClient:
             table="nat",
         )
 
-    def _cleanup_chain(self) -> None:
-        self._cleanup_nat_chain()
+    def _cleanup_filter_chain(self) -> None:
         self._cleanup_table_chains(
             chain=CHAIN_NAME,
             staging_chain=STAGING_CHAIN,
             table=None,
         )
+
+    def _cleanup_chain(self) -> None:
+        self._cleanup_nat_chain()
+        self._cleanup_filter_chain()
 
     def _fill_chain(
         self, chain: str, rules: Sequence[Sequence[str]], *, table: str | None = None
@@ -1162,7 +1252,15 @@ class NetEmulationClient:
             (NAT_CHAIN_NAME, NAT_STAGING_CHAIN), table="nat"
         )
 
-        profile = detect_profile(rules, nat_rules)
+        snapshot = self._read_connectivity()
+        tspu_sim = self._read_tspu_sim_status()
+
+        profile = detect_profile(
+            rules,
+            nat_rules,
+            expected_port=self.tspu_sim_port,
+            expected_so_mark=self.tspu_sim_so_mark,
+        )
         if (
             staging_exists
             or staging_rules
@@ -1178,9 +1276,26 @@ class NetEmulationClient:
             profile = "custom"
         elif profile in ("hard", "down") and (nat_exists or nat_jumps[NAT_CHAIN_NAME]):
             profile = "custom"
+        elif profile != "off":
+            cell_if = snapshot.cell_interface
+            has_filter_jump = cell_if is not None and any(
+                _jump_matches(rule, cell_interface=cell_if, target=CHAIN_NAME)
+                for _, rule in jumps[CHAIN_NAME]
+            )
+            if not has_filter_jump:
+                profile = "custom"
+            elif profile == "soft":
+                has_nat_jump = cell_if is not None and any(
+                    _jump_matches(
+                        rule, cell_interface=cell_if, target=NAT_CHAIN_NAME, proto="tcp"
+                    )
+                    for _, rule in nat_jumps[NAT_CHAIN_NAME]
+                )
+                if not has_nat_jump:
+                    profile = "custom"
+                elif tspu_sim.running and tspu_sim.port != self.tspu_sim_port:
+                    profile = "custom"
 
-        snapshot = self._read_connectivity()
-        tspu_sim = self._read_tspu_sim_status()
         return NetStatus(
             profile=profile,
             allowed_ips=extract_allowed_ips(rules),
@@ -1225,6 +1340,7 @@ class NetEmulationClient:
             local_bin, local_sha256 = self._ensure_local_tspu_sim_binary(goarch)
             self._ensure_remote_tspu_sim(local_bin, local_sha256)
             nat_touched = False
+            filter_touched = False
             try:
                 self._start_tspu_sim(
                     allow_ips=allowed_ips(whitelist),
@@ -1242,11 +1358,23 @@ class NetEmulationClient:
                     ),
                     cell_interface,
                 )
+                filter_touched = True
                 self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
             except Exception:
-                if nat_touched:
+                should_cleanup_nat = nat_touched
+                if not should_cleanup_nat:
+                    try:
+                        should_cleanup_nat = self._has_nat_artifacts()
+                    except Exception:
+                        should_cleanup_nat = False
+                if should_cleanup_nat:
                     try:
                         self._cleanup_nat_chain()
+                    except Exception:
+                        pass
+                if filter_touched:
+                    try:
+                        self._cleanup_filter_chain()
                     except Exception:
                         pass
                 try:
@@ -1262,10 +1390,30 @@ class NetEmulationClient:
 
         self._apply_wifi(wifi_action)
         status = self._collect_status()
-        if normalized == "off" and status.profile != "off":
+        if normalized == "soft" and not status.tspu_sim.running:
+            log_tail = self._read_tspu_sim_log()
+            for cleanup in (
+                self._cleanup_nat_chain,
+                self._cleanup_filter_chain,
+                self._stop_tspu_sim,
+            ):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
             raise StandError(
-                f"После отключения БС ожидался профиль 'off', но фактически: {status.profile!r}"
+                "Процесс tspu-sim аварийно завершился после применения профиля 'soft': "
+                f"{log_tail or 'нет вывода в логе'}"
             )
+        if normalized == "off":
+            if status.profile != "off":
+                raise StandError(
+                    f"После отключения БС ожидался профиль 'off', но фактически: {status.profile!r}"
+                )
+            if status.tspu_sim.running:
+                raise StandError(
+                    f"После отключения БС процесс tspu-sim всё ещё запущен (PID {status.tspu_sim.pid})"
+                )
         return status
 
     def status(self) -> NetStatus:
@@ -1281,5 +1429,9 @@ class NetEmulationClient:
         if status.profile != "off":
             raise StandError(
                 f"После сброса БС ожидался профиль 'off', но фактически: {status.profile!r}"
+            )
+        if status.tspu_sim.running:
+            raise StandError(
+                f"После сброса БС процесс tspu-sim всё ещё запущен (PID {status.tspu_sim.pid})"
             )
         return status
