@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
+from unittest import mock
 
 from app_verify.android import (
     ALLOWED_HDD_ROOT,
@@ -678,6 +679,111 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         payload = json.loads(out.getvalue())
         self.assertIn("snapshot-save", payload["error"])
+
+    def test_cli_net_profile_validates_sni_options_and_net_status_formats_tspu_sim(self) -> None:
+        def handler(args: list[str], _inp: bytes | None, _timeout: float | None) -> CommandResult:
+            rest = args[3:] if args[1:2] == ["-s"] else args[1:]
+            if rest == ["root"]:
+                return CommandResult(0, b"adbd is already running as root\n")
+            if rest == ["wait-for-device"]:
+                return CommandResult(0)
+            if rest[:1] != ["shell"]:
+                raise AssertionError(f"Unexpected adb call: {args}")
+            cmd = rest[1]
+            if cmd == "id -u":
+                return CommandResult(0, b"0\n")
+            if cmd == "iptables -w 5 -S RUMAP_WL":
+                return CommandResult(
+                    0,
+                    b"-N RUMAP_WL\n"
+                    b"-A RUMAP_WL -d 127.0.0.0/8 -j RETURN\n"
+                    b"-A RUMAP_WL -d 10.0.2.0/24 -j RETURN\n"
+                    b"-A RUMAP_WL -d 77.88.55.242/32 -j RETURN\n"
+                    b"-A RUMAP_WL -p udp -m udp --dport 443 -j DROP\n"
+                    b"-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP\n",
+                )
+            if cmd == "iptables -w 5 -t nat -S RUMAP_WL_NAT":
+                return CommandResult(
+                    0,
+                    b"-N RUMAP_WL_NAT\n"
+                    b"-A RUMAP_WL_NAT -d 127.0.0.0/8 -j RETURN\n"
+                    b"-A RUMAP_WL_NAT -d 10.0.2.0/24 -j RETURN\n"
+                    b"-A RUMAP_WL_NAT -m mark --mark 0x55 -j RETURN\n"
+                    b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 18443\n"
+                    b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 18443\n",
+                )
+            if cmd in ("iptables -w 5 -S RUMAP_WL_NEXT", "iptables -w 5 -t nat -S RUMAP_WL_NAT_NEXT"):
+                return CommandResult(1, stderr=b"iptables: No chain/target/match by that name.\n")
+            if cmd == "iptables -w 5 -S OUTPUT":
+                return CommandResult(0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -j RUMAP_WL\n")
+            if cmd == "iptables -w 5 -t nat -S OUTPUT":
+                return CommandResult(
+                    0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -p tcp -j RUMAP_WL_NAT\n"
+                )
+            if cmd == "dumpsys connectivity":
+                return CommandResult(
+                    0,
+                    b"NetworkAgentInfo{network{100} nc{[ Transports: CELLULAR ]}\n"
+                    b"  InterfaceName: rmnet_data0\n}\n",
+                )
+            if cmd == "settings get global wifi_on":
+                return CommandResult(0, b"0\n")
+            if cmd == "pgrep -x tspu-sim":
+                return CommandResult(0, b"9100\n")
+            if cmd == "cat /proc/9100/cmdline":
+                return CommandResult(
+                    0,
+                    b"/data/local/tmp/tspu-sim\x00--listen\x00:18443\x00"
+                    b"--sni-policy\x00strict-sni\x00--allow-sni\x00ya.ru,vk.com\x00",
+                )
+            raise AssertionError(f"Unexpected shell call: {cmd}")
+
+        runner = _FakeRunner(handler)
+        with mock.patch("app_verify.net_emulation.SubprocessRunner", return_value=runner):
+            bad_out, bad_err = io.StringIO(), io.StringIO()
+            rc_bad = run_cli(
+                ["--adb-bin", "/fake/adb", "--json", "net", "profile", "soft", "--sni-policy", "wrong"],
+                stdout=bad_out,
+                stderr=bad_err,
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("wrong", json.loads(bad_out.getvalue())["error"])
+            self.assertEqual(runner.calls, [])
+
+            json_out, json_err = io.StringIO(), io.StringIO()
+            rc_json = run_cli(
+                ["--adb-bin", "/fake/adb", "net", "status", "--json"],
+                stdout=json_out,
+                stderr=json_err,
+            )
+            self.assertEqual(rc_json, 0)
+            payload = json.loads(json_out.getvalue())
+            self.assertEqual(payload["profile"], "soft")
+            self.assertEqual(payload["nat_chain"], "RUMAP_WL_NAT")
+            self.assertEqual(len(payload["nat_rules"]), 5)
+            self.assertEqual(
+                payload["tspu_sim"],
+                {
+                    "running": True,
+                    "pid": 9100,
+                    "port": 18443,
+                    "sni_policy": "strict-sni",
+                    "allow_sni": ["ya.ru", "vk.com"],
+                },
+            )
+
+            txt_out, txt_err = io.StringIO(), io.StringIO()
+            rc_txt = run_cli(
+                ["--adb-bin", "/fake/adb", "net", "status"],
+                stdout=txt_out,
+                stderr=txt_err,
+            )
+            self.assertEqual(rc_txt, 0)
+            self.assertEqual(txt_err.getvalue(), "")
+            text = txt_out.getvalue()
+            self.assertIn("tspu_sim: running (pid=9100, port=18443, sni_policy=strict-sni, allow_sni=ya.ru,vk.com)", text)
+            self.assertIn("filter_rules (RUMAP_WL): 5", text)
+            self.assertIn("nat_rules (RUMAP_WL_NAT): 5", text)
 
 
 @unittest.skipUnless(

@@ -22,7 +22,16 @@ from .issues import (
     fetch_open_issues,
     load_open_issues,
 )
-from .net_emulation import PROFILES, WIFI_ACTIONS, NetEmulationClient
+from .net_emulation import (
+    CHAIN_NAME,
+    DEFAULT_SNI_POLICY,
+    NAT_CHAIN_NAME,
+    PROFILES,
+    SNI_POLICIES,
+    WIFI_ACTIONS,
+    NetEmulationClient,
+    NetStatus,
+)
 from .report import load_verification_report, render_chat_summary, render_markdown_report
 from .vpn_clients import SUBSCRIPTION_URL_ENV, VPN_CLIENTS, VpnClientsManager
 from .ui_driver import (
@@ -213,6 +222,27 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="allow_ip",
         metavar="IP",
         help="Дополнительный IPv4 в белый список (можно повторить или перечислить через запятую)",
+    )
+    p_net_profile.add_argument(
+        "--sni-policy",
+        default=DEFAULT_SNI_POLICY,
+        dest="sni_policy",
+        metavar="POLICY",
+        help=(
+            f"Политика белых IP в фазе soft ({'|'.join(SNI_POLICIES)}; "
+            f"по умолчанию: {DEFAULT_SNI_POLICY})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--allow-sni",
+        action="append",
+        default=[],
+        dest="allow_sni",
+        metavar="DOMAIN",
+        help=(
+            "Дополнительный белый SNI-домен для политики strict-sni "
+            "(можно повторить или перечислить через запятую)"
+        ),
     )
     p_net_profile.add_argument(
         "--wifi",
@@ -648,6 +678,38 @@ def _run_debug_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int
         return 1
 
 
+def _render_net_status_text(status: NetStatus) -> str:
+    sim = status.tspu_sim
+    if sim.running:
+        allow_sni_text = ",".join(sim.allow_sni) if sim.allow_sni else "-"
+        sim_line = (
+            f"running (pid={sim.pid}, port={sim.port}, "
+            f"sni_policy={sim.sni_policy or '-'}, allow_sni={allow_sni_text})"
+        )
+    else:
+        sim_line = f"stopped (port={sim.port})"
+
+    lines = [
+        f"profile: {status.profile}",
+        f"cell_if: {status.cell_interface}",
+        f"cellular_connected: {status.cellular_connected}",
+        f"wifi_enabled: {status.wifi_enabled}",
+        f"wifi_connected: {status.wifi_connected}",
+        f"wifi_interface: {status.wifi_interface}",
+        f"vpn_active: {status.vpn_active}",
+        f"vpn_interface: {status.vpn_interface}",
+        f"allowed_ips: {json.dumps(list(status.allowed_ips), ensure_ascii=False)}",
+        f"tspu_sim: {sim_line}",
+        f"filter_rules ({CHAIN_NAME}): {len(status.rules)}",
+    ]
+    for rule in status.rules:
+        lines.append(f"  {rule}")
+    lines.append(f"nat_rules ({NAT_CHAIN_NAME}): {len(status.nat_rules)}")
+    for rule in status.nat_rules:
+        lines.append(f"  {rule}")
+    return "\n".join(lines) + "\n"
+
+
 def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
     device_id = args.device or f"127.0.0.1:{args.local_adb_port}"
     try:
@@ -665,6 +727,8 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
                 args.profile,
                 allow_ips=args.allow_ip,
                 wifi=args.wifi,
+                sni_policy=args.sni_policy,
+                allow_sni=args.allow_sni,
             )
         elif args.net_command == "status":
             status = client.status()
@@ -673,7 +737,10 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
         else:
             raise StandError(f"Неизвестная подкоманда net: {args.net_command}")
 
-        _emit(status.to_dict(), as_json=args.as_json, stream=out)
+        if args.as_json:
+            _emit(status.to_dict(), as_json=True, stream=out)
+        else:
+            out.write(_render_net_status_text(status))
         return 0
     except StandError as exc:
         if args.as_json:

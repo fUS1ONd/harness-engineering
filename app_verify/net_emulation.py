@@ -94,6 +94,26 @@ class ConnectivitySnapshot:
 
 
 @dataclass(frozen=True)
+class TspuSimStatus:
+    """Фактическое состояние процесса `tspu-sim` на Android-эмуляторе."""
+
+    running: bool = False
+    pid: int | None = None
+    port: int = TSPU_SIM_PORT
+    sni_policy: str | None = None
+    allow_sni: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "pid": self.pid,
+            "port": self.port,
+            "sni_policy": self.sni_policy,
+            "allow_sni": list(self.allow_sni),
+        }
+
+
+@dataclass(frozen=True)
 class NetStatus:
     """Фактическое состояние профиля БС, сотовой сети, Wi-Fi и VPN."""
 
@@ -107,12 +127,15 @@ class NetStatus:
     vpn_active: bool
     vpn_interface: str | None
     rules: tuple[str, ...] = ()
+    nat_rules: tuple[str, ...] = ()
+    tspu_sim: TspuSimStatus = TspuSimStatus()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": True,
             "profile": self.profile,
             "chain": CHAIN_NAME,
+            "nat_chain": NAT_CHAIN_NAME,
             "allowed_ips": list(self.allowed_ips),
             "cell_if": self.cell_interface,
             "wifi_enabled": self.wifi_enabled,
@@ -122,6 +145,8 @@ class NetStatus:
             "vpn_active": self.vpn_active,
             "vpn_interface": self.vpn_interface,
             "rules": list(self.rules),
+            "nat_rules": list(self.nat_rules),
+            "tspu_sim": self.tspu_sim.to_dict(),
         }
 
 
@@ -205,11 +230,12 @@ def normalize_allow_sni(allow_sni: Iterable[str] | None) -> tuple[str, ...]:
     seen: set[str] = set()
     for raw in allow_sni or ():
         for chunk in str(raw).split(","):
-            candidate = chunk.strip().lower().strip(".")
-            if not candidate:
+            stripped = chunk.strip()
+            if not stripped:
                 continue
-            if not _SNI_DOMAIN_RE.match(candidate) or ".." in candidate:
-                raise StandError(f"Некорректный домен в --allow-sni: {chunk.strip()!r}")
+            candidate = stripped.lower().strip(".")
+            if not candidate or not _SNI_DOMAIN_RE.match(candidate) or ".." in candidate:
+                raise StandError(f"Некорректный домен в --allow-sni: {stripped!r}")
             if candidate not in seen:
                 seen.add(candidate)
                 result.append(candidate)
@@ -318,6 +344,82 @@ def build_tspu_sim_args(
         "--iface",
         cell_interface,
     ]
+
+
+def _split_proc_cmdline(raw: bytes | Sequence[str]) -> list[str]:
+    if isinstance(raw, (bytes, bytearray)):
+        if b"\x00" in raw:
+            parts = raw.split(b"\x00")
+            if parts and parts[-1] == b"":
+                parts.pop()
+            return [part.decode("utf-8", errors="replace") for part in parts]
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return []
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
+    return [str(item) for item in raw]
+
+
+def _parse_listen_port(value: str, *, default_port: int) -> int:
+    text = value.strip()
+    port_part = text.rsplit(":", 1)[1] if ":" in text else text
+    if port_part.isdigit():
+        port = int(port_part)
+        if 1 <= port <= 65535:
+            return port
+    return default_port
+
+
+def parse_tspu_sim_cmdline(
+    cmdline: bytes | Sequence[str], *, default_port: int = TSPU_SIM_PORT
+) -> tuple[int, str, tuple[str, ...]]:
+    """Извлекает `(port, sni_policy, allow_sni)` из аргументов процесса `tspu-sim`."""
+    tokens = _split_proc_cmdline(cmdline)
+    port = default_port
+    sni_policy = DEFAULT_SNI_POLICY
+    allow_sni_raw: list[str] = []
+
+    idx = 1 if tokens and not tokens[0].startswith("-") else 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--":
+            break
+        if not token.startswith("-"):
+            idx += 1
+            continue
+        name = token.lstrip("-")
+        if "=" in name:
+            flag_name, value = name.split("=", 1)
+            idx += 1
+        elif idx + 1 < len(tokens):
+            flag_name = name
+            value = tokens[idx + 1]
+            idx += 2
+        else:
+            break
+
+        if flag_name == "listen":
+            port = _parse_listen_port(value, default_port=default_port)
+        elif flag_name == "sni-policy":
+            candidate = value.strip().lower()
+            if candidate:
+                sni_policy = candidate
+        elif flag_name == "allow-sni":
+            allow_sni_raw.append(value)
+
+    allow_sni_list: list[str] = []
+    seen: set[str] = set()
+    for raw_entry in allow_sni_raw:
+        for chunk in raw_entry.split(","):
+            domain = chunk.strip().lower().strip(".")
+            if domain and domain not in seen:
+                seen.add(domain)
+                allow_sni_list.append(domain)
+
+    return port, sni_policy, tuple(allow_sni_list)
 
 
 def build_profile_rules(profile: str, allow_ips: Iterable[str] | None = None) -> list[list[str]]:
@@ -998,6 +1100,33 @@ class NetEmulationClient:
                 return False
         return snapshot.wifi_connected
 
+    def _read_tspu_sim_status(self) -> TspuSimStatus:
+        """Читает фактическое состояние `tspu-sim` по `pgrep` и `/proc/<pid>/cmdline`."""
+        pgrep = self._run_shell(["pgrep", "-x", "tspu-sim"], check=False)
+        if pgrep.returncode != 0:
+            return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
+
+        pids = [
+            int(line.strip())
+            for line in pgrep.stdout_text.splitlines()
+            if line.strip().isdigit() and int(line.strip()) > 0
+        ]
+        for pid in pids:
+            cmdline = self._run_shell(["cat", f"/proc/{pid}/cmdline"], check=False)
+            if cmdline.returncode != 0 or not cmdline.stdout:
+                continue
+            port, sni_policy, allow_sni = parse_tspu_sim_cmdline(
+                cmdline.stdout, default_port=self.tspu_sim_port
+            )
+            return TspuSimStatus(
+                running=True,
+                pid=pid,
+                port=port,
+                sni_policy=sni_policy,
+                allow_sni=allow_sni,
+            )
+        return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
+
     def _collect_status(self) -> NetStatus:
         _, rules = self._read_chain_state(CHAIN_NAME)
         staging_exists, staging_rules = self._read_chain_state(STAGING_CHAIN)
@@ -1029,6 +1158,7 @@ class NetEmulationClient:
             profile = "custom"
 
         snapshot = self._read_connectivity()
+        tspu_sim = self._read_tspu_sim_status()
         return NetStatus(
             profile=profile,
             allowed_ips=extract_allowed_ips(rules),
@@ -1040,6 +1170,8 @@ class NetEmulationClient:
             vpn_active=snapshot.vpn_active,
             vpn_interface=snapshot.vpn_interface,
             rules=rules + staging_rules,
+            nat_rules=nat_rules + nat_staging_rules,
+            tspu_sim=tspu_sim,
         )
 
     def apply_profile(
