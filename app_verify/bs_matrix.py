@@ -317,6 +317,7 @@ class Matrix:
                 status.profile == profile and status.cellular_connected and bool(status.cell_interface)
                 and status.wifi_enabled == (wifi == "on") and status.wifi_connected == (wifi == "on")
                 and status.vpn_active == vpn
+                and status.tspu_sim.running == (profile == "soft")
             )
 
         self.wait(ready, f"Не установилась топология {profile}, Wi-Fi {wifi}, VPN {vpn}", timeout=25)
@@ -692,6 +693,8 @@ class Matrix:
     def reset_network(self) -> dict:
         status = self.net.reset()
         require(status.profile == "off" and status.wifi_enabled, "net reset не снял БС или не включил Wi-Fi")
+        require(not status.tspu_sim.running, "net reset не остановил tspu-sim")
+        require(not status.nat_rules, "net reset не очистил NAT-правила БС")
         return status.to_dict()
 
     def stop(self) -> dict:

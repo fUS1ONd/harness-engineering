@@ -32,48 +32,94 @@
   - `python3 scripts/app-verify.py --json debug reset-state` — сбросить локальную БД, настройки и debug-overlay.
   - `python3 scripts/app-verify.py --json debug dump-diagnostics [--output <local.json>] [--device-output-path <path>]` — read-only дамп диагностики приложения (локальное сохранение на VPS через `--output`; запись в `cacheDir` на устройстве через `--device-output-path`, алиас `--output-path`).
   - Все подкоманды принимают `--device <serial>` и `--package <pkg>` (по умолчанию `ru.rumap.android.debug`).
-- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через отдельную `iptables`-цепочку `RUMAP_WL` (подробности ниже).
+- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через `iptables`-цепочки `RUMAP_WL` (`filter`) и `RUMAP_WL_NAT` (`nat`) вместе с Go-перехватчиком `tspu-sim` в фазе `soft` (подробности ниже; архитектура — [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md)).
 - **Реальные VPN-клиенты (`vpn`):** автоматизация установки, импорта подписок, Split Tunneling / Per-App Proxy и управления `tun0` для **Koala Clash** (`com.koala.clash`) и **Happ** (`su.happ.proxyutility`) на KVM-эмуляторе `ssh home` (подробности ниже).
 - **Отчёт и GitHub Issues:** `report` рендерит Markdown/сводку из `run.json`, `issues dedup` сверяет находки с открытыми issue, `issues create` заводит issue только после `--confirm-owner-approval` (см. ниже).
 
 ## Программная эмуляция белых списков (`net`)
 
-На стенде `ssh home` нет реальных операторских БС, поэтому `net profile` создаёт отдельную
-`iptables`-цепочку `RUMAP_WL` и подключает её к `OUTPUT` строго через сотовый интерфейс
-`$CELL_IF` (определяется динамически из `dumpsys connectivity`: `radio0`, `rmnet_data0` и т.п.).
-Loopback, Wi-Fi (`lo`/`wlan*`), VPN (`tun*`) и диапазон эмулятора `10.0.2.0/24` не затрагиваются;
-внутри цепочки первыми всегда стоят страховочные `RETURN` для `127.0.0.0/8` и `10.0.2.0/24`.
-Перед изменением правил CLI сам выполняет `adb root`, ждёт устройство и проверяет `id -u == 0`.
+На стенде `ssh home` нет реальных операторских БС, поэтому `net profile` эмулирует **профили БС**
+(каноническая терминология — в [GLOSSARY.md](../GLOSSARY.md), архитектурное решение — в
+[ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md)) строго на сотовом интерфейсе `$CELL_IF`
+(определяется динамически из `dumpsys connectivity`: `radio0`, `rmnet_data0` и т.п.):
+- В таблице `filter` создаётся цепочка `RUMAP_WL` (`OUTPUT -o $CELL_IF`).
+- В фазе `soft` дополнительно создаётся цепочка `RUMAP_WL_NAT` в таблице `nat` (`OUTPUT -o $CELL_IF -p tcp`)
+  и запускается Go-перехватчик **`tspu-sim`** (`tools/tspu-sim/`).
+- Loopback (`lo`), Wi-Fi (`wlan*`), VPN (`tun*`), DNS (`UDP:53`) и диапазон эмулятора `10.0.2.0/24`
+  не затрагиваются; внутри цепочек первыми всегда стоят страховочные `RETURN` для `127.0.0.0/8` и
+  `10.0.2.0/24` (а в `RUMAP_WL_NAT` — ещё и исключение собственного трафика перехватчика по `SO_MARK` `0x55`).
+- Перед изменением правил CLI сам выполняет `adb root`, ждёт устройство и проверяет `id -u == 0`.
+
+### Реалистичная модель ТСПУ МТС 5G в фазе `soft` (`tspu-sim`)
+
+При включении профиля `soft` клиент `net_emulation` автоматически определяет архитектуру эмулятора
+(`amd64` / `arm64`), при необходимости кросс-компилирует `tools/tspu-sim/` с `CGO_ENABLED=0` в локальный
+кэш `~/.cache/app-verify/tspu-sim/` и доставляет статический бинарник в `/data/local/tmp/tspu-sim`
+с проверкой `sha256` (повторная заливка пропускается при совпадении хэша).
+
+- **`iptables -t nat` (`RUMAP_WL_NAT`):** пропускает страховочные сети (`127.0.0.0/8`, `10.0.2.0/24`) и
+  пакеты с `SO_MARK` `0x55`, а весь остальной `TCP:443` и `TCP:80` на `$CELL_IF` перенаправляет
+  (`REDIRECT --to-ports 18443`) в `tspu-sim`. Перехватчик читает исходный адрес через `SO_ORIGINAL_DST`
+  и открывает upstream-соединения с `SO_MARK` `0x55` и привязкой к `$CELL_IF` (`SO_BINDTODEVICE`).
+- **`iptables` (`filter`, `RUMAP_WL`):** пропускает страховочные сети и **белые IP**, а `UDP:443` (QUIC)
+  и `ICMP` (`echo-request`) к **не-белым IP** отбрасывает (`DROP`). DNS (`UDP:53`) и остальные порты не ограничиваются.
+- **DPI-поведение `tspu-sim`:**
+  - `TCP SYN-ACK` на порты `443`/`80` проходит (рукопожатие завершает `tspu-sim`).
+  - Для **не-белого IP**:
+    - **Пробой первого пакета без SNI:** `TLS ClientHello` без расширения `server_name` проксируется в upstream
+      и получает `ServerHello`, а на 2-м раунде (следующий клиентский пакет, например `ChangeCipherSpec`)
+      соединение переводится в **тихий сброс (blackhole)** — удержание тишины (`0` байт ответа) до таймаута
+      клиента без `RST`/`EOF`.
+    - `TLS ClientHello` с любым SNI (включая белый SNI на не-белом IP) и HTTP-запрос (`TCP:80`) с `Host:`
+      к не-белому IP — немедленный **тихий сброс (blackhole)** на первом пакете.
+  - Для **белого IP** действует **политика белых IP** (`--sni-policy`):
+    - `ip-only` (по умолчанию, модель МТС 5G СПб) — соединение к белому IP проксируется независимо от SNI
+      (включая любой SNI или его отсутствие).
+    - `strict-sni` — соединение к белому IP проксируется только при совпадении SNI / `Host:` со списком
+      `--allow-sni`, иначе применяется **тихий сброс (blackhole)**.
 
 Профили:
 
 | Профиль | Что делает |
 | --- | --- |
-| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL`, очищает и удаляет цепочку (идемпотентно). |
-| `soft` | Пропускает TCP:443 только к ориентирам из белого списка + `--allow-ip`, остальной TCP:443 режет (`DROP`), включая контролы `1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `208.67.222.222`. |
-| `hard` | Режет весь TCP:443; ICMP Echo (`echo-request`) разрешён только к белому списку + `--allow-ip`, остальной режется. |
-| `down` | Режет TCP:443 и ICMP Echo полностью. |
+| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT`, очищает и удаляет обе цепочки и останавливает `tspu-sim` (идемпотентно). |
+| `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (пробой 1-го `ClientHello` без SNI + тихий сброс на 2-м раунде; немедленный blackhole для любых SNI/`Host:` к не-белым IP; политика белых IP `ip-only` или `strict-sni`), а `UDP:443` и `ICMP` к не-белым IP блокируются в `RUMAP_WL`. |
+| `hard` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443`; `ICMP` (`echo-request`) разрешён только к белому списку + `--allow-ip`, остальной режется. |
+| `down` | Чистый `iptables` (без `tspu-sim`): режет `TCP:443` и `ICMP` (`echo-request`) полностью. |
 
 ```bash
-# Применить профиль; --allow-ip можно повторять или перечислять через запятую
+# Применить профиль soft по умолчанию (политика белых IP ip-only); --allow-ip можно повторять или перечислять через запятую
 python3 scripts/app-verify.py --json net profile soft \
   --allow-ip 1.2.3.4 --allow-ip 5.6.7.8 --wifi off
+
+# Применить профиль soft со строгой проверкой SNI на белых IP (--allow-sni повторяемый или через запятую)
+python3 scripts/app-verify.py --json net profile soft \
+  --sni-policy strict-sni --allow-sni ya.ru,vk.com --wifi off
+
 python3 scripts/app-verify.py --json net profile hard --wifi on --device 127.0.0.1:15565
 
-# Текущий профиль по фактическим правилам, $CELL_IF, Wi-Fi, сотовая сеть и VPN
+# Текущий профиль по фактическим правилам filter+nat, состоянию tspu-sim, $CELL_IF, Wi-Fi, сотовой сети и VPN
 python3 scripts/app-verify.py --json net status
 
-# Гарантированно снять ограничения и вернуть Wi-Fi
+# Гарантированно снять ограничения (filter+nat), остановить tspu-sim и вернуть Wi-Fi
 python3 scripts/app-verify.py --json net reset
 ```
 
 Встроенный белый список (как в `go/orchestrator/anchors.go`): `77.88.55.242`,
 `87.240.132.78`, `185.71.66.66`, `178.248.232.209`. `--allow-ip` расширяет его без дублей и
-валидируется как IPv4 (некорректный адрес возвращает `StandError`). `--wifi on|off` вызывает
-`svc wifi enable|disable`. При переключении профилей старые правила и ссылки удаляются до
-создания новой цепочки, поэтому дубли не накапливаются. `net status` возвращает `profile`
-(`off`/`soft`/`hard`/`down`/`custom`), `allowed_ips`, `cell_if`, `wifi_enabled`,
-`wifi_connected`, `wifi_interface`, `cellular_connected`, `vpn_active` и `vpn_interface`.
+валидируется как IPv4 (некорректный адрес возвращает `StandError`). `--sni-policy ip-only|strict-sni`
+задаёт политику белых IP в фазе `soft` (по умолчанию `ip-only`), `--allow-sni` задаёт список разрешённых
+SNI-доменов для `strict-sni` (повторяемый или через запятую). `--wifi on|off` вызывает
+`svc wifi enable|disable`. При переключении профилей правила `filter` и `nat` подменяются атомарно, а
+при переходе на `off`/`hard`/`down` или `net reset` цепочка `RUMAP_WL_NAT` удаляется и процесс `tspu-sim`
+гарантированно останавливается.
+
+`net status` возвращает в JSON: `profile` (`off`/`soft`/`hard`/`down`/`custom`), `chain` (`RUMAP_WL`),
+`nat_chain` (`RUMAP_WL_NAT`), `allowed_ips`, `cell_if`, `wifi_enabled`, `wifi_connected`,
+`wifi_interface`, `cellular_connected`, `vpn_active`, `vpn_interface`, `rules` (правила `filter`),
+`nat_rules` (правила `nat`) и объект `tspu_sim` (`running`, `pid`, `port`, `sni_policy`, `allow_sni`).
+В текстовом режиме выводятся статус `tspu_sim` (`running (pid=..., port=..., sni_policy=..., allow_sni=...)`
+или `stopped (port=...)`) и раздельные секции `filter_rules (RUMAP_WL)` и `nat_rules (RUMAP_WL_NAT)`.
 
 ## Реальные VPN-клиенты (`vpn`: Koala Clash и Happ)
 
@@ -149,13 +195,15 @@ python3 scripts/app-verify.py --json bs-matrix \
 конфигурации Remnawave как у `vpn-e2e-stand.py` команда создаст временного пользователя,
 удалит его и проверит отсутствие через API панели.
 
-В отчёте сохраняются SHA-256 APK, фактическая топология, результаты `dump-diagnostics`,
-поориентирные ответы из `diag.log` и проверка `0 crash / 0 ANR` для пакета приложения.
-Тапы выполняются по accessibility-дереву UIAutomator через ADB (`uiautomator dump` + `input tap`).
-В поле `cleanup` видны результаты отключения VPN, `net reset`
-и проверки остановки эмулятора с SSH-туннелем. Очистка выполняется также при `SIGINT`
-и `SIGTERM`. Код выхода `2` означает провал сценария, стенда, инварианта или очистки,
-`130` / `143` означают прерывание.
+В отчёте сохраняются SHA-256 APK, фактическая топология (включая состояние `tspu_sim` и `nat_rules`),
+результаты `dump-diagnostics`, поориентирные ответы из `diag.log` и проверка `0 crash / 0 ANR` для
+пакета приложения. Все сценарии с фазой `soft` по умолчанию используют реалистичный профиль ТСПУ
+(`ip-only`) без отдельного canary-шага; при переходе на `off`/`hard`/`down` и в `cleanup.net_reset`
+матрица проверяет остановку `tspu-sim` и очистку `RUMAP_WL_NAT`. Тапы выполняются по
+accessibility-дереву UIAutomator через ADB (`uiautomator dump` + `input tap`). В поле `cleanup` видны
+результаты отключения VPN, `net reset` и проверки остановки эмулятора с SSH-туннелем. Очистка
+выполняется также при `SIGINT` и `SIGTERM`. Код выхода `2` означает провал сценария, стенда,
+инварианта или очистки, `130` / `143` означают прерывание.
 
 ## Конфигурация UI-драйвера и переменные окружения
 
