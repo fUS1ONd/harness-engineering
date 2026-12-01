@@ -39,10 +39,10 @@ type RateLimitConfig struct {
 }
 
 type TCPLimitOverrides struct {
-	Cap         int
-	ReactionLag time.Duration
-	Block       time.Duration
-	Window      time.Duration
+	Cap         *int
+	ReactionLag *time.Duration
+	Block       *time.Duration
+	Window      *time.Duration
 }
 
 func presetTCPLimit(preset RateLimitPreset) TCPLimitConfig {
@@ -83,17 +83,23 @@ func validateTCPLimit(c TCPLimitConfig) error {
 	if c.Cap < 0 {
 		return fmt.Errorf("tcp cap must be >= 0, got %d", c.Cap)
 	}
+	if c.ReactionLag < 0 {
+		return fmt.Errorf("tcp reaction lag must be >= 0, got %s", c.ReactionLag)
+	}
+	if c.Block < 0 {
+		return fmt.Errorf("tcp block must be >= 0, got %s", c.Block)
+	}
+	if c.Window < 0 {
+		return fmt.Errorf("tcp window must be >= 0, got %s", c.Window)
+	}
 	if c.Cap == 0 {
 		return nil
 	}
-	if c.ReactionLag < 0 {
-		return fmt.Errorf("tcp reaction lag must be >= 0 with tcp cap %d, got %s", c.Cap, c.ReactionLag)
+	if c.Block == 0 {
+		return fmt.Errorf("tcp block must be > 0 with tcp cap %d", c.Cap)
 	}
-	if c.Block <= 0 {
-		return fmt.Errorf("tcp block must be > 0 with tcp cap %d, got %s", c.Cap, c.Block)
-	}
-	if c.Window <= 0 {
-		return fmt.Errorf("tcp window must be > 0 with tcp cap %d, got %s", c.Cap, c.Window)
+	if c.Window == 0 {
+		return fmt.Errorf("tcp window must be > 0 with tcp cap %d", c.Cap)
 	}
 	if c.Window < c.Block {
 		return fmt.Errorf("tcp window must be >= tcp block with tcp cap %d, got window=%s block=%s", c.Cap, c.Window, c.Block)
@@ -106,22 +112,19 @@ func ResolveRateLimitConfig(presetRaw string, overrides TCPLimitOverrides) (Rate
 	if err != nil {
 		return RateLimitConfig{}, err
 	}
-	if overrides.Cap < -1 {
-		return RateLimitConfig{}, fmt.Errorf("tcp cap override must be >= -1 (-1 disables the override), got %d", overrides.Cap)
-	}
 
 	tcp := presetTCPLimit(preset)
-	if overrides.Cap >= 0 {
-		tcp.Cap = overrides.Cap
+	if overrides.Cap != nil {
+		tcp.Cap = *overrides.Cap
 	}
-	if overrides.ReactionLag >= 0 {
-		tcp.ReactionLag = overrides.ReactionLag
+	if overrides.ReactionLag != nil {
+		tcp.ReactionLag = *overrides.ReactionLag
 	}
-	if overrides.Block >= 0 {
-		tcp.Block = overrides.Block
+	if overrides.Block != nil {
+		tcp.Block = *overrides.Block
 	}
-	if overrides.Window >= 0 {
-		tcp.Window = overrides.Window
+	if overrides.Window != nil {
+		tcp.Window = *overrides.Window
 	}
 	if err := validateTCPLimit(tcp); err != nil {
 		return RateLimitConfig{}, err
@@ -130,6 +133,7 @@ func ResolveRateLimitConfig(presetRaw string, overrides TCPLimitOverrides) (Rate
 }
 
 type rateLimitFlags struct {
+	fs        *flag.FlagSet
 	preset    *string
 	tcpCap    *int
 	tcpLag    *time.Duration
@@ -139,21 +143,30 @@ type rateLimitFlags struct {
 
 func registerRateLimitFlags(fs *flag.FlagSet) *rateLimitFlags {
 	return &rateLimitFlags{
+		fs:        fs,
 		preset:    fs.String("rate-limit", string(RateLimitPresetMTS), "rate-limit preset: mts, fast or off"),
-		tcpCap:    fs.Int("tcp-cap", -1, "override TCP penalty-box threshold (-1 = keep preset, 0 = disable TCP window)"),
-		tcpLag:    fs.Duration("tcp-lag", -1, "override TCP reaction lag (negative = keep preset)"),
-		tcpBlock:  fs.Duration("tcp-block", -1, "override TCP HARD block duration (negative = keep preset)"),
-		tcpWindow: fs.Duration("tcp-window", -1, "override TCP sliding window (negative = keep preset)"),
+		tcpCap:    fs.Int("tcp-cap", 0, "override TCP penalty-box threshold (unset keeps preset, 0 = disable TCP window)"),
+		tcpLag:    fs.Duration("tcp-lag", 0, "override TCP reaction lag (unset keeps preset)"),
+		tcpBlock:  fs.Duration("tcp-block", 0, "override TCP HARD block duration (unset keeps preset)"),
+		tcpWindow: fs.Duration("tcp-window", 0, "override TCP sliding window (unset keeps preset)"),
 	}
 }
 
 func (f *rateLimitFlags) resolve() (RateLimitConfig, error) {
-	return ResolveRateLimitConfig(*f.preset, TCPLimitOverrides{
-		Cap:         *f.tcpCap,
-		ReactionLag: *f.tcpLag,
-		Block:       *f.tcpBlock,
-		Window:      *f.tcpWindow,
+	var overrides TCPLimitOverrides
+	f.fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "tcp-cap":
+			overrides.Cap = f.tcpCap
+		case "tcp-lag":
+			overrides.ReactionLag = f.tcpLag
+		case "tcp-block":
+			overrides.Block = f.tcpBlock
+		case "tcp-window":
+			overrides.Window = f.tcpWindow
+		}
 	})
+	return ResolveRateLimitConfig(*f.preset, overrides)
 }
 
 type TCPPenaltySnapshot struct {
@@ -174,6 +187,7 @@ type TCPPenaltyBox struct {
 	clock Clock
 
 	entries   []time.Time
+	head      int
 	hardSet   bool
 	hardStart time.Time
 	hardUntil time.Time
@@ -189,6 +203,12 @@ func NewTCPPenaltyBox(cfg TCPLimitConfig, clock Clock) (*TCPPenaltyBox, error) {
 	return &TCPPenaltyBox{cfg: cfg, clock: clock}, nil
 }
 
+func (b *TCPPenaltyBox) Config() TCPLimitConfig {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cfg
+}
+
 func (b *TCPPenaltyBox) Evaluate(base Decision) Decision {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -201,7 +221,7 @@ func (b *TCPPenaltyBox) Evaluate(base Decision) Decision {
 	b.pruneLocked(now)
 	if base != DecisionAllow {
 		b.entries = append(b.entries, now)
-		if !b.hardSet && len(b.entries) >= b.cfg.Cap {
+		if !b.hardSet && b.activeLenLocked() >= b.cfg.Cap {
 			b.hardStart = now.Add(b.cfg.ReactionLag)
 			b.hardUntil = b.hardStart.Add(b.cfg.Block)
 			b.hardSet = true
@@ -222,14 +242,15 @@ func (b *TCPPenaltyBox) Snapshot() TCPPenaltySnapshot {
 	if b.cfg.Enabled() {
 		b.pruneLocked(now)
 	}
+	active := b.activeLenLocked()
 	snap := TCPPenaltySnapshot{
 		Enabled:       b.cfg.Enabled(),
 		Cap:           b.cfg.Cap,
-		Entries:       len(b.entries),
+		Entries:       active,
 		HardScheduled: b.hardSet,
 	}
-	if len(b.entries) > 0 {
-		snap.OldestEntry = b.entries[0]
+	if active > 0 {
+		snap.OldestEntry = b.entries[b.head]
 	}
 	if b.hardSet {
 		snap.HardStart = b.hardStart
@@ -245,9 +266,14 @@ func (b *TCPPenaltyBox) Reset() {
 	defer b.mu.Unlock()
 
 	b.entries = nil
+	b.head = 0
 	b.hardSet = false
 	b.hardStart = time.Time{}
 	b.hardUntil = time.Time{}
+}
+
+func (b *TCPPenaltyBox) activeLenLocked() int {
+	return len(b.entries) - b.head
 }
 
 func (b *TCPPenaltyBox) refreshLocked(now time.Time) {
@@ -260,12 +286,44 @@ func (b *TCPPenaltyBox) refreshLocked(now time.Time) {
 
 func (b *TCPPenaltyBox) pruneLocked(now time.Time) {
 	cutoff := now.Add(-b.cfg.Window)
-	first := 0
-	for first < len(b.entries) && !b.entries[first].After(cutoff) {
-		first++
+	head := b.head
+	for head < len(b.entries) && !b.entries[head].After(cutoff) {
+		head++
 	}
-	if first == 0 {
+	if head != b.head {
+		clear(b.entries[b.head:head])
+		b.head = head
+	}
+	if b.head == len(b.entries) {
+		b.entries = nil
+		b.head = 0
 		return
 	}
-	b.entries = append(b.entries[:0], b.entries[first:]...)
+	b.compactLocked()
+}
+
+func (b *TCPPenaltyBox) compactLocked() {
+	if b.head == 0 {
+		return
+	}
+	total := len(b.entries)
+	active := total - b.head
+	if b.head < total/2 {
+		return
+	}
+	spillLimit := 2 * b.cfg.Cap
+	if spillLimit < 1024 {
+		spillLimit = 1024
+	}
+	if cap(b.entries) > spillLimit && active < cap(b.entries)/4 {
+		buf := make([]time.Time, active)
+		copy(buf, b.entries[b.head:])
+		b.entries = buf
+		b.head = 0
+		return
+	}
+	copy(b.entries, b.entries[b.head:])
+	clear(b.entries[active:])
+	b.entries = b.entries[:active]
+	b.head = 0
 }
