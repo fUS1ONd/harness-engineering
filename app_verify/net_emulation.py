@@ -20,7 +20,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from .android import CommandResult, CommandRunner, SubprocessRunner, find_local_adb
 from .core import StandError
@@ -116,6 +116,7 @@ class TspuSimStatus:
     port: int = TSPU_SIM_PORT
     sni_policy: str | None = None
     allow_sni: tuple[str, ...] = ()
+    control_listen: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +125,7 @@ class TspuSimStatus:
             "port": self.port,
             "sni_policy": self.sni_policy,
             "allow_sni": list(self.allow_sni),
+            "control_listen": self.control_listen,
         }
 
 
@@ -275,6 +277,22 @@ def _validate_rate_cap(value: int | None, *, flag: str) -> int | None:
         raise StandError(f"{flag} должен быть целым числом, получено: {value!r}")
     if value < 0:
         raise StandError(f"{flag} должен быть >= 0, получено: {value}")
+    return value
+
+
+def _validate_port(value: int | None, *, flag: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StandError(f"{flag} должен быть целым числом, получено: {value!r}")
+    if not 1 <= value <= 65535:
+        raise StandError(f"{flag} вне диапазона 1..65535: {value}")
+    return value
+
+
+def _validate_nflog_group(value: int, *, flag: str = "--icmp-nflog-group") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StandError(f"{flag} должен быть целым числом, получено: {value!r}")
+    if not 0 <= value <= 65535:
+        raise StandError(f"{flag} вне диапазона 0..65535: {value}")
     return value
 
 
@@ -460,10 +478,9 @@ def build_tspu_sim_args(
     """Собирает CLI-аргументы запуска `tspu-sim` на Android-эмуляторе."""
     normalized_policy = normalize_sni_policy(sni_policy)
     normalized_sni = normalize_allow_sni(allow_sni)
-    if not 1 <= control_port <= 65535:
-        raise StandError(f"Порт контрольного интерфейса tspu-sim вне диапазона: {control_port}")
-    if not 0 <= icmp_nflog_group <= 65535:
-        raise StandError(f"NFLOG-группа ICMP tspu-sim вне диапазона: {icmp_nflog_group}")
+    _validate_port(port, flag="--listen")
+    _validate_port(control_port, flag="Порт контрольного интерфейса tspu-sim")
+    _validate_nflog_group(icmp_nflog_group, flag="NFLOG-группа ICMP tspu-sim")
     if not _CHAIN_NAME_RE.match(icmp_mute_chain):
         raise StandError(f"Некорректное имя цепочки ICMP-немоты: {icmp_mute_chain!r}")
     return [
@@ -547,15 +564,13 @@ def _parse_listen_port(value: str, *, default_port: int) -> int:
     return default_port
 
 
-def parse_tspu_sim_cmdline(
-    cmdline: bytes | Sequence[str], *, default_port: int = TSPU_SIM_PORT
-) -> tuple[int, str, tuple[str, ...]]:
-    """Извлекает `(port, sni_policy, allow_sni)` из аргументов процесса `tspu-sim`."""
-    tokens = _split_proc_cmdline(cmdline)
-    port = default_port
-    sni_policy = DEFAULT_SNI_POLICY
-    allow_sni_raw = ""
+def _default_control_listen(port: int = TSPU_SIM_CONTROL_PORT) -> str:
+    return f"127.0.0.1:{port}"
 
+
+def _iter_tspu_sim_flags(cmdline: bytes | Sequence[str]) -> Iterator[tuple[str, str]]:
+    """Потокобезопасно (без побочных эффектов) разбирает `--flag value`/`--flag=value`."""
+    tokens = _split_proc_cmdline(cmdline)
     idx = 1 if tokens and not tokens[0].startswith("-") else 0
     while idx < len(tokens):
         token = tokens[idx]
@@ -577,7 +592,18 @@ def parse_tspu_sim_cmdline(
         else:
             idx += 1
             continue
+        yield flag_name, value
 
+
+def parse_tspu_sim_cmdline(
+    cmdline: bytes | Sequence[str], *, default_port: int = TSPU_SIM_PORT
+) -> tuple[int, str, tuple[str, ...]]:
+    """Извлекает `(port, sni_policy, allow_sni)` из аргументов процесса `tspu-sim`."""
+    port = default_port
+    sni_policy = DEFAULT_SNI_POLICY
+    allow_sni_raw = ""
+
+    for flag_name, value in _iter_tspu_sim_flags(cmdline):
         if flag_name == "listen":
             port = _parse_listen_port(value, default_port=default_port)
         elif flag_name == "sni-policy":
@@ -597,6 +623,21 @@ def parse_tspu_sim_cmdline(
             allow_sni_list.append(domain)
 
     return port, sni_policy, tuple(allow_sni_list)
+
+
+def parse_tspu_sim_control_listen(
+    cmdline: bytes | Sequence[str], *, default_port: int = TSPU_SIM_CONTROL_PORT
+) -> str | None:
+    """Возвращает фактический `--control-listen` (`None`, если интерфейс отключён)."""
+    specified = False
+    listen: str | None = None
+    for flag_name, value in _iter_tspu_sim_flags(cmdline):
+        if flag_name == "control-listen":
+            specified = True
+            listen = value.strip() or None
+    if not specified:
+        return _default_control_listen(default_port)
+    return listen
 
 
 def build_profile_rules(
@@ -919,14 +960,14 @@ def _jump_matches(
 
 
 def _control_command_argv(
-    remote_bin: str, mode: str, control_port: int
+    remote_bin: str, mode: str, control_listen: str
 ) -> list[str]:
     return [
         remote_bin,
         "--control-cmd",
         mode,
         "--control-listen",
-        f"127.0.0.1:{control_port}",
+        control_listen,
     ]
 
 
@@ -934,7 +975,7 @@ def _run_control_command(
     runner: CommandRunner,
     *,
     mode: str,
-    control_port: int,
+    control_listen: str,
     remote_bin: str,
     device: str | None,
     adb_bin: str,
@@ -944,7 +985,7 @@ def _run_control_command(
     if device:
         argv.extend(["-s", device])
     argv.extend(
-        ["shell", shlex.join(_control_command_argv(remote_bin, mode, control_port))]
+        ["shell", shlex.join(_control_command_argv(remote_bin, mode, control_listen))]
     )
     return runner.run(argv, timeout=timeout_s)
 
@@ -971,6 +1012,7 @@ def query_tspu_sim_status(
     runner: CommandRunner,
     *,
     control_port: int = TSPU_SIM_CONTROL_PORT,
+    control_listen: str | None = None,
     remote_bin: str = TSPU_SIM_REMOTE_BIN,
     device: str | None = None,
     adb_bin: str = "adb",
@@ -980,7 +1022,7 @@ def query_tspu_sim_status(
     result = _run_control_command(
         runner,
         mode="status",
-        control_port=control_port,
+        control_listen=control_listen or _default_control_listen(control_port),
         remote_bin=remote_bin,
         device=device,
         adb_bin=adb_bin,
@@ -995,6 +1037,7 @@ def reset_buckets(
     runner: CommandRunner,
     *,
     control_port: int = TSPU_SIM_CONTROL_PORT,
+    control_listen: str | None = None,
     remote_bin: str = TSPU_SIM_REMOTE_BIN,
     device: str | None = None,
     adb_bin: str = "adb",
@@ -1004,7 +1047,7 @@ def reset_buckets(
     result = _run_control_command(
         runner,
         mode="reset",
-        control_port=control_port,
+        control_listen=control_listen or _default_control_listen(control_port),
         remote_bin=remote_bin,
         device=device,
         adb_bin=adb_bin,
@@ -1221,9 +1264,6 @@ class NetEmulationClient:
         return log_res.stdout_text.strip()
 
     def _stop_tspu_sim(self) -> None:
-        # Цепочка немоты живёт в ядре и не умирает вместе с процессом: при SIGKILL
-        # её нужно снимать здесь, иначе DROP останется до перезагрузки эмулятора.
-        self._cleanup_icmp_mute_chain()
         pid_file = shlex.quote(TSPU_SIM_REMOTE_PID)
         stop_script = (
             "pkill -x tspu-sim 2>/dev/null || true; "
@@ -1252,6 +1292,10 @@ class NetEmulationClient:
                 raise StandError(
                     f"Не удалось остановить процесс tspu-sim (остались PID: {', '.join(pids)})"
                 )
+        # Цепочка немоты живёт в ядре и не умирает вместе с процессом, но снимать её
+        # можно только после того, как живых tspu-sim не осталось: иначе они успеют
+        # воссоздать `RUMAP_WL_ICMP_MUTE` между очисткой и `pkill`.
+        self._cleanup_icmp_mute_chain()
 
     def _start_tspu_sim(
         self,
@@ -1403,14 +1447,24 @@ class NetEmulationClient:
 
     def _cleanup_icmp_mute_chain(self) -> None:
         """Идемпотентно снимает динамическую ICMP-немоту, пережившую SIGKILL tspu-sim."""
-        for _, rule in self._output_jumps(ICMP_MUTE_CHAIN):
-            self._iptables("-D", "OUTPUT", *rule, check=False)
-        self._iptables("-F", ICMP_MUTE_CHAIN, check=False)
-        self._iptables("-X", ICMP_MUTE_CHAIN, check=False)
+        self._drop_chain(ICMP_MUTE_CHAIN)
+        remaining_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
+        chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
+        if remaining_jumps or chain_exists:
+            details: list[str] = []
+            if remaining_jumps:
+                details.append(f"остались прыжки OUTPUT -> {ICMP_MUTE_CHAIN}")
+            if chain_exists:
+                details.append(f"осталась цепочка {ICMP_MUTE_CHAIN}")
+            raise StandError(
+                f"Не удалось полностью снять ICMP-немоту tspu-sim: {'; '.join(details)}"
+            )
 
-    def _cleanup_chain(self) -> None:
-        self._cleanup_icmp_mute_chain()
+    def _teardown_soft_state(self) -> None:
+        """Снимает NAT-прыжки, гасит tspu-sim и только затем чистит цепочки filter/ICMP."""
         self._cleanup_nat_chain()
+        self._stop_tspu_sim()
+        self._cleanup_icmp_mute_chain()
         self._cleanup_filter_chain()
 
     def _fill_chain(
@@ -1529,19 +1583,24 @@ class NetEmulationClient:
             port, sni_policy, allow_sni = parse_tspu_sim_cmdline(
                 cmdline.stdout, default_port=self.tspu_sim_port
             )
+            control_listen = parse_tspu_sim_control_listen(cmdline.stdout)
             return TspuSimStatus(
                 running=True,
                 pid=pid,
                 port=port,
                 sni_policy=sni_policy,
                 allow_sni=allow_sni,
+                control_listen=control_listen,
             )
         return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
 
-    def query_rate_limits(self) -> dict[str, Any] | None:
+    def query_rate_limits(self, control_listen: str | None = None) -> dict[str, Any] | None:
+        """Читает окна по фактическому `--control-listen` (None — интерфейс отключён)."""
+        if control_listen is None:
+            return None
         return query_tspu_sim_status(
             self.runner,
-            control_port=self.tspu_sim_control_port,
+            control_listen=control_listen,
             remote_bin=TSPU_SIM_REMOTE_BIN,
             device=self.device,
             adb_bin=self.adb_bin,
@@ -1550,9 +1609,17 @@ class NetEmulationClient:
 
     def reset_buckets(self) -> dict[str, Any]:
         self._ensure_root()
+        tspu_sim = self._read_tspu_sim_status()
+        if not tspu_sim.running:
+            raise StandError("Процесс tspu-sim не запущен: сброс окон невозможен")
+        if tspu_sim.control_listen is None:
+            raise StandError(
+                "Контрольный HTTP-интерфейс tspu-sim отключён (--control-listen \"\"): "
+                "сброс окон невозможен"
+            )
         return reset_buckets(
             self.runner,
-            control_port=self.tspu_sim_control_port,
+            control_listen=tspu_sim.control_listen,
             remote_bin=TSPU_SIM_REMOTE_BIN,
             device=self.device,
             adb_bin=self.adb_bin,
@@ -1574,7 +1641,9 @@ class NetEmulationClient:
 
         snapshot = self._read_connectivity()
         tspu_sim = self._read_tspu_sim_status()
-        rate_limits = self.query_rate_limits() if tspu_sim.running else None
+        rate_limits = (
+            self.query_rate_limits(tspu_sim.control_listen) if tspu_sim.running else None
+        )
 
         profile = detect_profile(
             rules,
@@ -1582,6 +1651,12 @@ class NetEmulationClient:
             expected_port=self.tspu_sim_port,
             expected_so_mark=self.tspu_sim_so_mark,
         )
+        if profile != "soft":
+            mute_chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
+            mute_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
+        else:
+            mute_chain_exists = False
+            mute_jumps = []
         if (
             staging_exists
             or staging_rules
@@ -1616,6 +1691,9 @@ class NetEmulationClient:
                     profile = "custom"
                 elif tspu_sim.running and tspu_sim.port != self.tspu_sim_port:
                     profile = "custom"
+        if mute_chain_exists or mute_jumps:
+            # Вне soft динамическая ICMP-немота — чужой артефакт: DROP пережил tspu-sim.
+            profile = "custom"
 
         return NetStatus(
             profile=profile,
@@ -1648,9 +1726,8 @@ class NetEmulationClient:
         wifi_action = normalize_wifi_action(wifi)
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
-        rate_options = (
-            normalize_rate_limit_options(rate_limit) if normalized == "soft" else None
-        )
+        normalized_rate_options = normalize_rate_limit_options(rate_limit)
+        rate_options = normalized_rate_options if normalized == "soft" else None
 
         self._ensure_root()
         cell_interface: str | None = None
@@ -1658,8 +1735,7 @@ class NetEmulationClient:
             cell_interface = self._require_cell_interface()
 
         if normalized == "off":
-            self._cleanup_chain()
-            self._stop_tspu_sim()
+            self._teardown_soft_state()
         elif normalized == "soft":
             assert cell_interface is not None
             goarch = self._detect_goarch()
@@ -1706,15 +1782,15 @@ class NetEmulationClient:
                         self._cleanup_nat_chain()
                     except Exception:
                         pass
+                try:
+                    self._stop_tspu_sim()
+                except Exception:
+                    pass
                 if filter_touched:
                     try:
                         self._cleanup_filter_chain()
                     except Exception:
                         pass
-                try:
-                    self._stop_tspu_sim()
-                except Exception:
-                    pass
                 raise
         else:
             assert cell_interface is not None
@@ -1726,11 +1802,7 @@ class NetEmulationClient:
         status = self._collect_status()
         if normalized == "soft" and not status.tspu_sim.running:
             log_tail = self._read_tspu_sim_log()
-            for cleanup in (
-                self._cleanup_nat_chain,
-                self._cleanup_filter_chain,
-                self._stop_tspu_sim,
-            ):
+            for cleanup in (self._teardown_soft_state,):
                 try:
                     cleanup()
                 except Exception:
@@ -1756,8 +1828,7 @@ class NetEmulationClient:
 
     def reset(self) -> NetStatus:
         self._ensure_root()
-        self._cleanup_chain()
-        self._stop_tspu_sim()
+        self._teardown_soft_state()
         self._apply_wifi("on")
         status = self._collect_status()
         if status.profile != "off":

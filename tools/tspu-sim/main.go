@@ -62,6 +62,9 @@ func run() error {
 		if *controlListen == "" {
 			return &exitCodeError{code: 2, err: fmt.Errorf("--control-cmd requires --control-listen")}
 		}
+		if err := validateControlTarget(*controlListen); err != nil {
+			return &exitCodeError{code: 2, err: err}
+		}
 		body, err := runControlCommand(*controlCmd, controlBaseURL(*controlListen), controlCommandTimeout)
 		if err != nil {
 			return err
@@ -188,7 +191,7 @@ func run() error {
 			return fmt.Errorf("control listen %s: %w", *controlListen, err)
 		}
 		controlSrv := &http.Server{
-			Handler:           newControlHandler(rateLimitConfig.Preset, rateLimiter, icmpWindow),
+			Handler:           newControlHandler(rateLimitConfig.Preset, rateLimiter, icmpWindow, rateLimitConfig.ICMP),
 			ReadHeaderTimeout: controlReadHeaderTimeout,
 			ReadTimeout:       controlReadTimeout,
 			WriteTimeout:      controlWriteTimeout,
@@ -200,16 +203,15 @@ func run() error {
 				log.Printf("control http server stopped: %v", err)
 			}
 		}()
-		go func() {
-			<-ctx.Done()
+		// LIFO: этот defer зарегистрирован позже ICMP-очистки, поэтому HTTP-сервер
+		// гасится раньше остановки тикера/драйвера, которым он отдаёт статус.
+		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), controlShutdownTimeout)
 			defer cancel()
 			if err := controlSrv.Shutdown(shutdownCtx); err != nil {
 				log.Printf("control http shutdown: %v", err)
+				_ = controlSrv.Close()
 			}
-		}()
-		defer func() {
-			_ = controlSrv.Close()
 			<-controlDone
 		}()
 		log.Printf("control http listening on %s", controlLn.Addr())

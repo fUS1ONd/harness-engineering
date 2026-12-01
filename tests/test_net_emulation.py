@@ -50,6 +50,7 @@ from app_verify.net_emulation import (
     normalize_sni_policy,
     parse_connectivity,
     parse_tspu_sim_cmdline,
+    parse_tspu_sim_control_listen,
     query_tspu_sim_status,
     reset_buckets,
     validate_cell_interface,
@@ -163,6 +164,7 @@ class _FakeAdb:
         self.reset_status = reset_status
         self.control_error = control_error
         self.control_calls: list[str] = []
+        self.control_listens: list[str] = []
 
         self.chains: dict[str, list[list[str]]] = {}
         if chain_rules is not None:
@@ -319,6 +321,7 @@ class _FakeAdb:
     def _handle_control_command(self, argv: list[str]) -> CommandResult:
         mode = argv[argv.index("--control-cmd") + 1]
         self.control_calls.append(mode)
+        self.control_listens.append(argv[argv.index("--control-listen") + 1])
         if self.control_error is not None:
             return _fail(self.control_error)
         payload = self.reset_status if mode == "reset" and self.reset_status is not None else self.control_status
@@ -906,6 +909,20 @@ class RuleGenerationTests(unittest.TestCase):
                 cell_interface="rmnet_data0",
                 icmp_nflog_group=-1,
             )
+        # bool — подкласс int: True/False не должны проходить как порт или NFLOG-группа.
+        for bad in (True, False):
+            with self.subTest(bad=bad), self.assertRaises(StandError):
+                build_tspu_sim_args(
+                    allow_ips=DEFAULT_WHITELISTED_IPS,
+                    cell_interface="rmnet_data0",
+                    control_port=bad,
+                )
+            with self.subTest(bad=bad), self.assertRaises(StandError):
+                build_tspu_sim_args(
+                    allow_ips=DEFAULT_WHITELISTED_IPS,
+                    cell_interface="rmnet_data0",
+                    icmp_nflog_group=bad,
+                )
 
     def test_parse_tspu_sim_cmdline_ignores_new_value_flags(self) -> None:
         raw = (
@@ -915,6 +932,61 @@ class RuleGenerationTests(unittest.TestCase):
             b"--icmp-mute-drop-rate\x000.5\x00--sni-policy\x00strict-sni\x00"
         )
         self.assertEqual(parse_tspu_sim_cmdline(raw), (19443, "strict-sni", ()))
+
+    def test_parse_tspu_sim_control_listen_uses_actual_flag(self) -> None:
+        default_listen = f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}"
+        self.assertEqual(
+            parse_tspu_sim_control_listen(
+                [TSPU_SIM_REMOTE_BIN, "--listen", ":18443"]
+            ),
+            default_listen,
+        )
+        self.assertEqual(
+            parse_tspu_sim_control_listen(b"/data/local/tmp/tspu-sim\x00"),
+            default_listen,
+        )
+        self.assertEqual(
+            parse_tspu_sim_control_listen(
+                [TSPU_SIM_REMOTE_BIN, "--control-listen", "127.0.0.1:19444"]
+            ),
+            "127.0.0.1:19444",
+        )
+        self.assertEqual(
+            parse_tspu_sim_control_listen(
+                [TSPU_SIM_REMOTE_BIN, "--control-listen=127.0.0.1:19445"]
+            ),
+            "127.0.0.1:19445",
+        )
+        # Готовый argv tspu-sim всегда содержит флаг, поэтому пустое значение = интерфейс выключен.
+        self.assertIsNone(
+            parse_tspu_sim_control_listen(
+                [TSPU_SIM_REMOTE_BIN, "--control-listen", ""]
+            )
+        )
+        self.assertIsNone(
+            parse_tspu_sim_control_listen([TSPU_SIM_REMOTE_BIN, "--control-listen="])
+        )
+        # При повторе флага побеждает последнее значение, как у flag.StringVar в Go.
+        self.assertEqual(
+            parse_tspu_sim_control_listen(
+                [
+                    TSPU_SIM_REMOTE_BIN,
+                    "--control-listen",
+                    "127.0.0.1:19444",
+                    "--control-listen",
+                    "127.0.0.1:19446",
+                ]
+            ),
+            "127.0.0.1:19446",
+        )
+
+    def test_parse_tspu_sim_control_listen_respects_default_port(self) -> None:
+        self.assertEqual(
+            parse_tspu_sim_control_listen(
+                [TSPU_SIM_REMOTE_BIN], default_port=19555
+            ),
+            "127.0.0.1:19555",
+        )
 
     def test_invalid_ipv4_and_profile_are_rejected(self) -> None:
         for bad in ("300.1.1.1", "not-an-ip", "1.2.3"):
@@ -1391,6 +1463,15 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
             self._client(fake).apply_profile("soft", sni_policy="unknown")
         with self.assertRaises(StandError):
             self._client(fake).apply_profile("soft", allow_sni=["bad;domain"])
+        # Опции лимитов валидируются до ветвления по профилю: hard тоже обязан их отклонить.
+        with self.assertRaises(StandError):
+            self._client(fake).apply_profile(
+                "hard", rate_limit=RateLimitOptions(tcp_cap=-1)
+            )
+        with self.assertRaises(StandError):
+            self._client(fake).apply_profile(
+                "off", rate_limit=RateLimitOptions(icmp_mute_drop_rate=2.0)
+            )
         self.assertEqual(fake.calls, [])
 
     def test_wifi_on_enables_wifi(self) -> None:
@@ -1439,6 +1520,103 @@ class IcmpMuteCleanupTests(_ClientTestMixin, unittest.TestCase):
         client.apply_profile("soft")
 
         self._assert_mute_chain_gone(fake)
+
+    def test_stop_tspu_sim_cleans_mute_chain_only_after_process_stops(self) -> None:
+        fake = _FakeAdb(tspu_sim_pid=4321)
+        self._seed_mute_chain(fake)
+        client = self._client(fake)
+        running_at_cleanup: list[bool] = []
+        original = client._cleanup_icmp_mute_chain
+
+        def spy() -> None:
+            running_at_cleanup.append(fake.tspu_sim_running)
+            original()
+
+        with mock.patch.object(client, "_cleanup_icmp_mute_chain", side_effect=spy):
+            client._stop_tspu_sim()
+
+        self.assertEqual(running_at_cleanup, [False])
+        self.assertFalse(fake.tspu_sim_running)
+        self._assert_mute_chain_gone(fake)
+
+    def test_off_cleans_mute_chain_only_after_tspu_sim_stops(self) -> None:
+        fake = _FakeAdb(tspu_sim_pid=5151)
+        self._seed_mute_chain(fake)
+
+        self._client(fake).apply_profile("off", wifi="off")
+
+        stop_index = next(
+            index
+            for index, call in enumerate(fake.calls)
+            if any("pkill -x tspu-sim" in part for part in call)
+        )
+        mute_index = next(
+            index
+            for index, call in enumerate(fake.calls)
+            if any(ICMP_MUTE_CHAIN in part for part in call)
+        )
+        self.assertLess(stop_index, mute_index)
+        self._assert_mute_chain_gone(fake)
+
+    def test_reset_cleans_mute_chain_only_after_tspu_sim_stops(self) -> None:
+        fake = _FakeAdb(tspu_sim_pid=5252)
+        self._seed_mute_chain(fake)
+
+        status = self._client(fake).reset()
+
+        self.assertEqual(status.profile, "off")
+        stop_index = next(
+            index
+            for index, call in enumerate(fake.calls)
+            if any("pkill -x tspu-sim" in part for part in call)
+        )
+        mute_index = next(
+            index
+            for index, call in enumerate(fake.calls)
+            if any(ICMP_MUTE_CHAIN in part for part in call)
+        )
+        self.assertLess(stop_index, mute_index)
+        self._assert_mute_chain_gone(fake)
+
+    def test_cleanup_icmp_mute_chain_raises_when_chain_survives(self) -> None:
+        fake = _FakeAdb()
+        self._seed_mute_chain(fake)
+        client = self._client(fake)
+        original = fake._iptables_command
+
+        def stubborn(argv: list[str], *, table: str = "filter") -> CommandResult:
+            if argv[:1] == ["-X"] and argv[1:2] == [ICMP_MUTE_CHAIN]:
+                return _fail("iptables: Directory not empty.")
+            return original(argv, table=table)
+
+        fake._iptables_command = stubborn  # type: ignore[method-assign]
+
+        with self.assertRaisesRegex(StandError, ICMP_MUTE_CHAIN):
+            client._cleanup_icmp_mute_chain()
+
+    def test_status_marks_custom_when_mute_chain_left_outside_soft(self) -> None:
+        for profile in ("off", "hard", "down"):
+            with self.subTest(profile=profile):
+                fake = _FakeAdb(
+                    chain_rules=(
+                        None if profile == "off" else build_profile_rules(profile)
+                    ),
+                    output_rules=(
+                        []
+                        if profile == "off"
+                        else [["-o", "rmnet_data0", "-j", CHAIN_NAME]]
+                    ),
+                )
+                self._seed_mute_chain(fake)
+                self.assertEqual(self._client(fake).status().profile, "custom")
+
+    def test_status_keeps_soft_profile_with_active_mute_chain(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+        client.apply_profile("soft")
+        self._seed_mute_chain(fake)
+
+        self.assertEqual(client.status().profile, "soft")
 
 
 class StatusTests(_ClientTestMixin, unittest.TestCase):
@@ -1747,6 +1925,84 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                 timeout_s=5.0,
             )
 
+    def test_status_queries_control_endpoint_from_actual_cmdline(self) -> None:
+        custom_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            control_port=19444,
+        )
+        fake = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+            tspu_sim_cmdline=custom_cmdline,
+            control_status={"preset": "mts"},
+        )
+
+        status = self._client(fake).status()
+
+        self.assertEqual(status.tspu_sim.control_listen, "127.0.0.1:19444")
+        self.assertEqual(fake.control_listens, ["127.0.0.1:19444"])
+        self.assertEqual(status.rate_limits, {"preset": "mts"})
+
+    def test_status_skips_control_query_when_control_listen_disabled(self) -> None:
+        disabled_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+        )
+        disabled_cmdline[disabled_cmdline.index("--control-listen") + 1] = ""
+        fake = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+            tspu_sim_cmdline=disabled_cmdline,
+            control_status={"preset": "mts"},
+        )
+
+        status = self._client(fake).status()
+
+        self.assertIsNone(status.tspu_sim.control_listen)
+        self.assertIsNone(status.rate_limits)
+        self.assertEqual(fake.control_calls, [])
+
+    def test_reset_buckets_uses_actual_control_listen(self) -> None:
+        custom_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            control_port=19444,
+        )
+        fake = _FakeAdb(
+            tspu_sim_pid=4242,
+            tspu_sim_cmdline=custom_cmdline,
+            reset_status={"preset": "mts"},
+        )
+
+        self.assertEqual(self._client(fake).reset_buckets(), {"preset": "mts"})
+        self.assertEqual(fake.control_listens, ["127.0.0.1:19444"])
+
+    def test_reset_buckets_rejects_disabled_control_endpoint(self) -> None:
+        disabled_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+        )
+        disabled_cmdline[disabled_cmdline.index("--control-listen") + 1] = ""
+        fake = _FakeAdb(tspu_sim_pid=4242, tspu_sim_cmdline=disabled_cmdline)
+
+        with self.assertRaisesRegex(StandError, "control-listen"):
+            self._client(fake).reset_buckets()
+        self.assertEqual(fake.control_calls, [])
+
+    def test_reset_buckets_requires_running_tspu_sim(self) -> None:
+        fake = _FakeAdb()
+
+        with self.assertRaisesRegex(StandError, "не запущен"):
+            self._client(fake).reset_buckets()
+        self.assertEqual(fake.control_calls, [])
+
     def test_status_to_dict_contains_expected_keys(self) -> None:
         fake = _FakeAdb(
             connectivity=CELL_WIFI_VPN,
@@ -1784,6 +2040,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                 "port": TSPU_SIM_PORT,
                 "sni_policy": "ip-only",
                 "allow_sni": [],
+                "control_listen": f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}",
             },
         )
         self.assertEqual(
@@ -1817,6 +2074,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                 port=19443,
                 sni_policy="strict-sni",
                 allow_sni=("ya.ru", "vk.com"),
+                control_listen=f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}",
             ),
         )
         self.assertEqual(
@@ -2133,6 +2391,7 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
                 "port": TSPU_SIM_PORT,
                 "sni_policy": None,
                 "allow_sni": [],
+                "control_listen": None,
             },
         )
 
@@ -2157,6 +2416,7 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
                 "port": TSPU_SIM_PORT,
                 "sni_policy": "ip-only",
                 "allow_sni": [],
+                "control_listen": f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}",
             },
         )
         self.assertTrue(payload["rules"])
@@ -2198,6 +2458,7 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
                 "port": TSPU_SIM_PORT,
                 "sni_policy": "strict-sni",
                 "allow_sni": ["ya.ru", "vk.com", "gosuslugi.ru"],
+                "control_listen": f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}",
             },
         )
         self.assertTrue(payload["nat_rules"])
@@ -2301,6 +2562,28 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         payload = json.loads(out)
         self.assertFalse(payload["ok"])
         self.assertIn("icmp-mute-drop-rate", payload["error"])
+        self.assertEqual(fake.calls, [])
+
+    def test_net_set_alias_applies_profile_like_net_profile(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(fake, ["net", "set", "soft", "--rate-limit", "fast"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("profile: soft", out)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--rate-limit") + 1], "fast")
+
+    def test_net_set_alias_rejects_invalid_rate_limit_for_hard_profile(self) -> None:
+        fake = _FakeAdb()
+        rc, out, _err = self._run(
+            fake, ["--json", "net", "set", "hard", "--tcp-cap", "-1"]
+        )
+
+        self.assertEqual(rc, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertIn("tcp-cap", payload["error"])
         self.assertEqual(fake.calls, [])
 
     def test_status_text_and_json_include_rate_limits(self) -> None:

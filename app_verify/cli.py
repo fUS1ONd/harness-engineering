@@ -216,7 +216,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     net_sub = p_net.add_subparsers(dest="net_command", required=True)
 
-    p_net_profile = net_sub.add_parser("profile", help="Применить профиль БС к сотовому интерфейсу")
+    p_net_profile = net_sub.add_parser(
+        "profile",
+        aliases=["set"],
+        help="Применить профиль БС к сотовому интерфейсу",
+    )
     p_net_profile.add_argument("profile", choices=PROFILES, help="Профиль: off, soft, hard или down")
     p_net_profile.add_argument(
         "--allow-ip",
@@ -805,7 +809,7 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
                 out.write("\n".join(_render_rate_limits_lines(rate_limits)) + "\n")
             return 0
 
-        if args.net_command == "profile":
+        if args.net_command in ("profile", "set"):
             rate_options = RateLimitOptions(
                 preset=getattr(args, "rate_limit", None) or DEFAULT_RATE_LIMIT_PRESET,
                 tcp_cap=getattr(args, "tcp_cap", None),

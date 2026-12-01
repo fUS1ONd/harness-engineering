@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,12 +22,27 @@ const (
 )
 
 func validateControlListen(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
+	return validateControlAddr(addr, false)
+}
+
+func validateControlTarget(addr string) error {
+	return validateControlAddr(addr, true)
+}
+
+func validateControlAddr(addr string, rejectPortZero bool) error {
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("invalid control listen address %q: %w", addr, err)
 	}
 	if host == "" {
 		return fmt.Errorf("invalid control listen address %q: host is required (use 127.0.0.1 or %s)", addr, "::1")
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return fmt.Errorf("invalid control listen address %q: port %q must be a decimal number in 0..65535", addr, port)
+	}
+	if rejectPortZero && portNumber == 0 {
+		return fmt.Errorf("invalid control listen address %q: port 0 is not allowed for --control-cmd", addr)
 	}
 	if strings.EqualFold(host, "localhost") {
 		return nil
@@ -34,6 +50,9 @@ func validateControlListen(addr string) error {
 	parsed, err := netip.ParseAddr(host)
 	if err != nil {
 		return fmt.Errorf("invalid control listen address %q: %w", addr, err)
+	}
+	if parsed.Zone() != "" {
+		return fmt.Errorf("invalid control listen address %q: IPv6 zone is not supported", addr)
 	}
 	if !parsed.IsLoopback() {
 		return fmt.Errorf("control listen address %q must be loopback only (127.0.0.1 or ::1)", addr)
@@ -91,13 +110,14 @@ func timePointer(value time.Time) *time.Time {
 }
 
 type controlHandler struct {
-	preset string
-	tcp    *TCPPenaltyBox
-	icmp   *ICMPWindow
+	preset     string
+	tcp        *TCPPenaltyBox
+	icmp       *ICMPWindow
+	icmpConfig ICMPLimitConfig
 }
 
-func newControlHandler(preset RateLimitPreset, tcp *TCPPenaltyBox, icmp *ICMPWindow) http.Handler {
-	return &controlHandler{preset: string(preset), tcp: tcp, icmp: icmp}
+func newControlHandler(preset RateLimitPreset, tcp *TCPPenaltyBox, icmp *ICMPWindow, icmpConfig ICMPLimitConfig) http.Handler {
+	return &controlHandler{preset: string(preset), tcp: tcp, icmp: icmp, icmpConfig: icmpConfig}
 }
 
 func (h *controlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +200,14 @@ func (h *controlHandler) snapshot() controlStatus {
 				QuietRecoverySec: snap.Config.QuietRecovery.Seconds(),
 				MuteDropRate:     snap.Config.MuteDropRate,
 			},
+		}
+	} else {
+		// Окно не создаётся при --icmp-cap 0, но конфиг всё равно отдаём как есть.
+		status.ICMP.Config = controlICMPConfig{
+			Cap:              h.icmpConfig.Cap,
+			WindowSec:        h.icmpConfig.Window.Seconds(),
+			QuietRecoverySec: h.icmpConfig.QuietRecovery.Seconds(),
+			MuteDropRate:     h.icmpConfig.MuteDropRate,
 		}
 	}
 	return status

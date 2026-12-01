@@ -812,6 +812,7 @@ class CliTests(unittest.TestCase):
                     "port": 18443,
                     "sni_policy": "strict-sni",
                     "allow_sni": ["ya.ru", "vk.com"],
+                    "control_listen": "127.0.0.1:18444",
                 },
             )
 

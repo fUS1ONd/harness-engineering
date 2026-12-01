@@ -11,20 +11,61 @@ import (
 )
 
 func TestValidateControlListen(t *testing.T) {
-	valid := []string{"127.0.0.1:0", "[::1]:0", "localhost:18444", "127.0.0.1:18444"}
+	valid := []string{"localhost:18444", "127.0.0.1:18444", "[::1]:18444"}
 	for _, addr := range valid {
 		t.Run("valid "+addr, func(t *testing.T) {
+			if err := validateControlListen(addr); err != nil {
+				t.Fatalf("validateControlListen(%q): %v", addr, err)
+			}
+			if err := validateControlTarget(addr); err != nil {
+				t.Fatalf("validateControlTarget(%q): %v", addr, err)
+			}
+		})
+	}
+
+	// Серверу Go разрешает порт 0 (случайный свободный порт), клиенту --control-cmd — нет.
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		t.Run("valid listen "+addr, func(t *testing.T) {
 			if err := validateControlListen(addr); err != nil {
 				t.Fatalf("validateControlListen(%q): %v", addr, err)
 			}
 		})
 	}
 
-	invalid := []string{"0.0.0.0:18444", ":18444", "192.168.1.5:18444", "example.com:18444", "127.0.0.1", ""}
+	invalid := []string{
+		"0.0.0.0:18444",
+		":18444",
+		"192.168.1.5:18444",
+		"example.com:18444",
+		"localhost.evil:18444",
+		"127.0.0.1",
+		"127.0.0.1:",
+		"127.0.0.1:abc",
+		"127.0.0.1:70000",
+		"127.0.0.1:-1",
+		"[::1%lo]:18444",
+		"",
+	}
 	for _, addr := range invalid {
 		t.Run("invalid "+addr, func(t *testing.T) {
 			if err := validateControlListen(addr); err == nil {
 				t.Fatalf("validateControlListen(%q): expected error", addr)
+			}
+			if err := validateControlTarget(addr); err == nil {
+				t.Fatalf("validateControlTarget(%q): expected error", addr)
+			}
+		})
+	}
+}
+
+func TestValidateControlTargetRejectsPortZero(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0", "localhost:0"} {
+		t.Run(addr, func(t *testing.T) {
+			if err := validateControlListen(addr); err != nil {
+				t.Fatalf("validateControlListen(%q) must allow port 0: %v", addr, err)
+			}
+			if err := validateControlTarget(addr); err == nil {
+				t.Fatalf("validateControlTarget(%q): expected error for port 0", addr)
 			}
 		})
 	}
@@ -52,7 +93,7 @@ func TestControlStatusReportsTCPAndICMPWindows(t *testing.T) {
 	tcp := mustPenaltyBox(t, TCPLimitConfig{Cap: 2, ReactionLag: time.Second, Block: 2 * time.Second, Window: 3 * time.Second}, clock)
 	driver := &fakeICMPDriver{}
 	icmpWindow := mustICMPWindow(t, ICMPLimitConfig{Cap: 2, Window: 10 * time.Second, QuietRecovery: time.Second, MuteDropRate: 0.85}, clock, nil, driver)
-	server := httptest.NewServer(newControlHandler(RateLimitPresetFast, tcp, icmpWindow))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetFast, tcp, icmpWindow, icmpWindow.Config()))
 	defer server.Close()
 
 	initial := readControlStatus(t, mustGet(t, server.URL+"/status"))
@@ -108,7 +149,7 @@ func TestControlResetClearsBothWindows(t *testing.T) {
 	tcp := mustPenaltyBox(t, TCPLimitConfig{Cap: 1, ReactionLag: 0, Block: time.Minute, Window: time.Minute}, clock)
 	driver := &fakeICMPDriver{}
 	icmpWindow := mustICMPWindow(t, ICMPLimitConfig{Cap: 1, Window: time.Minute, QuietRecovery: time.Second, MuteDropRate: 0.85}, clock, nil, driver)
-	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, tcp, icmpWindow))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, tcp, icmpWindow, icmpWindow.Config()))
 	defer server.Close()
 
 	tcp.Evaluate(DecisionBlackhole)
@@ -144,7 +185,7 @@ func TestControlResetReturnsInternalErrorOnDriverFailure(t *testing.T) {
 	clock := newFakeClock()
 	driver := &fakeICMPDriver{failDisable: true}
 	icmpWindow := mustICMPWindow(t, ICMPLimitConfig{Cap: 1, Window: time.Minute, QuietRecovery: time.Second, MuteDropRate: 0.85}, clock, nil, driver)
-	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, nil, icmpWindow))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, nil, icmpWindow, icmpWindow.Config()))
 	defer server.Close()
 
 	response, err := http.Post(server.URL+"/reset", "application/json", nil)
@@ -165,7 +206,7 @@ func TestControlResetReturnsInternalErrorOnDriverFailure(t *testing.T) {
 }
 
 func TestControlMethodNotAllowed(t *testing.T) {
-	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, nil, nil))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetMTS, nil, nil, ICMPLimitConfig{}))
 	defer server.Close()
 
 	response, err := http.Post(server.URL+"/status", "application/json", nil)
@@ -194,7 +235,7 @@ func TestControlMethodNotAllowed(t *testing.T) {
 }
 
 func TestControlHandlerToleratesMissingWindows(t *testing.T) {
-	server := httptest.NewServer(newControlHandler(RateLimitPresetOff, nil, nil))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetOff, nil, nil, ICMPLimitConfig{}))
 	defer server.Close()
 
 	status := readControlStatus(t, mustGet(t, server.URL+"/status"))
@@ -215,10 +256,32 @@ func TestControlHandlerToleratesMissingWindows(t *testing.T) {
 	}
 }
 
+func TestControlStatusReportsICMPConfigWithoutWindow(t *testing.T) {
+	cfg := ICMPLimitConfig{
+		Cap:           0,
+		Window:        45 * time.Second,
+		QuietRecovery: 10 * time.Second,
+		MuteDropRate:  0.85,
+	}
+	server := httptest.NewServer(newControlHandler(RateLimitPresetOff, nil, nil, cfg))
+	defer server.Close()
+
+	status := readControlStatus(t, mustGet(t, server.URL+"/status"))
+	if status.ICMP.Enabled || status.ICMP.Cap != 0 {
+		t.Fatalf("icmp window must stay disabled: %+v", status.ICMP)
+	}
+	if status.ICMP.Config.Cap != 0 ||
+		status.ICMP.Config.WindowSec != 45 ||
+		status.ICMP.Config.QuietRecoverySec != 10 ||
+		status.ICMP.Config.MuteDropRate != 0.85 {
+		t.Fatalf("icmp config = %+v, want the resolved config even without a window", status.ICMP.Config)
+	}
+}
+
 func TestRunControlCommandAgainstHTTPServer(t *testing.T) {
 	clock := newFakeClock()
 	tcp := mustPenaltyBox(t, TCPLimitConfig{Cap: 2, ReactionLag: time.Second, Block: 2 * time.Second, Window: 3 * time.Second}, clock)
-	server := httptest.NewServer(newControlHandler(RateLimitPresetFast, tcp, nil))
+	server := httptest.NewServer(newControlHandler(RateLimitPresetFast, tcp, nil, ICMPLimitConfig{}))
 	defer server.Close()
 
 	body, err := runControlCommand("status", server.URL, time.Second)
