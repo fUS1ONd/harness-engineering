@@ -15,7 +15,7 @@ from app_verify.android import AndroidStandConfig, CommandResult
 from app_verify.bs_matrix import PACKAGE, SCENARIOS, run_bs_matrix
 from app_verify.cli import run_cli
 from app_verify.core import LogAnomaly, LogReport, StandError, StandStatus
-from app_verify.net_emulation import NetStatus
+from app_verify.net_emulation import DEFAULT_SNI_POLICY, NetStatus, TspuSimStatus
 from app_verify.remnawave import TemporarySubscription, _config as remnawave_config
 from app_verify.vpn_clients import HappSigillError, VpnClientStatus
 
@@ -42,6 +42,11 @@ class FakeStand:
         self.entries = []
         self.profile_name = "off"
         self.wifi = "on"
+        self.tspu_sim_running = False
+        self.tspu_sim_pid = None
+        self.sni_policy = None
+        self.allow_sni = ()
+        self.nat_rules = ()
         self.phase = "OFF"
         self.conflict = "NONE"
         self.sticky_conflict = False
@@ -119,10 +124,25 @@ class FakeStand:
             "fields": fields,
         })
 
-    def apply_profile(self, profile, *, allow_ips, wifi):
+    def apply_profile(self, profile, *, allow_ips, wifi, sni_policy=DEFAULT_SNI_POLICY, allow_sni=None):
         self.actions.append(("profile", profile, wifi))
         previous = self.profile_name
         self.profile_name, self.wifi = profile, wifi
+        if profile == "soft":
+            self.tspu_sim_running = True
+            self.tspu_sim_pid = 4321
+            self.sni_policy = sni_policy
+            self.allow_sni = tuple(allow_sni or ())
+            self.nat_rules = (
+                "-A RUMAP_WL_NAT -p tcp --dport 443 -j REDIRECT --to-ports 18443",
+                "-A RUMAP_WL_NAT -p tcp --dport 80 -j REDIRECT --to-ports 18443",
+            )
+        else:
+            self.tspu_sim_running = False
+            self.tspu_sim_pid = None
+            self.sni_policy = None
+            self.allow_sni = ()
+            self.nat_rules = ()
         if (previous, profile) in self.suppress_auto_round_transitions:
             return
         if not (previous == "off" and profile == "soft"):
@@ -132,11 +152,23 @@ class FakeStand:
         return NetStatus(
             self.profile_name, (), "radio0", self.wifi == "on", self.wifi == "on",
             "wlan0", True, self.active is not None, "tun0" if self.active else None,
+            nat_rules=self.nat_rules,
+            tspu_sim=TspuSimStatus(
+                running=self.tspu_sim_running,
+                pid=self.tspu_sim_pid,
+                sni_policy=self.sni_policy,
+                allow_sni=self.allow_sni,
+            ),
         )
 
     def reset(self):
         self.actions.append("reset")
         self.profile_name, self.wifi = "off", "on"
+        self.tspu_sim_running = False
+        self.tspu_sim_pid = None
+        self.sni_policy = None
+        self.allow_sni = ()
+        self.nat_rules = ()
         return self.net_status()
 
     def dump_diagnostics(self):
@@ -602,6 +634,118 @@ class MatrixRunTests(unittest.TestCase):
         self.assertEqual(report["scenarios"]["cold-start"]["reason"], "Сценарий не запущен")
         self.assertEqual(report["scenarios"]["happ"]["status"], "skipped")
         self.assertEqual(report["scenarios"]["happ"]["reason"], "Сценарий не запущен")
+
+    def test_soft_profile_uses_ip_only_tspu_sim_and_stops_on_transitions_and_reset(self):
+        stand = FakeStand()
+        report = self.run_matrix(stand, scenarios=["cellular-phases", "wifi-cellular"])
+        self.assertEqual(report["verdict"], "pass", report)
+
+        cellular_nets = report["scenarios"]["cellular-phases"]["metrics"]["networks"]
+        self.assertEqual(
+            [(net["profile"], net["tspu_sim"]["running"], bool(net["nat_rules"])) for net in cellular_nets],
+            [
+                ("off", False, False),
+                ("soft", True, True),
+                ("hard", False, False),
+                ("down", False, False),
+                ("off", False, False),
+            ],
+        )
+        soft_net = cellular_nets[1]
+        self.assertEqual(soft_net["tspu_sim"]["sni_policy"], "ip-only")
+        self.assertEqual(soft_net["tspu_sim"]["allow_sni"], [])
+
+        wifi_nets = report["scenarios"]["wifi-cellular"]["metrics"]["networks"]
+        self.assertEqual(
+            [(net["profile"], net["tspu_sim"]["running"], bool(net["nat_rules"])) for net in wifi_nets],
+            [("off", False, False), ("soft", True, True)],
+        )
+
+        reset_details = report["cleanup"]["net_reset"]["details"]
+        self.assertEqual(reset_details["profile"], "off")
+        self.assertFalse(reset_details["tspu_sim"]["running"])
+        self.assertEqual(reset_details["nat_rules"], [])
+        self.assertFalse(stand.tspu_sim_running)
+        self.assertEqual(stand.nat_rules, ())
+
+    def test_soft_profile_fails_if_tspu_sim_not_running_and_cleanup_still_resets(self):
+        stand = FakeStand()
+        original_apply = stand.apply_profile
+
+        def apply_with_dead_sim(profile, *, allow_ips, wifi):
+            original_apply(profile, allow_ips=allow_ips, wifi=wifi)
+            if profile == "soft":
+                stand.tspu_sim_running = False
+                stand.tspu_sim_pid = None
+
+        stand.apply_profile = apply_with_dead_sim
+        clock = [0.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch("app_verify.bs_matrix.time.monotonic", side_effect=lambda: clock[0]),
+            patch("app_verify.bs_matrix.time.sleep", side_effect=fake_sleep),
+        ):
+            report = self.run_matrix(stand, scenarios=["wifi-cellular"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["scenarios"]["wifi-cellular"]["status"], "fail")
+        self.assertIn("Не установилась топология soft", report["scenarios"]["wifi-cellular"]["reason"])
+        self.assertEqual(report["cleanup"]["net_reset"]["status"], "pass")
+        self.assertFalse(stand.tspu_sim_running)
+
+    def test_failed_scenario_in_soft_resets_tspu_sim_before_next_scenario_and_on_finish(self):
+        stand = FakeStand()
+        original_round = stand.round
+
+        def drop_soft_round_for_wifi():
+            if stand.profile_name == "soft" and stand.wifi == "on":
+                return
+            original_round()
+
+        stand.round = drop_soft_round_for_wifi
+        report = self.run_matrix(stand, scenarios=["wifi-cellular", "cold-start"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["scenarios"]["wifi-cellular"]["status"], "fail")
+        self.assertEqual(report["scenarios"]["cold-start"]["status"], "pass", report["scenarios"]["cold-start"])
+
+        cold_nets = report["scenarios"]["cold-start"]["metrics"]["networks"]
+        self.assertEqual(cold_nets[0]["profile"], "off")
+        self.assertFalse(cold_nets[0]["tspu_sim"]["running"])
+        self.assertEqual(cold_nets[1]["profile"], "soft")
+        self.assertTrue(cold_nets[1]["tspu_sim"]["running"])
+
+        self.assertEqual(report["cleanup"]["net_reset"]["status"], "pass")
+        self.assertFalse(report["cleanup"]["net_reset"]["details"]["tspu_sim"]["running"])
+        self.assertEqual(report["cleanup"]["net_reset"]["details"]["nat_rules"], [])
+
+    def test_reset_network_fails_if_tspu_sim_or_nat_rules_remain(self):
+        for case, bad_status, expected_reason in (
+            (
+                "tspu_sim_running",
+                NetStatus(
+                    "off", (), "radio0", True, True, "wlan0", True, False, None,
+                    tspu_sim=TspuSimStatus(running=True, pid=999, sni_policy="ip-only"),
+                ),
+                "net reset не остановил tspu-sim",
+            ),
+            (
+                "nat_rules_leftover",
+                NetStatus(
+                    "off", (), "radio0", True, True, "wlan0", True, False, None,
+                    nat_rules=("-A RUMAP_WL_NAT -p tcp --dport 443 -j REDIRECT --to-ports 18443",),
+                ),
+                "net reset не очистил NAT-правила БС",
+            ),
+        ):
+            with self.subTest(case=case):
+                stand = FakeStand()
+                stand.reset = Mock(return_value=bad_status)
+                report = self.run_matrix(stand, scenarios=["wifi-cellular"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["cleanup"]["net_reset"]["status"], "fail")
+                self.assertIn(expected_reason, report["cleanup"]["net_reset"]["reason"])
 
 
 class SubscriptionTests(unittest.TestCase):
