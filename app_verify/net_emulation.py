@@ -346,6 +346,20 @@ def build_tspu_sim_args(
     ]
 
 
+_TSPU_SIM_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "listen",
+        "sni-policy",
+        "allow-sni",
+        "allow-ips",
+        "so-mark",
+        "iface",
+        "blackhole-timeout",
+        "dial-timeout",
+    }
+)
+
+
 def _split_proc_cmdline(raw: bytes | Sequence[str]) -> list[str]:
     if isinstance(raw, (bytes, bytearray)):
         if b"\x00" in raw:
@@ -353,7 +367,10 @@ def _split_proc_cmdline(raw: bytes | Sequence[str]) -> list[str]:
             if parts and parts[-1] == b"":
                 parts.pop()
             return [part.decode("utf-8", errors="replace") for part in parts]
-        text = raw.decode("utf-8", errors="replace").strip()
+        decoded = raw.decode("utf-8", errors="replace")
+        if "\n" in decoded:
+            return decoded.splitlines()
+        text = decoded.strip()
         if not text:
             return []
         try:
@@ -394,12 +411,15 @@ def parse_tspu_sim_cmdline(
         if "=" in name:
             flag_name, value = name.split("=", 1)
             idx += 1
-        elif idx + 1 < len(tokens):
+        elif name in _TSPU_SIM_VALUE_FLAGS:
+            if idx + 1 >= len(tokens):
+                break
             flag_name = name
             value = tokens[idx + 1]
             idx += 2
         else:
-            break
+            idx += 1
+            continue
 
         if flag_name == "listen":
             port = _parse_listen_port(value, default_port=default_port)
@@ -1112,7 +1132,9 @@ class NetEmulationClient:
             if line.strip().isdigit() and int(line.strip()) > 0
         ]
         for pid in pids:
-            cmdline = self._run_shell(["cat", f"/proc/{pid}/cmdline"], check=False)
+            cmdline = self._run_shell(
+                ["sh", "-c", f"tr '\\0' '\\n' < /proc/{pid}/cmdline"], check=False
+            )
             if cmdline.returncode != 0 or not cmdline.stdout:
                 continue
             port, sni_policy, allow_sni = parse_tspu_sim_cmdline(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -730,11 +731,11 @@ class CliTests(unittest.TestCase):
                 return CommandResult(0, b"0\n")
             if cmd == "pgrep -x tspu-sim":
                 return CommandResult(0, b"9100\n")
-            if cmd == "cat /proc/9100/cmdline":
+            if cmd == shlex.join(["sh", "-c", "tr '\\0' '\\n' < /proc/9100/cmdline"]):
                 return CommandResult(
                     0,
-                    b"/data/local/tmp/tspu-sim\x00--listen\x00:18443\x00"
-                    b"--sni-policy\x00strict-sni\x00--allow-sni\x00ya.ru,vk.com\x00",
+                    b"/data/local/tmp/tspu-sim\n--listen\n:18443\n"
+                    b"--sni-policy\nstrict-sni\n--allow-sni\nya.ru,vk.com\n",
                 )
             raise AssertionError(f"Unexpected shell call: {cmd}")
 

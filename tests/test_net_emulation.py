@@ -256,24 +256,6 @@ class _FakeAdb:
         if remote[:1] == ["cat"] and len(remote) == 2:
             if remote[1] == TSPU_SIM_REMOTE_LOG:
                 return _ok(self.tspu_sim_log)
-            if remote[1].startswith("/proc/") and remote[1].endswith("/cmdline"):
-                pid_str = remote[1][len("/proc/") : -len("/cmdline")]
-                if (
-                    pid_str.isdigit()
-                    and self.tspu_sim_running
-                    and self.tspu_sim_pid == int(pid_str)
-                    and self.tspu_sim_cmdline is not None
-                ):
-                    raw = (
-                        self.tspu_sim_cmdline
-                        if isinstance(self.tspu_sim_cmdline, bytes)
-                        else b"\x00".join(
-                            arg.encode("utf-8") for arg in self.tspu_sim_cmdline
-                        )
-                        + b"\x00"
-                    )
-                    return CommandResult(returncode=0, stdout=raw, stderr=b"")
-                return _fail(f"cat: {remote[1]}: No such file or directory")
             data = self.remote_files.get(remote[1])
             if data is None:
                 return _fail(f"cat: {remote[1]}: No such file or directory")
@@ -326,6 +308,29 @@ class _FakeAdb:
         return _ok()
 
     def _handle_shell_script(self, script: str) -> CommandResult:
+        tr_prefix = "tr '\\0' '\\n' < /proc/"
+        if script.startswith(tr_prefix) and script.endswith("/cmdline"):
+            pid_str = script[len(tr_prefix) : -len("/cmdline")]
+            if (
+                pid_str.isdigit()
+                and self.tspu_sim_running
+                and self.tspu_sim_pid == int(pid_str)
+                and self.tspu_sim_cmdline is not None
+            ):
+                raw = (
+                    self.tspu_sim_cmdline
+                    if isinstance(self.tspu_sim_cmdline, bytes)
+                    else b"\x00".join(
+                        arg.encode("utf-8") for arg in self.tspu_sim_cmdline
+                    )
+                    + b"\x00"
+                )
+                return CommandResult(
+                    returncode=0, stdout=raw.replace(b"\x00", b"\n"), stderr=b""
+                )
+            return _fail(
+                f"sh: can't open /proc/{pid_str}/cmdline: No such file or directory"
+            )
         if script.startswith("pkill -x tspu-sim"):
             self.stop_scripts.append(script)
             self.pkill_calls += 1
@@ -690,6 +695,26 @@ class RuleGenerationTests(unittest.TestCase):
         self.assertEqual(
             parse_tspu_sim_cmdline(b"/data/local/tmp/tspu-sim\x00"),
             (TSPU_SIM_PORT, "ip-only", ()),
+        )
+
+    def test_parse_tspu_sim_cmdline_handles_tr_newlines_crlf_empty_sni_and_bool_flags(
+        self,
+    ) -> None:
+        tr_lf = (
+            b"/data/local/tmp/tspu-sim\n--allow-sni\n\n--so-mark\n0x55\n"
+            b"--listen\n:19443\n--sni-policy\nstrict-sni\n--iface\nrmnet_data0\n"
+        )
+        self.assertEqual(parse_tspu_sim_cmdline(tr_lf), (19443, "strict-sni", ()))
+
+        tr_crlf = (
+            b"/data/local/tmp/tspu-sim\r\n--allow-sni\r\n\r\n--so-mark\r\n0x55\r\n"
+            b"--verbose\r\n--listen\r\n127.0.0.1:20443\r\n"
+            b"--debug\r\n--sni-policy\r\nstrict-sni\r\n"
+            b"--allow-sni\r\nYa.Ru.,vk.com\r\n"
+        )
+        self.assertEqual(
+            parse_tspu_sim_cmdline(tr_crlf),
+            (20443, "strict-sni", ("ya.ru", "vk.com")),
         )
 
     def test_arch_mapping(self) -> None:
