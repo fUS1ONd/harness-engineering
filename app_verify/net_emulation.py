@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import json
+import math
 import os
 import re
 import secrets
@@ -52,6 +54,13 @@ TSPU_SIM_SO_MARK = 0x55
 TSPU_SIM_REMOTE_BIN = "/data/local/tmp/tspu-sim"
 TSPU_SIM_REMOTE_PID = "/data/local/tmp/tspu-sim.pid"
 TSPU_SIM_REMOTE_LOG = "/data/local/tmp/tspu-sim.log"
+TSPU_SIM_CONTROL_PORT = 18444
+TSPU_SIM_ICMP_NFLOG_GROUP = 42
+ICMP_MUTE_CHAIN = "RUMAP_WL_ICMP_MUTE"
+
+RATE_LIMIT_PRESETS: tuple[str, ...] = ("mts", "fast", "off")
+DEFAULT_RATE_LIMIT_PRESET = "mts"
+
 DEFAULT_GO_CANDIDATES: tuple[str, ...] = ("/usr/local/go/bin/go",)
 DEFAULT_TSPU_SIM_SRC_DIR = Path(__file__).resolve().parent.parent / "tools" / "tspu-sim"
 DEFAULT_TSPU_SIM_CACHE_DIR = Path.home() / ".cache" / "app-verify" / "tspu-sim"
@@ -72,6 +81,9 @@ _ANDROID_ARCH_TO_GOARCH: dict[str, str] = {
 _INTERFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$")
 _SNI_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CHAIN_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,28}$")
+_RATE_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)$")
+_RATE_NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _FORBIDDEN_EXACT = frozenset({"lo", "wlan0"})
 _FORBIDDEN_PREFIXES = ("tun", "wlan")
 _ICMP_ECHO_REQUEST_TYPES = frozenset({"echo-request", "8", "8/0"})
@@ -131,6 +143,7 @@ class NetStatus:
     rules: tuple[str, ...] = ()
     nat_rules: tuple[str, ...] = ()
     tspu_sim: TspuSimStatus = TspuSimStatus()
+    rate_limits: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +162,7 @@ class NetStatus:
             "rules": list(self.rules),
             "nat_rules": list(self.nat_rules),
             "tspu_sim": self.tspu_sim.to_dict(),
+            "rate_limits": self.rate_limits,
         }
 
 
@@ -244,6 +258,117 @@ def normalize_allow_sni(allow_sni: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(result)
 
 
+def normalize_rate_limit_preset(preset: str | None) -> str:
+    normalized = (preset or DEFAULT_RATE_LIMIT_PRESET).strip().lower()
+    if normalized not in RATE_LIMIT_PRESETS:
+        allowed = ", ".join(RATE_LIMIT_PRESETS)
+        raise StandError(
+            f"Неизвестный пресет оконных лимитов: {preset!r}. Допустимые: {allowed}"
+        )
+    return normalized
+
+
+def _validate_rate_cap(value: int | None, *, flag: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StandError(f"{flag} должен быть целым числом, получено: {value!r}")
+    if value < 0:
+        raise StandError(f"{flag} должен быть >= 0, получено: {value}")
+    return value
+
+
+def _format_rate_duration(value: float | int | str | None, *, flag: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise StandError(f"Некорректное значение {flag}: {value!r}")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value < 0:
+            raise StandError(f"{flag} должен быть неотрицательным числом секунд, получено: {value!r}")
+        return f"{float(value):g}s"
+    text = str(value).strip().lower()
+    if not text:
+        raise StandError(f"Пустое значение {flag}")
+    if _RATE_NUMBER_RE.fullmatch(text):
+        return f"{text}s"
+    if _RATE_DURATION_RE.fullmatch(text):
+        return text
+    raise StandError(
+        f"Некорректное значение {flag}: {value!r} "
+        "(ожидается число секунд или Go-duration, например 19 или 19s)"
+    )
+
+
+def _validate_mute_drop_rate(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StandError(f"--icmp-mute-drop-rate должен быть числом, получено: {value!r}")
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0 or rate > 1:
+        raise StandError(f"--icmp-mute-drop-rate должен быть в диапазоне [0, 1], получено: {value!r}")
+    return rate
+
+
+@dataclass(frozen=True)
+class RateLimitOptions:
+    """Пресет оконных лимитов и точечные переопределения параметров."""
+
+    preset: str = DEFAULT_RATE_LIMIT_PRESET
+    tcp_cap: int | None = None
+    tcp_lag: float | int | str | None = None
+    tcp_block: float | int | str | None = None
+    tcp_window: float | int | str | None = None
+    icmp_cap: int | None = None
+    icmp_window: float | int | str | None = None
+    icmp_quiet_recovery: float | int | str | None = None
+    icmp_mute_drop_rate: float | None = None
+
+    def to_args(self) -> list[str]:
+        preset = normalize_rate_limit_preset(self.preset)
+        args = ["--rate-limit", preset]
+        overrides: tuple[tuple[str, object], ...] = (
+            ("--tcp-cap", _validate_rate_cap(self.tcp_cap, flag="--tcp-cap")),
+            ("--tcp-lag", _format_rate_duration(self.tcp_lag, flag="--tcp-lag")),
+            ("--tcp-block", _format_rate_duration(self.tcp_block, flag="--tcp-block")),
+            ("--tcp-window", _format_rate_duration(self.tcp_window, flag="--tcp-window")),
+            ("--icmp-cap", _validate_rate_cap(self.icmp_cap, flag="--icmp-cap")),
+            ("--icmp-window", _format_rate_duration(self.icmp_window, flag="--icmp-window")),
+            (
+                "--icmp-quiet-recovery",
+                _format_rate_duration(self.icmp_quiet_recovery, flag="--icmp-quiet-recovery"),
+            ),
+            ("--icmp-mute-drop-rate", _validate_mute_drop_rate(self.icmp_mute_drop_rate)),
+        )
+        for flag, value in overrides:
+            if value is not None:
+                args.extend([flag, str(value)])
+        return args
+
+
+def normalize_rate_limit_options(options: RateLimitOptions | None = None) -> RateLimitOptions:
+    """Проверяет опции и возвращает нормализованный набор (preset + Go-durations)."""
+    raw = options or RateLimitOptions()
+    return RateLimitOptions(
+        preset=normalize_rate_limit_preset(raw.preset),
+        tcp_cap=_validate_rate_cap(raw.tcp_cap, flag="--tcp-cap"),
+        tcp_lag=_format_rate_duration(raw.tcp_lag, flag="--tcp-lag"),
+        tcp_block=_format_rate_duration(raw.tcp_block, flag="--tcp-block"),
+        tcp_window=_format_rate_duration(raw.tcp_window, flag="--tcp-window"),
+        icmp_cap=_validate_rate_cap(raw.icmp_cap, flag="--icmp-cap"),
+        icmp_window=_format_rate_duration(raw.icmp_window, flag="--icmp-window"),
+        icmp_quiet_recovery=_format_rate_duration(
+            raw.icmp_quiet_recovery, flag="--icmp-quiet-recovery"
+        ),
+        icmp_mute_drop_rate=_validate_mute_drop_rate(raw.icmp_mute_drop_rate),
+    )
+
+
+def rate_limit_args(options: RateLimitOptions | None = None) -> list[str]:
+    return (options or RateLimitOptions()).to_args()
+
+
 def map_android_arch_to_goarch(raw: str | None) -> str | None:
     """Преобразует вывод `uname -m` или `ro.product.cpu.abi` в `GOARCH`."""
     token = (raw or "").strip().lower()
@@ -327,10 +452,20 @@ def build_tspu_sim_args(
     port: int = TSPU_SIM_PORT,
     so_mark: int = TSPU_SIM_SO_MARK,
     remote_bin: str = TSPU_SIM_REMOTE_BIN,
+    rate_limit: RateLimitOptions | None = None,
+    control_port: int = TSPU_SIM_CONTROL_PORT,
+    icmp_nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
+    icmp_mute_chain: str = ICMP_MUTE_CHAIN,
 ) -> list[str]:
     """Собирает CLI-аргументы запуска `tspu-sim` на Android-эмуляторе."""
     normalized_policy = normalize_sni_policy(sni_policy)
     normalized_sni = normalize_allow_sni(allow_sni)
+    if not 1 <= control_port <= 65535:
+        raise StandError(f"Порт контрольного интерфейса tspu-sim вне диапазона: {control_port}")
+    if not 0 <= icmp_nflog_group <= 65535:
+        raise StandError(f"NFLOG-группа ICMP tspu-sim вне диапазона: {icmp_nflog_group}")
+    if not _CHAIN_NAME_RE.match(icmp_mute_chain):
+        raise StandError(f"Некорректное имя цепочки ICMP-немоты: {icmp_mute_chain!r}")
     return [
         remote_bin,
         "--listen",
@@ -345,6 +480,13 @@ def build_tspu_sim_args(
         f"0x{so_mark:x}",
         "--iface",
         cell_interface,
+        "--control-listen",
+        f"127.0.0.1:{control_port}",
+        "--icmp-nflog-group",
+        str(icmp_nflog_group),
+        "--icmp-mute-chain",
+        icmp_mute_chain,
+        *rate_limit_args(rate_limit),
     ]
 
 
@@ -358,6 +500,19 @@ _TSPU_SIM_VALUE_FLAGS: frozenset[str] = frozenset(
         "iface",
         "blackhole-timeout",
         "dial-timeout",
+        "control-listen",
+        "control-cmd",
+        "rate-limit",
+        "tcp-cap",
+        "tcp-lag",
+        "tcp-block",
+        "tcp-window",
+        "icmp-cap",
+        "icmp-window",
+        "icmp-quiet-recovery",
+        "icmp-mute-drop-rate",
+        "icmp-nflog-group",
+        "icmp-mute-chain",
     }
 )
 
@@ -444,11 +599,18 @@ def parse_tspu_sim_cmdline(
     return port, sni_policy, tuple(allow_sni_list)
 
 
-def build_profile_rules(profile: str, allow_ips: Iterable[str] | None = None) -> list[list[str]]:
+def build_profile_rules(
+    profile: str,
+    allow_ips: Iterable[str] | None = None,
+    *,
+    nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
+) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL` в таблице `filter` (без `-A RUMAP_WL`)."""
     normalized = normalize_profile(profile)
     if normalized == "off":
         return []
+    if not 0 <= nflog_group <= 65535:
+        raise StandError(f"NFLOG-группа ICMP вне диапазона: {nflog_group}")
 
     whitelist = allowed_ips(allow_ips)
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
@@ -457,6 +619,19 @@ def build_profile_rules(profile: str, allow_ips: Iterable[str] | None = None) ->
         for ip in whitelist:
             rules.append(["-d", ip, "-j", "RETURN"])
         rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
+        if nflog_group > 0:
+            rules.append(
+                [
+                    "-p",
+                    "icmp",
+                    "--icmp-type",
+                    "echo-request",
+                    "-j",
+                    "NFLOG",
+                    "--nflog-group",
+                    str(nflog_group),
+                ]
+            )
         rules.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
         return rules
 
@@ -743,6 +918,111 @@ def _jump_matches(
     return True
 
 
+def _control_command_argv(
+    remote_bin: str, mode: str, control_port: int
+) -> list[str]:
+    return [
+        remote_bin,
+        "--control-cmd",
+        mode,
+        "--control-listen",
+        f"127.0.0.1:{control_port}",
+    ]
+
+
+def _run_control_command(
+    runner: CommandRunner,
+    *,
+    mode: str,
+    control_port: int,
+    remote_bin: str,
+    device: str | None,
+    adb_bin: str,
+    timeout_s: float,
+) -> CommandResult:
+    argv = [adb_bin]
+    if device:
+        argv.extend(["-s", device])
+    argv.extend(
+        ["shell", shlex.join(_control_command_argv(remote_bin, mode, control_port))]
+    )
+    return runner.run(argv, timeout=timeout_s)
+
+
+def _parse_control_json(result: CommandResult) -> dict[str, Any] | None:
+    text = result.stdout_text.strip()
+    if not text:
+        return None
+    candidates = [text]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        candidates.append(lines[-1])
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def query_tspu_sim_status(
+    runner: CommandRunner,
+    *,
+    control_port: int = TSPU_SIM_CONTROL_PORT,
+    remote_bin: str = TSPU_SIM_REMOTE_BIN,
+    device: str | None = None,
+    adb_bin: str = "adb",
+    timeout_s: float = 10.0,
+) -> dict[str, Any] | None:
+    """Читает `GET /status` через встроенный клиент `tspu-sim --control-cmd status`."""
+    result = _run_control_command(
+        runner,
+        mode="status",
+        control_port=control_port,
+        remote_bin=remote_bin,
+        device=device,
+        adb_bin=adb_bin,
+        timeout_s=timeout_s,
+    )
+    if result.returncode != 0:
+        return None
+    return _parse_control_json(result)
+
+
+def reset_buckets(
+    runner: CommandRunner,
+    *,
+    control_port: int = TSPU_SIM_CONTROL_PORT,
+    remote_bin: str = TSPU_SIM_REMOTE_BIN,
+    device: str | None = None,
+    adb_bin: str = "adb",
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Сбрасывает окна через `POST /reset` и возвращает обновлённый статус."""
+    result = _run_control_command(
+        runner,
+        mode="reset",
+        control_port=control_port,
+        remote_bin=remote_bin,
+        device=device,
+        adb_bin=adb_bin,
+        timeout_s=timeout_s,
+    )
+    if result.returncode != 0:
+        details = result.stderr_text.strip() or result.stdout_text.strip() or f"код {result.returncode}"
+        raise StandError(f"Не удалось сбросить окна tspu-sim: {details}")
+    payload = _parse_control_json(result)
+    if payload is None:
+        details = result.stdout_text.strip() or "пустой ответ"
+        raise StandError(f"tspu-sim --control-cmd reset вернул не-JSON ответ: {details}")
+    error = payload.get("error")
+    if error:
+        raise StandError(f"tspu-sim --control-cmd reset завершился с ошибкой: {error}")
+    return payload
+
+
 class NetEmulationClient:
     """Клиент `adb`/`iptables`/`tspu-sim` для программной эмуляции БС на сотовом интерфейсе."""
 
@@ -758,6 +1038,8 @@ class NetEmulationClient:
         tspu_sim_cache_dir: Path | None = None,
         tspu_sim_port: int = TSPU_SIM_PORT,
         tspu_sim_so_mark: int = TSPU_SIM_SO_MARK,
+        tspu_sim_control_port: int = TSPU_SIM_CONTROL_PORT,
+        tspu_sim_icmp_nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
     ) -> None:
         self.device = device
         self._adb_bin = adb_bin
@@ -776,6 +1058,8 @@ class NetEmulationClient:
         )
         self.tspu_sim_port = tspu_sim_port
         self.tspu_sim_so_mark = tspu_sim_so_mark
+        self.tspu_sim_control_port = tspu_sim_control_port
+        self.tspu_sim_icmp_nflog_group = tspu_sim_icmp_nflog_group
 
     @property
     def adb_bin(self) -> str:
@@ -937,6 +1221,9 @@ class NetEmulationClient:
         return log_res.stdout_text.strip()
 
     def _stop_tspu_sim(self) -> None:
+        # Цепочка немоты живёт в ядре и не умирает вместе с процессом: при SIGKILL
+        # её нужно снимать здесь, иначе DROP останется до перезагрузки эмулятора.
+        self._cleanup_icmp_mute_chain()
         pid_file = shlex.quote(TSPU_SIM_REMOTE_PID)
         stop_script = (
             "pkill -x tspu-sim 2>/dev/null || true; "
@@ -973,6 +1260,7 @@ class NetEmulationClient:
         cell_interface: str,
         sni_policy: str,
         allow_sni: Sequence[str],
+        rate_limit: RateLimitOptions | None = None,
     ) -> int:
         self._stop_tspu_sim()
         cmd = build_tspu_sim_args(
@@ -982,6 +1270,9 @@ class NetEmulationClient:
             allow_sni=allow_sni,
             port=self.tspu_sim_port,
             so_mark=self.tspu_sim_so_mark,
+            rate_limit=rate_limit,
+            control_port=self.tspu_sim_control_port,
+            icmp_nflog_group=self.tspu_sim_icmp_nflog_group,
         )
         launch_script = (
             f"nohup {shlex.join(cmd)} </dev/null >{shlex.quote(TSPU_SIM_REMOTE_LOG)} 2>&1 & "
@@ -1110,7 +1401,15 @@ class NetEmulationClient:
             table=None,
         )
 
+    def _cleanup_icmp_mute_chain(self) -> None:
+        """Идемпотентно снимает динамическую ICMP-немоту, пережившую SIGKILL tspu-sim."""
+        for _, rule in self._output_jumps(ICMP_MUTE_CHAIN):
+            self._iptables("-D", "OUTPUT", *rule, check=False)
+        self._iptables("-F", ICMP_MUTE_CHAIN, check=False)
+        self._iptables("-X", ICMP_MUTE_CHAIN, check=False)
+
     def _cleanup_chain(self) -> None:
+        self._cleanup_icmp_mute_chain()
         self._cleanup_nat_chain()
         self._cleanup_filter_chain()
 
@@ -1239,6 +1538,27 @@ class NetEmulationClient:
             )
         return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
 
+    def query_rate_limits(self) -> dict[str, Any] | None:
+        return query_tspu_sim_status(
+            self.runner,
+            control_port=self.tspu_sim_control_port,
+            remote_bin=TSPU_SIM_REMOTE_BIN,
+            device=self.device,
+            adb_bin=self.adb_bin,
+            timeout_s=self.timeout_s,
+        )
+
+    def reset_buckets(self) -> dict[str, Any]:
+        self._ensure_root()
+        return reset_buckets(
+            self.runner,
+            control_port=self.tspu_sim_control_port,
+            remote_bin=TSPU_SIM_REMOTE_BIN,
+            device=self.device,
+            adb_bin=self.adb_bin,
+            timeout_s=self.timeout_s,
+        )
+
     def _collect_status(self) -> NetStatus:
         _, rules = self._read_chain_state(CHAIN_NAME)
         staging_exists, staging_rules = self._read_chain_state(STAGING_CHAIN)
@@ -1254,6 +1574,7 @@ class NetEmulationClient:
 
         snapshot = self._read_connectivity()
         tspu_sim = self._read_tspu_sim_status()
+        rate_limits = self.query_rate_limits() if tspu_sim.running else None
 
         profile = detect_profile(
             rules,
@@ -1309,6 +1630,7 @@ class NetEmulationClient:
             rules=rules + staging_rules,
             nat_rules=nat_rules + nat_staging_rules,
             tspu_sim=tspu_sim,
+            rate_limits=rate_limits,
         )
 
     def apply_profile(
@@ -1319,12 +1641,16 @@ class NetEmulationClient:
         wifi: str | None = None,
         sni_policy: str = DEFAULT_SNI_POLICY,
         allow_sni: Iterable[str] | None = None,
+        rate_limit: RateLimitOptions | None = None,
     ) -> NetStatus:
         normalized = normalize_profile(profile)
         whitelist = normalize_allow_ips(allow_ips)
         wifi_action = normalize_wifi_action(wifi)
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
+        rate_options = (
+            normalize_rate_limit_options(rate_limit) if normalized == "soft" else None
+        )
 
         self._ensure_root()
         cell_interface: str | None = None
@@ -1347,6 +1673,7 @@ class NetEmulationClient:
                     cell_interface=cell_interface,
                     sni_policy=normalized_sni_policy,
                     allow_sni=normalized_allow_sni,
+                    rate_limit=rate_options,
                 )
                 # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
                 nat_touched = True
@@ -1359,7 +1686,14 @@ class NetEmulationClient:
                     cell_interface,
                 )
                 filter_touched = True
-                self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
+                self._replace_chain(
+                    build_profile_rules(
+                        normalized,
+                        whitelist,
+                        nflog_group=self.tspu_sim_icmp_nflog_group,
+                    ),
+                    cell_interface,
+                )
             except Exception:
                 should_cleanup_nat = nat_touched
                 if not should_cleanup_nat:

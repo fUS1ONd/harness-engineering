@@ -1,0 +1,232 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"time"
+)
+
+const (
+	defaultControlListen     = "127.0.0.1:18444"
+	controlReadHeaderTimeout = 5 * time.Second
+	controlReadTimeout       = 10 * time.Second
+	controlWriteTimeout      = 10 * time.Second
+	controlShutdownTimeout   = 5 * time.Second
+	controlCommandTimeout    = 5 * time.Second
+)
+
+func validateControlListen(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid control listen address %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("invalid control listen address %q: host is required (use 127.0.0.1 or %s)", addr, "::1")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	parsed, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("invalid control listen address %q: %w", addr, err)
+	}
+	if !parsed.IsLoopback() {
+		return fmt.Errorf("control listen address %q must be loopback only (127.0.0.1 or ::1)", addr)
+	}
+	return nil
+}
+
+type controlTCPConfig struct {
+	Cap            int     `json:"cap"`
+	ReactionLagSec float64 `json:"reaction_lag_sec"`
+	BlockSec       float64 `json:"block_sec"`
+	WindowSec      float64 `json:"window_sec"`
+}
+
+type controlICMPConfig struct {
+	Cap              int     `json:"cap"`
+	WindowSec        float64 `json:"window_sec"`
+	QuietRecoverySec float64 `json:"quiet_recovery_sec"`
+	MuteDropRate     float64 `json:"mute_drop_rate"`
+}
+
+type controlTCPStatus struct {
+	Enabled       bool             `json:"enabled"`
+	Count         int              `json:"count"`
+	Cap           int              `json:"cap"`
+	HardActive    bool             `json:"hard_active"`
+	HardScheduled bool             `json:"hard_scheduled"`
+	HardStart     *time.Time       `json:"hard_start"`
+	HardUntil     *time.Time       `json:"hard_until"`
+	Config        controlTCPConfig `json:"config"`
+}
+
+type controlICMPStatus struct {
+	Enabled         bool              `json:"enabled"`
+	UniqueCount     int               `json:"unique_count"`
+	Cap             int               `json:"cap"`
+	MuteActive      bool              `json:"mute_active"`
+	MuteUntil       *time.Time        `json:"mute_until"`
+	WindowStart     *time.Time        `json:"window_start"`
+	LastForbiddenAt *time.Time        `json:"last_forbidden_at"`
+	Config          controlICMPConfig `json:"config"`
+}
+
+type controlStatus struct {
+	Preset string            `json:"preset"`
+	TCP    controlTCPStatus  `json:"tcp"`
+	ICMP   controlICMPStatus `json:"icmp"`
+}
+
+func timePointer(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	return &value
+}
+
+type controlHandler struct {
+	preset string
+	tcp    *TCPPenaltyBox
+	icmp   *ICMPWindow
+}
+
+func newControlHandler(preset RateLimitPreset, tcp *TCPPenaltyBox, icmp *ICMPWindow) http.Handler {
+	return &controlHandler{preset: string(preset), tcp: tcp, icmp: icmp}
+}
+
+func (h *controlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/status":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		writeControlJSON(w, http.StatusOK, h.snapshot())
+	case "/reset":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := h.reset(); err != nil {
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeControlJSON(w, http.StatusOK, h.snapshot())
+	default:
+		writeControlJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func (h *controlHandler) reset() error {
+	if h.tcp != nil {
+		h.tcp.Reset()
+	}
+	if h.icmp != nil {
+		if err := h.icmp.Reset(); err != nil {
+			return fmt.Errorf("reset icmp window: %w", err)
+		}
+	}
+	return nil
+}
+
+func (h *controlHandler) snapshot() controlStatus {
+	status := controlStatus{
+		Preset: h.preset,
+		TCP: controlTCPStatus{
+			Config: controlTCPConfig{},
+		},
+		ICMP: controlICMPStatus{
+			Config: controlICMPConfig{},
+		},
+	}
+	if h.tcp != nil {
+		cfg := h.tcp.Config()
+		snap := h.tcp.Snapshot()
+		status.TCP = controlTCPStatus{
+			Enabled:       snap.Enabled,
+			Count:         snap.Entries,
+			Cap:           snap.Cap,
+			HardActive:    snap.HardActive,
+			HardScheduled: snap.HardScheduled,
+			HardStart:     timePointer(snap.HardStart),
+			HardUntil:     timePointer(snap.HardUntil),
+			Config: controlTCPConfig{
+				Cap:            cfg.Cap,
+				ReactionLagSec: cfg.ReactionLag.Seconds(),
+				BlockSec:       cfg.Block.Seconds(),
+				WindowSec:      cfg.Window.Seconds(),
+			},
+		}
+	}
+	if h.icmp != nil {
+		snap := h.icmp.Snapshot()
+		status.ICMP = controlICMPStatus{
+			Enabled:         snap.Enabled,
+			UniqueCount:     snap.UniqueCount,
+			Cap:             snap.Cap,
+			MuteActive:      snap.MuteActive,
+			MuteUntil:       timePointer(snap.MuteUntil),
+			WindowStart:     timePointer(snap.WindowStart),
+			LastForbiddenAt: timePointer(snap.LastForbiddenAt),
+			Config: controlICMPConfig{
+				Cap:              snap.Config.Cap,
+				WindowSec:        snap.Config.Window.Seconds(),
+				QuietRecoverySec: snap.Config.QuietRecovery.Seconds(),
+				MuteDropRate:     snap.Config.MuteDropRate,
+			},
+		}
+	}
+	return status
+}
+
+func methodNotAllowed(w http.ResponseWriter, allowed string) {
+	w.Header().Set("Allow", allowed)
+	writeControlJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+}
+
+func writeControlJSON(w http.ResponseWriter, code int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func controlBaseURL(listenAddr string) string {
+	return "http://" + listenAddr
+}
+
+func runControlCommand(kind, baseURL string, timeout time.Duration) ([]byte, error) {
+	var method, path string
+	switch kind {
+	case "status":
+		method, path = http.MethodGet, "/status"
+	case "reset":
+		method, path = http.MethodPost, "/reset"
+	default:
+		return nil, fmt.Errorf("invalid control command %q: expected status or reset", kind)
+	}
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest(method, strings.TrimRight(baseURL, "/")+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build control request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("control %s request: %w", kind, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read control %s response: %w", kind, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("control %s failed: %s: %s", kind, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return body, nil
+}

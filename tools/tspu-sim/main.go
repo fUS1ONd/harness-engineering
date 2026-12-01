@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -16,10 +18,24 @@ import (
 
 const icmpTickInterval = 500 * time.Millisecond
 
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string { return e.err.Error() }
+
+func (e *exitCodeError) Unwrap() error { return e.err }
+
 func main() {
 	if err := run(); err != nil {
 		log.Printf("tspu-sim: %v", err)
-		os.Exit(1)
+		code := 1
+		var coded *exitCodeError
+		if errors.As(err, &coded) {
+			code = coded.code
+		}
+		os.Exit(code)
 	}
 }
 
@@ -32,8 +48,34 @@ func run() error {
 	iface := flag.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
 	blackholeTimeout := flag.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
 	dialTimeout := flag.Duration("dial-timeout", defaultDialTimeout, "upstream dial timeout")
+	controlListen := flag.String("control-listen", defaultControlListen, "loopback listen address for the control HTTP API (empty disables it)")
+	controlCmd := flag.String("control-cmd", "", "run a control client command against --control-listen: status or reset")
 	rateLimit := registerRateLimitFlags(flag.CommandLine)
 	flag.Parse()
+
+	if *controlListen != "" {
+		if err := validateControlListen(*controlListen); err != nil {
+			return &exitCodeError{code: 2, err: err}
+		}
+	}
+	if *controlCmd != "" {
+		if *controlListen == "" {
+			return &exitCodeError{code: 2, err: fmt.Errorf("--control-cmd requires --control-listen")}
+		}
+		body, err := runControlCommand(*controlCmd, controlBaseURL(*controlListen), controlCommandTimeout)
+		if err != nil {
+			return err
+		}
+		if len(body) > 0 {
+			if _, err := os.Stdout.Write(body); err != nil {
+				return fmt.Errorf("write control response: %w", err)
+			}
+			if body[len(body)-1] != '\n' {
+				fmt.Println()
+			}
+		}
+		return nil
+	}
 
 	rateLimitConfig, err := rateLimit.resolve()
 	if err != nil {
@@ -64,12 +106,13 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var icmpWindow *ICMPWindow
 	if rateLimitConfig.ICMP.Enabled() {
 		driver, err := NewIptablesICMPDriver(icmpRuntime.MuteChain, *iface)
 		if err != nil {
 			return fmt.Errorf("icmp mute driver error: %w", err)
 		}
-		icmpWindow, err := NewICMPWindow(ICMPWindowOptions{
+		icmpWindow, err = NewICMPWindow(ICMPWindowOptions{
 			Config:    rateLimitConfig.ICMP,
 			IsWhiteIP: policy.IsWhiteIP,
 			Driver:    driver,
@@ -138,6 +181,39 @@ func run() error {
 		rateLimitConfig.TCP.Block, rateLimitConfig.TCP.Window,
 		rateLimitConfig.ICMP.Cap, rateLimitConfig.ICMP.Window, rateLimitConfig.ICMP.QuietRecovery,
 		rateLimitConfig.ICMP.MuteDropRate, icmpRuntime.NFLogGroup, icmpRuntime.MuteChain)
+
+	if *controlListen != "" {
+		controlLn, err := net.Listen("tcp", *controlListen)
+		if err != nil {
+			return fmt.Errorf("control listen %s: %w", *controlListen, err)
+		}
+		controlSrv := &http.Server{
+			Handler:           newControlHandler(rateLimitConfig.Preset, rateLimiter, icmpWindow),
+			ReadHeaderTimeout: controlReadHeaderTimeout,
+			ReadTimeout:       controlReadTimeout,
+			WriteTimeout:      controlWriteTimeout,
+		}
+		controlDone := make(chan struct{})
+		go func() {
+			defer close(controlDone)
+			if err := controlSrv.Serve(controlLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("control http server stopped: %v", err)
+			}
+		}()
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), controlShutdownTimeout)
+			defer cancel()
+			if err := controlSrv.Shutdown(shutdownCtx); err != nil {
+				log.Printf("control http shutdown: %v", err)
+			}
+		}()
+		defer func() {
+			_ = controlSrv.Close()
+			<-controlDone
+		}()
+		log.Printf("control http listening on %s", controlLn.Addr())
+	}
 
 	if err := srv.Serve(ctx, ln); err != nil {
 		return fmt.Errorf("serve: %w", err)

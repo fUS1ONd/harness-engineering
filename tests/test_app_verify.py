@@ -729,6 +729,48 @@ class CliTests(unittest.TestCase):
                 )
             if cmd == "settings get global wifi_on":
                 return CommandResult(0, b"0\n")
+            if cmd == (
+                "/data/local/tmp/tspu-sim --control-cmd status "
+                "--control-listen 127.0.0.1:18444"
+            ):
+                return CommandResult(
+                    0,
+                    json.dumps(
+                        {
+                            "preset": "mts",
+                            "tcp": {
+                                "enabled": True,
+                                "count": 0,
+                                "cap": 1080,
+                                "hard_active": False,
+                                "hard_scheduled": False,
+                                "hard_start": None,
+                                "hard_until": None,
+                                "config": {
+                                    "cap": 1080,
+                                    "reaction_lag_sec": 19,
+                                    "block_sec": 140,
+                                    "window_sec": 240,
+                                },
+                            },
+                            "icmp": {
+                                "enabled": True,
+                                "unique_count": 0,
+                                "cap": 1500,
+                                "mute_active": False,
+                                "mute_until": None,
+                                "window_start": None,
+                                "last_forbidden_at": None,
+                                "config": {
+                                    "cap": 1500,
+                                    "window_sec": 300,
+                                    "quiet_recovery_sec": 30,
+                                    "mute_drop_rate": 0.85,
+                                },
+                            },
+                        }
+                    ).encode(),
+                )
             if cmd == "pgrep -x tspu-sim":
                 return CommandResult(0, b"9100\n")
             if cmd == shlex.join(["sh", "-c", "tr '\\0' '\\n' < /proc/9100/cmdline"]):

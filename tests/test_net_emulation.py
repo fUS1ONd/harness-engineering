@@ -19,16 +19,22 @@ from app_verify.core import StandError
 from app_verify.net_emulation import (
     CHAIN_NAME,
     DEFAULT_CONTROL_IPS,
+    DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
+    ICMP_MUTE_CHAIN,
     NAT_CHAIN_NAME,
     NAT_STAGING_CHAIN,
     NetEmulationClient,
+    RATE_LIMIT_PRESETS,
     STAGING_CHAIN,
+    TSPU_SIM_CONTROL_PORT,
+    TSPU_SIM_ICMP_NFLOG_GROUP,
     TSPU_SIM_PORT,
     TSPU_SIM_REMOTE_BIN,
     TSPU_SIM_REMOTE_LOG,
     TSPU_SIM_REMOTE_PID,
     TSPU_SIM_SO_MARK,
+    RateLimitOptions,
     TspuSimStatus,
     allowed_ips,
     build_nat_rules,
@@ -39,9 +45,13 @@ from app_verify.net_emulation import (
     map_android_arch_to_goarch,
     normalize_allow_ips,
     normalize_allow_sni,
+    normalize_rate_limit_options,
+    normalize_rate_limit_preset,
     normalize_sni_policy,
     parse_connectivity,
     parse_tspu_sim_cmdline,
+    query_tspu_sim_status,
+    reset_buckets,
     validate_cell_interface,
 )
 
@@ -135,6 +145,9 @@ class _FakeAdb:
         tspu_sim_unkillable: bool = False,
         tspu_sim_log: str = "",
         go_build_error: str | None = None,
+        control_status: dict[str, Any] | None = None,
+        reset_status: dict[str, Any] | None = None,
+        control_error: str | None = None,
     ) -> None:
         self.connectivity = connectivity
         self.wifi_on = wifi_on
@@ -146,6 +159,10 @@ class _FakeAdb:
         self.tspu_sim_unkillable = tspu_sim_unkillable
         self.tspu_sim_log = tspu_sim_log
         self.go_build_error = go_build_error
+        self.control_status = control_status
+        self.reset_status = reset_status
+        self.control_error = control_error
+        self.control_calls: list[str] = []
 
         self.chains: dict[str, list[list[str]]] = {}
         if chain_rules is not None:
@@ -225,6 +242,8 @@ class _FakeAdb:
             return _fail(f"unexpected adb invocation: {rest}")
 
         remote = shlex.split(rest[1]) if len(rest) > 1 else []
+        if remote[:1] == [TSPU_SIM_REMOTE_BIN] and "--control-cmd" in remote:
+            return self._handle_control_command(remote)
         if remote == ["dumpsys", "connectivity"]:
             return _ok(self.connectivity)
         if remote == ["settings", "get", "global", "wifi_on"]:
@@ -296,6 +315,16 @@ class _FakeAdb:
         if remote and remote[0] == "iptables":
             return self._iptables(remote[1:])
         return _fail(f"unexpected shell invocation: {remote}")
+
+    def _handle_control_command(self, argv: list[str]) -> CommandResult:
+        mode = argv[argv.index("--control-cmd") + 1]
+        self.control_calls.append(mode)
+        if self.control_error is not None:
+            return _fail(self.control_error)
+        payload = self.reset_status if mode == "reset" and self.reset_status is not None else self.control_status
+        if payload is None:
+            return _fail("tspu-sim: control endpoint is unavailable")
+        return _ok(json.dumps(payload))
 
     def _handle_go(
         self, args: list[str], *, env: dict[str, str] | None
@@ -596,11 +625,42 @@ class RuleGenerationTests(unittest.TestCase):
             for ip in (*DEFAULT_WHITELISTED_IPS, "1.2.3.4", "5.6.7.8")
         )
         expected.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
+        expected.append(
+            [
+                "-p",
+                "icmp",
+                "--icmp-type",
+                "echo-request",
+                "-j",
+                "NFLOG",
+                "--nflog-group",
+                str(TSPU_SIM_ICMP_NFLOG_GROUP),
+            ]
+        )
         expected.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
         self.assertEqual(rules, expected)
         rendered = " ".join(" ".join(rule) for rule in rules)
         self.assertNotIn("53", rendered)
         self.assertNotIn("-p tcp", rendered)
+
+    def test_soft_filter_emits_nflog_before_icmp_drop_and_can_disable_it(self) -> None:
+        rules = build_profile_rules("soft", nflog_group=7)
+        nflog_index = next(
+            index for index, rule in enumerate(rules) if "NFLOG" in rule
+        )
+        drop_index = next(
+            index
+            for index, rule in enumerate(rules)
+            if rule[-2:] == ["-j", "DROP"] and rule[1:2] == ["icmp"]
+        )
+        self.assertLess(nflog_index, drop_index)
+        self.assertEqual(rules[nflog_index][-2:], ["--nflog-group", "7"])
+
+        without_nflog = build_profile_rules("soft", nflog_group=0)
+        self.assertFalse(any("NFLOG" in rule for rule in without_nflog))
+        self.assertEqual(
+            without_nflog[-1], ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        )
 
     def test_soft_nat_redirects_tcp_443_and_80_with_so_mark_and_safety_exclusions(self) -> None:
         rules = build_nat_rules("soft")
@@ -774,8 +834,87 @@ class RuleGenerationTests(unittest.TestCase):
                 f"0x{TSPU_SIM_SO_MARK:x}",
                 "--iface",
                 "rmnet_data0",
+                "--control-listen",
+                f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}",
+                "--icmp-nflog-group",
+                str(TSPU_SIM_ICMP_NFLOG_GROUP),
+                "--icmp-mute-chain",
+                ICMP_MUTE_CHAIN,
+                "--rate-limit",
+                DEFAULT_RATE_LIMIT_PRESET,
             ],
         )
+
+    def test_build_tspu_sim_args_supports_presets_and_overrides(self) -> None:
+        base = dict(allow_ips=DEFAULT_WHITELISTED_IPS, cell_interface="rmnet_data0")
+
+        for preset in RATE_LIMIT_PRESETS:
+            with self.subTest(preset=preset):
+                argv = build_tspu_sim_args(
+                    **base, rate_limit=RateLimitOptions(preset=preset)
+                )
+                self.assertEqual(argv[argv.index("--rate-limit") + 1], preset)
+
+        argv = build_tspu_sim_args(
+            **base,
+            rate_limit=RateLimitOptions(
+                preset="fast",
+                tcp_cap=20,
+                tcp_lag=1,
+                tcp_block="2s",
+                tcp_window=3.5,
+                icmp_cap=7,
+                icmp_window="30s",
+                icmp_quiet_recovery=5,
+                icmp_mute_drop_rate=0.5,
+            ),
+        )
+        for flag, value in (
+            ("--rate-limit", "fast"),
+            ("--tcp-cap", "20"),
+            ("--tcp-lag", "1s"),
+            ("--tcp-block", "2s"),
+            ("--tcp-window", "3.5s"),
+            ("--icmp-cap", "7"),
+            ("--icmp-window", "30s"),
+            ("--icmp-quiet-recovery", "5s"),
+            ("--icmp-mute-drop-rate", "0.5"),
+        ):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
+    def test_rate_limit_options_validation(self) -> None:
+        self.assertEqual(normalize_rate_limit_preset(None), DEFAULT_RATE_LIMIT_PRESET)
+        with self.assertRaises(StandError):
+            normalize_rate_limit_preset("bogus")
+        with self.assertRaises(StandError):
+            normalize_rate_limit_options(RateLimitOptions(tcp_cap=-1))
+        with self.assertRaises(StandError):
+            normalize_rate_limit_options(RateLimitOptions(tcp_lag=-1))
+        with self.assertRaises(StandError):
+            normalize_rate_limit_options(RateLimitOptions(tcp_window="soon"))
+        with self.assertRaises(StandError):
+            normalize_rate_limit_options(RateLimitOptions(icmp_mute_drop_rate=1.5))
+        with self.assertRaises(StandError):
+            build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                control_port=0,
+            )
+        with self.assertRaises(StandError):
+            build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                icmp_nflog_group=-1,
+            )
+
+    def test_parse_tspu_sim_cmdline_ignores_new_value_flags(self) -> None:
+        raw = (
+            b"/data/local/tmp/tspu-sim\x00--listen\x00:19443\x00"
+            b"--control-listen\x00127.0.0.1:18444\x00--rate-limit\x00fast\x00"
+            b"--tcp-cap\x0020\x00--tcp-lag\x001s\x00--icmp-window\x0030s\x00"
+            b"--icmp-mute-drop-rate\x000.5\x00--sni-policy\x00strict-sni\x00"
+        )
+        self.assertEqual(parse_tspu_sim_cmdline(raw), (19443, "strict-sni", ()))
 
     def test_invalid_ipv4_and_profile_are_rejected(self) -> None:
         for bad in ("300.1.1.1", "not-an-ip", "1.2.3"):
@@ -791,7 +930,10 @@ class TspuSimDeliveryAndLifecycleTests(_ClientTestMixin, unittest.TestCase):
 
     @staticmethod
     def _mutating_iptables_calls(calls: list[list[str]]) -> list[list[str]]:
-        return [call for call in calls if "-S" not in call]
+        # Очистка динамической ICMP-немоты — страховка, а не применение профиля.
+        return [
+            call for call in calls if "-S" not in call and ICMP_MUTE_CHAIN not in call
+        ]
 
     def test_soft_builds_pushes_and_caches_binary_by_sha256(self) -> None:
         fake = _FakeAdb(uname_m="x86_64")
@@ -1259,6 +1401,46 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertTrue(status.wifi_enabled)
 
 
+class IcmpMuteCleanupTests(_ClientTestMixin, unittest.TestCase):
+    @staticmethod
+    def _seed_mute_chain(fake: _FakeAdb) -> None:
+        fake.chains[ICMP_MUTE_CHAIN] = [
+            ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        ]
+        fake.output_rules.insert(0, ["-o", "rmnet_data0", "-j", ICMP_MUTE_CHAIN])
+
+    def _assert_mute_chain_gone(self, fake: _FakeAdb) -> None:
+        self.assertNotIn(ICMP_MUTE_CHAIN, fake.chains)
+        self.assertFalse(
+            any(rule[-1] == ICMP_MUTE_CHAIN for rule in fake.output_rules)
+        )
+
+    def test_off_hard_and_down_remove_dynamic_icmp_mute_chain(self) -> None:
+        for profile in ("off", "hard", "down"):
+            with self.subTest(profile=profile):
+                fake = _FakeAdb()
+                self._seed_mute_chain(fake)
+                self._client(fake).apply_profile(profile)
+                self._assert_mute_chain_gone(fake)
+
+    def test_stop_tspu_sim_removes_dynamic_icmp_mute_chain(self) -> None:
+        fake = _FakeAdb(tspu_sim_pid=4321)
+        self._seed_mute_chain(fake)
+        self._client(fake)._stop_tspu_sim()
+        self._assert_mute_chain_gone(fake)
+        self.assertFalse(fake.tspu_sim_running)
+
+    def test_reapplying_soft_removes_stale_icmp_mute_chain(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+        client.apply_profile("soft")
+        self._seed_mute_chain(fake)
+
+        client.apply_profile("soft")
+
+        self._assert_mute_chain_gone(fake)
+
+
 class StatusTests(_ClientTestMixin, unittest.TestCase):
     def test_detects_every_profile_from_actual_rules(self) -> None:
         cases = (
@@ -1469,6 +1651,101 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(extract_allowed_ips(real_hard), ("77.88.55.242",))
         self.assertEqual(detect_profile(real_down, []), "down")
         self.assertEqual(extract_allowed_ips(real_down), ())
+
+    def test_status_includes_rate_limits_from_control_endpoint(self) -> None:
+        control_status = {
+            "preset": "fast",
+            "tcp": {
+                "enabled": True,
+                "count": 5,
+                "cap": 150,
+                "hard_active": True,
+                "hard_scheduled": True,
+                "hard_start": "2026-12-01T12:00:00Z",
+                "hard_until": "2026-12-01T12:00:20Z",
+                "config": {
+                    "cap": 150,
+                    "reaction_lag_sec": 3,
+                    "block_sec": 20,
+                    "window_sec": 45,
+                },
+            },
+            "icmp": {
+                "enabled": True,
+                "unique_count": 7,
+                "cap": 150,
+                "mute_active": True,
+                "mute_until": "2026-12-01T12:00:45Z",
+                "window_start": "2026-12-01T12:00:00Z",
+                "last_forbidden_at": "2026-12-01T12:00:10Z",
+                "config": {
+                    "cap": 150,
+                    "window_sec": 45,
+                    "quiet_recovery_sec": 10,
+                    "mute_drop_rate": 0.85,
+                },
+            },
+        }
+        fake = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+            control_status=control_status,
+        )
+
+        status = self._client(fake).status()
+
+        self.assertEqual(fake.control_calls, ["status"])
+        self.assertEqual(status.rate_limits, control_status)
+        self.assertEqual(status.to_dict()["rate_limits"], control_status)
+
+    def test_status_tolerates_unavailable_control_endpoint(self) -> None:
+        fake = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+            control_error="connection refused",
+        )
+
+        status = self._client(fake).status()
+
+        self.assertIsNone(status.rate_limits)
+        self.assertIsNone(status.to_dict()["rate_limits"])
+
+    def test_query_and_reset_buckets_use_control_commands(self) -> None:
+        control_status = {"preset": "mts", "tcp": {"count": 1}, "icmp": {"unique_count": 2}}
+        reset_status = {"preset": "mts", "tcp": {"count": 0}, "icmp": {"unique_count": 0}}
+        fake = _FakeAdb(
+            tspu_sim_pid=4242,
+            control_status=control_status,
+            reset_status=reset_status,
+        )
+
+        self.assertEqual(
+            query_tspu_sim_status(
+                fake,
+                device="127.0.0.1:15565",
+                adb_bin="/fake/adb",
+                timeout_s=5.0,
+            ),
+            control_status,
+        )
+        self.assertEqual(self._client(fake).reset_buckets(), reset_status)
+        self.assertEqual(fake.control_calls, ["status", "reset"])
+
+    def test_reset_buckets_raises_stand_error_when_sim_unavailable(self) -> None:
+        fake = _FakeAdb(control_error="tspu-sim: control endpoint is unavailable")
+        with self.assertRaisesRegex(StandError, "сбросить окна"):
+            reset_buckets(
+                fake,
+                device="127.0.0.1:15565",
+                adb_bin="/fake/adb",
+                timeout_s=5.0,
+            )
 
     def test_status_to_dict_contains_expected_keys(self) -> None:
         fake = _FakeAdb(
@@ -1951,6 +2228,153 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(out_text, "")
         self.assertIn("bad;domain", err_text)
         self.assertEqual(fake.calls, [])
+
+    def test_profile_soft_forwards_rate_limit_preset_and_overrides(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(
+            fake,
+            [
+                "net",
+                "profile",
+                "soft",
+                "--rate-limit",
+                "fast",
+                "--tcp-cap",
+                "20",
+                "--tcp-lag",
+                "1",
+                "--tcp-block",
+                "2s",
+                "--tcp-window",
+                "3.5",
+                "--icmp-cap",
+                "7",
+                "--icmp-window",
+                "30s",
+                "--icmp-quiet-recovery",
+                "5",
+                "--icmp-mute-drop-rate",
+                "0.5",
+                "--json",
+            ],
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["profile"], "soft")
+        launched = fake.tspu_sim_launches[0]
+        for flag, value in (
+            ("--rate-limit", "fast"),
+            ("--tcp-cap", "20"),
+            ("--tcp-lag", "1s"),
+            ("--tcp-block", "2s"),
+            ("--tcp-window", "3.5s"),
+            ("--icmp-cap", "7"),
+            ("--icmp-window", "30s"),
+            ("--icmp-quiet-recovery", "5s"),
+            ("--icmp-mute-drop-rate", "0.5"),
+            ("--control-listen", f"127.0.0.1:{TSPU_SIM_CONTROL_PORT}"),
+            ("--icmp-nflog-group", str(TSPU_SIM_ICMP_NFLOG_GROUP)),
+            ("--icmp-mute-chain", ICMP_MUTE_CHAIN),
+        ):
+            self.assertEqual(launched[launched.index(flag) + 1], value)
+
+    def test_profile_soft_without_rate_flags_uses_mts_preset(self) -> None:
+        fake = _FakeAdb()
+        rc, _out, _err = self._run(fake, ["net", "profile", "soft"])
+
+        self.assertEqual(rc, 0)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(
+            launched[launched.index("--rate-limit") + 1], DEFAULT_RATE_LIMIT_PRESET
+        )
+
+    def test_profile_soft_rejects_invalid_rate_limit_before_adb(self) -> None:
+        fake = _FakeAdb()
+        rc, out, _err = self._run(
+            fake,
+            ["--json", "net", "profile", "soft", "--icmp-mute-drop-rate", "1.5"],
+        )
+
+        self.assertEqual(rc, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertIn("icmp-mute-drop-rate", payload["error"])
+        self.assertEqual(fake.calls, [])
+
+    def test_status_text_and_json_include_rate_limits(self) -> None:
+        control_status = {
+            "preset": "fast",
+            "tcp": {
+                "enabled": True,
+                "count": 3,
+                "cap": 150,
+                "hard_active": False,
+                "hard_scheduled": True,
+                "hard_start": None,
+                "hard_until": "2026-12-01T12:00:20Z",
+                "config": {"cap": 150, "reaction_lag_sec": 3, "block_sec": 20, "window_sec": 45},
+            },
+            "icmp": {
+                "enabled": True,
+                "unique_count": 4,
+                "cap": 150,
+                "mute_active": True,
+                "mute_until": "2026-12-01T12:00:45Z",
+                "window_start": None,
+                "last_forbidden_at": None,
+                "config": {
+                    "cap": 150,
+                    "window_sec": 45,
+                    "quiet_recovery_sec": 10,
+                    "mute_drop_rate": 0.85,
+                },
+            },
+        }
+        fake = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4321,
+            control_status=control_status,
+        )
+
+        rc, out, err = self._run(fake, ["net", "status"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("rate_limits.preset: fast", out)
+        self.assertIn("rate_limits.tcp: count=3/150 hard_active=false", out)
+        self.assertIn("rate_limits.icmp: unique_count=4/150 mute_active=true", out)
+
+        rc, out, _err = self._run(fake, ["net", "status", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["rate_limits"], control_status)
+
+    def test_reset_buckets_cli_text_and_json(self) -> None:
+        reset_status = {
+            "preset": "mts",
+            "tcp": {"enabled": True, "count": 0, "cap": 1080, "hard_active": False,
+                    "hard_scheduled": False, "hard_start": None, "hard_until": None,
+                    "config": {"cap": 1080, "reaction_lag_sec": 19, "block_sec": 140, "window_sec": 240}},
+            "icmp": {"enabled": True, "unique_count": 0, "cap": 1500, "mute_active": False,
+                     "mute_until": None, "window_start": None, "last_forbidden_at": None,
+                     "config": {"cap": 1500, "window_sec": 300, "quiet_recovery_sec": 30, "mute_drop_rate": 0.85}},
+        }
+        fake = _FakeAdb(tspu_sim_pid=4321, reset_status=reset_status)
+
+        rc, out, err = self._run(fake, ["net", "reset-buckets"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("rate_limits.preset: mts", out)
+        self.assertIn("rate_limits.tcp: count=0/1080", out)
+
+        rc, out, _err = self._run(fake, ["net", "reset-buckets", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["rate_limits"], reset_status)
 
     def test_reset_json_mode(self) -> None:
         fake = _FakeAdb(
