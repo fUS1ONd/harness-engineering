@@ -19,7 +19,9 @@ import secrets
 import shlex
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -59,10 +61,45 @@ TSPU_SIM_REMOTE_PID = "/data/local/tmp/tspu-sim.pid"
 TSPU_SIM_REMOTE_LOG = "/data/local/tmp/tspu-sim.log"
 TSPU_SIM_CONTROL_PORT = 18444
 TSPU_SIM_ICMP_NFLOG_GROUP = 42
+TSPU_SIM_READY_TIMEOUT_S = 3.0
+TSPU_SIM_READY_POLL_INTERVAL_S = 0.05
 ICMP_MUTE_CHAIN = "RUMAP_WL_ICMP_MUTE"
 
 RATE_LIMIT_PRESETS: tuple[str, ...] = ("mts", "fast", "off")
 DEFAULT_RATE_LIMIT_PRESET = "mts"
+
+_RATE_LIMIT_PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
+    "mts": {
+        "tcp_cap": 1080,
+        "tcp_lag": "19s",
+        "tcp_block": "140s",
+        "tcp_window": "240s",
+        "icmp_cap": 1500,
+        "icmp_window": "300s",
+        "icmp_quiet_recovery": "30s",
+        "icmp_mute_drop_rate": 0.85,
+    },
+    "fast": {
+        "tcp_cap": 120,
+        "tcp_lag": "3s",
+        "tcp_block": "30s",
+        "tcp_window": "150s",
+        "icmp_cap": 120,
+        "icmp_window": "150s",
+        "icmp_quiet_recovery": "10s",
+        "icmp_mute_drop_rate": 0.85,
+    },
+    "off": {
+        "tcp_cap": 0,
+        "tcp_lag": "0s",
+        "tcp_block": "0s",
+        "tcp_window": "0s",
+        "icmp_cap": 0,
+        "icmp_window": "0s",
+        "icmp_quiet_recovery": "0s",
+        "icmp_mute_drop_rate": 0.0,
+    },
+}
 
 DEFAULT_GO_CANDIDATES: tuple[str, ...] = ("/usr/local/go/bin/go",)
 DEFAULT_TSPU_SIM_SRC_DIR = Path(__file__).resolve().parent.parent / "tools" / "tspu-sim"
@@ -89,8 +126,19 @@ _INTERFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$")
 _SNI_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHAIN_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,28}$")
-_RATE_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)$")
+_RATE_DURATION_RE = re.compile(r"^(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+$")
+_RATE_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)")
 _RATE_NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_DURATION_UNIT_SECONDS: dict[str, Decimal] = {
+    "ns": Decimal("1e-9"),
+    "us": Decimal("1e-6"),
+    "µs": Decimal("1e-6"),
+    "μs": Decimal("1e-6"),
+    "ms": Decimal("1e-3"),
+    "s": Decimal("1"),
+    "m": Decimal("60"),
+    "h": Decimal("3600"),
+}
 _FORBIDDEN_EXACT = frozenset({"lo", "wlan0"})
 _FORBIDDEN_PREFIXES = ("tun", "wlan")
 _ICMP_ECHO_REQUEST_TYPES = frozenset({"echo-request", "8", "8/0"})
@@ -307,6 +355,22 @@ def _validate_nflog_group(value: int, *, flag: str = "--icmp-nflog-group") -> in
     return value
 
 
+def _format_plain_seconds(value: int | float) -> str:
+    if isinstance(value, int):
+        return f"{value}s"
+    text = format(Decimal(str(value)), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{text or '0'}s"
+
+
+def _parse_rate_duration_seconds(text: str) -> Decimal:
+    total = Decimal("0")
+    for amount, unit in _RATE_DURATION_PART_RE.findall(text):
+        total += Decimal(amount) * _DURATION_UNIT_SECONDS[unit]
+    return total
+
+
 def _format_rate_duration(value: float | int | str | None, *, flag: str) -> str | None:
     if value is None:
         return None
@@ -315,7 +379,7 @@ def _format_rate_duration(value: float | int | str | None, *, flag: str) -> str 
     if isinstance(value, (int, float)):
         if not math.isfinite(value) or value < 0:
             raise StandError(f"{flag} должен быть неотрицательным числом секунд, получено: {value!r}")
-        return f"{float(value):g}s"
+        return _format_plain_seconds(value)
     text = str(value).strip().lower()
     if not text:
         raise StandError(f"Пустое значение {flag}")
@@ -325,7 +389,7 @@ def _format_rate_duration(value: float | int | str | None, *, flag: str) -> str 
         return text
     raise StandError(
         f"Некорректное значение {flag}: {value!r} "
-        "(ожидается число секунд или Go-duration, например 19 или 19s)"
+        "(ожидается число секунд или Go-duration, например 19, 19s или 2m30s)"
     )
 
 
@@ -338,6 +402,59 @@ def _validate_mute_drop_rate(value: float | None) -> float | None:
     if not math.isfinite(rate) or rate < 0 or rate > 1:
         raise StandError(f"--icmp-mute-drop-rate должен быть в диапазоне [0, 1], получено: {value!r}")
     return rate
+
+
+def _validate_rate_limit_cross_fields(options: RateLimitOptions) -> None:
+    defaults = _RATE_LIMIT_PRESET_DEFAULTS[options.preset]
+    tcp_cap = defaults["tcp_cap"] if options.tcp_cap is None else options.tcp_cap
+    tcp_block_raw = defaults["tcp_block"] if options.tcp_block is None else str(options.tcp_block)
+    tcp_window_raw = defaults["tcp_window"] if options.tcp_window is None else str(options.tcp_window)
+
+    if tcp_cap > 0:
+        tcp_block_s = _parse_rate_duration_seconds(tcp_block_raw)
+        tcp_window_s = _parse_rate_duration_seconds(tcp_window_raw)
+        if tcp_block_s <= 0:
+            raise StandError(f"--tcp-block должен быть > 0 при --tcp-cap={tcp_cap} (получено {tcp_block_raw})")
+        if tcp_window_s <= 0:
+            raise StandError(f"--tcp-window должен быть > 0 при --tcp-cap={tcp_cap} (получено {tcp_window_raw})")
+        if tcp_window_s < tcp_block_s:
+            raise StandError(
+                f"--tcp-window ({tcp_window_raw}) должен быть >= --tcp-block ({tcp_block_raw}) "
+                f"при --tcp-cap={tcp_cap}"
+            )
+
+    icmp_cap = defaults["icmp_cap"] if options.icmp_cap is None else options.icmp_cap
+    icmp_window_raw = (
+        defaults["icmp_window"] if options.icmp_window is None else str(options.icmp_window)
+    )
+    icmp_quiet_raw = (
+        defaults["icmp_quiet_recovery"]
+        if options.icmp_quiet_recovery is None
+        else str(options.icmp_quiet_recovery)
+    )
+    icmp_drop_rate = (
+        defaults["icmp_mute_drop_rate"]
+        if options.icmp_mute_drop_rate is None
+        else options.icmp_mute_drop_rate
+    )
+
+    if icmp_cap > 0:
+        icmp_window_s = _parse_rate_duration_seconds(icmp_window_raw)
+        icmp_quiet_s = _parse_rate_duration_seconds(icmp_quiet_raw)
+        if icmp_window_s <= 0:
+            raise StandError(
+                f"--icmp-window должен быть > 0 при --icmp-cap={icmp_cap} (получено {icmp_window_raw})"
+            )
+        if icmp_quiet_s > icmp_window_s:
+            raise StandError(
+                f"--icmp-quiet-recovery ({icmp_quiet_raw}) должен быть <= --icmp-window "
+                f"({icmp_window_raw}) при --icmp-cap={icmp_cap}"
+            )
+        if icmp_drop_rate <= 0:
+            raise StandError(
+                f"--icmp-mute-drop-rate должен быть > 0 при --icmp-cap={icmp_cap} "
+                f"(получено {icmp_drop_rate})"
+            )
 
 
 @dataclass(frozen=True)
@@ -355,20 +472,17 @@ class RateLimitOptions:
     icmp_mute_drop_rate: float | None = None
 
     def to_args(self) -> list[str]:
-        preset = normalize_rate_limit_preset(self.preset)
-        args = ["--rate-limit", preset]
+        normalized = normalize_rate_limit_options(self)
+        args = ["--rate-limit", normalized.preset]
         overrides: tuple[tuple[str, object], ...] = (
-            ("--tcp-cap", _validate_rate_cap(self.tcp_cap, flag="--tcp-cap")),
-            ("--tcp-lag", _format_rate_duration(self.tcp_lag, flag="--tcp-lag")),
-            ("--tcp-block", _format_rate_duration(self.tcp_block, flag="--tcp-block")),
-            ("--tcp-window", _format_rate_duration(self.tcp_window, flag="--tcp-window")),
-            ("--icmp-cap", _validate_rate_cap(self.icmp_cap, flag="--icmp-cap")),
-            ("--icmp-window", _format_rate_duration(self.icmp_window, flag="--icmp-window")),
-            (
-                "--icmp-quiet-recovery",
-                _format_rate_duration(self.icmp_quiet_recovery, flag="--icmp-quiet-recovery"),
-            ),
-            ("--icmp-mute-drop-rate", _validate_mute_drop_rate(self.icmp_mute_drop_rate)),
+            ("--tcp-cap", normalized.tcp_cap),
+            ("--tcp-lag", normalized.tcp_lag),
+            ("--tcp-block", normalized.tcp_block),
+            ("--tcp-window", normalized.tcp_window),
+            ("--icmp-cap", normalized.icmp_cap),
+            ("--icmp-window", normalized.icmp_window),
+            ("--icmp-quiet-recovery", normalized.icmp_quiet_recovery),
+            ("--icmp-mute-drop-rate", normalized.icmp_mute_drop_rate),
         )
         for flag, value in overrides:
             if value is not None:
@@ -379,7 +493,7 @@ class RateLimitOptions:
 def normalize_rate_limit_options(options: RateLimitOptions | None = None) -> RateLimitOptions:
     """Проверяет опции и возвращает нормализованный набор (preset + Go-durations)."""
     raw = options or RateLimitOptions()
-    return RateLimitOptions(
+    normalized = RateLimitOptions(
         preset=normalize_rate_limit_preset(raw.preset),
         tcp_cap=_validate_rate_cap(raw.tcp_cap, flag="--tcp-cap"),
         tcp_lag=_format_rate_duration(raw.tcp_lag, flag="--tcp-lag"),
@@ -392,6 +506,8 @@ def normalize_rate_limit_options(options: RateLimitOptions | None = None) -> Rat
         ),
         icmp_mute_drop_rate=_validate_mute_drop_rate(raw.icmp_mute_drop_rate),
     )
+    _validate_rate_limit_cross_fields(normalized)
+    return normalized
 
 
 def rate_limit_args(options: RateLimitOptions | None = None) -> list[str]:
@@ -884,11 +1000,48 @@ def _has_soft_nat_rules(
     return has_mark_return and has_redirect_443 and has_redirect_80
 
 
-def _has_soft_input_rules(in_rules: Sequence[Sequence[str]]) -> bool:
-    return any(
-        _matches(tokens, proto="icmp", icmp_types=_ICMP_ECHO_REPLY_TYPES, jump="DROP")
-        for tokens in in_rules
-    )
+def _normalize_ipv4_rule_target(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    if raw.endswith("/32"):
+        raw = raw[:-3]
+    if "/" in raw:
+        try:
+            return str(ipaddress.IPv4Network(raw, strict=False))
+        except ValueError:
+            return None
+    try:
+        return str(ipaddress.IPv4Address(raw))
+    except ipaddress.AddressValueError:
+        return None
+
+
+def _has_soft_input_rules(
+    in_rules: Sequence[Sequence[str]],
+    allow_ips: Sequence[str] = (),
+) -> bool:
+    drop_index: int | None = None
+    for idx, tokens in enumerate(in_rules):
+        if _matches(tokens, proto="icmp", icmp_types=_ICMP_ECHO_REPLY_TYPES, jump="DROP"):
+            drop_index = idx
+            break
+    if drop_index is None:
+        return False
+
+    return_sources: set[str] = set()
+    for tokens in in_rules[:drop_index]:
+        if _jump(tokens) != "RETURN" or _proto(tokens) is not None:
+            continue
+        source = _option_value(tokens, "-s") or _option_value(tokens, "--source")
+        normalized = _normalize_ipv4_rule_target(source)
+        if normalized is not None:
+            return_sources.add(normalized)
+
+    required_sources = {
+        _option_value(rule, "-s") for rule in _INPUT_SAFETY_RULES if _option_value(rule, "-s")
+    }
+    required_sources.update(allow_ips)
+    return required_sources.issubset(return_sources)
 
 
 def detect_profile(
@@ -954,7 +1107,9 @@ def detect_profile(
             expected_so_mark=expected_so_mark,
         ):
             return "custom"
-        if in_rules is not None and not _has_soft_input_rules(in_rules):
+        if in_rules is not None and not _has_soft_input_rules(
+            in_rules, extract_allowed_ips(rule_lines)
+        ):
             return "custom"
         return "soft"
     return "custom"
@@ -1380,13 +1535,37 @@ class NetEmulationClient:
                 f"Не удалось получить PID запущенного tspu-sim (вывод: {started.stdout_text.strip()!r})"
             )
         pid = int(raw_pid)
+        self._wait_tspu_sim_ready(pid)
+        return pid
+
+    def _wait_tspu_sim_ready(self, pid: int) -> None:
+        """Ждёт готовности контрольного порта `tspu-sim`, сразу падая при смерти PID."""
+        control_listen = _default_control_listen(self.tspu_sim_control_port)
+        deadline = time.monotonic() + TSPU_SIM_READY_TIMEOUT_S
+        while True:
+            alive = self._run_shell(["kill", "-0", str(pid)], check=False)
+            if alive.returncode != 0:
+                log_tail = self._read_tspu_sim_log()
+                raise StandError(
+                    f"Процесс tspu-sim (PID {pid}) не запустился: {log_tail or 'нет вывода в логе'}"
+                )
+            if self.query_rate_limits(control_listen) is not None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(TSPU_SIM_READY_POLL_INTERVAL_S, remaining))
+
         alive = self._run_shell(["kill", "-0", str(pid)], check=False)
+        log_tail = self._read_tspu_sim_log()
         if alive.returncode != 0:
-            log_tail = self._read_tspu_sim_log()
             raise StandError(
                 f"Процесс tspu-sim (PID {pid}) не запустился: {log_tail or 'нет вывода в логе'}"
             )
-        return pid
+        raise StandError(
+            f"Процесс tspu-sim (PID {pid}) не открыл контрольный порт {control_listen} "
+            f"за {TSPU_SIM_READY_TIMEOUT_S:g}s: {log_tail or 'нет вывода в логе'}"
+        )
 
     def _read_chain_state(
         self, chain: str = CHAIN_NAME, *, table: str | None = None
@@ -1507,6 +1686,22 @@ class NetEmulationClient:
         )
         return bool(nat_jumps[NAT_CHAIN_NAME] or nat_jumps[NAT_STAGING_CHAIN])
 
+    def _has_input_artifacts(self) -> bool:
+        if self._read_chain_state(IN_CHAIN_NAME)[0]:
+            return True
+        if self._read_chain_state(IN_STAGING_CHAIN)[0]:
+            return True
+        in_jumps = self._input_jumps_by_chain((IN_CHAIN_NAME, IN_STAGING_CHAIN))
+        return bool(in_jumps[IN_CHAIN_NAME] or in_jumps[IN_STAGING_CHAIN])
+
+    def _has_filter_artifacts(self) -> bool:
+        if self._read_chain_state(CHAIN_NAME)[0]:
+            return True
+        if self._read_chain_state(STAGING_CHAIN)[0]:
+            return True
+        jumps = self._output_jumps_by_chain((CHAIN_NAME, STAGING_CHAIN))
+        return bool(jumps[CHAIN_NAME] or jumps[STAGING_CHAIN])
+
     def _cleanup_nat_chain(self) -> None:
         self._cleanup_table_chains(
             chain=NAT_CHAIN_NAME,
@@ -1554,10 +1749,9 @@ class NetEmulationClient:
             )
 
     def _teardown_soft_state(self) -> None:
-        """Снимает NAT-прыжки, гасит tspu-sim и только затем чистит цепочки filter/INPUT/ICMP."""
+        """Снимает NAT-прыжки, гасит tspu-sim (включая ICMP-немоту) и чистит filter/INPUT."""
         self._cleanup_nat_chain()
         self._stop_tspu_sim()
-        self._cleanup_icmp_mute_chain()
         self._cleanup_input_chain()
         self._cleanup_filter_chain()
 
@@ -1742,11 +1936,11 @@ class NetEmulationClient:
     def _collect_status(self) -> NetStatus:
         _, rules = self._read_chain_state(CHAIN_NAME)
         staging_exists, staging_rules = self._read_chain_state(STAGING_CHAIN)
-        jumps = self._output_jumps_by_chain((CHAIN_NAME, STAGING_CHAIN))
+        jumps = self._output_jumps_by_chain((CHAIN_NAME, STAGING_CHAIN, ICMP_MUTE_CHAIN))
 
         in_exists, in_rules = self._read_chain_state(IN_CHAIN_NAME)
         in_staging_exists, in_staging_rules = self._read_chain_state(IN_STAGING_CHAIN)
-        in_jumps = self._input_jumps_by_chain((IN_CHAIN_NAME, IN_STAGING_CHAIN))
+        in_jumps = self._input_jumps_by_chain((IN_CHAIN_NAME, IN_STAGING_CHAIN, ICMP_MUTE_CHAIN))
 
         nat_exists, nat_rules = self._read_chain_state(NAT_CHAIN_NAME, table="nat")
         nat_staging_exists, nat_staging_rules = self._read_chain_state(
@@ -1771,13 +1965,11 @@ class NetEmulationClient:
         )
         if profile != "soft":
             mute_chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
-            mute_jumps = self._input_jumps(ICMP_MUTE_CHAIN) + self._output_jumps(
-                ICMP_MUTE_CHAIN
-            )
+            mute_jumps = in_jumps[ICMP_MUTE_CHAIN] + jumps[ICMP_MUTE_CHAIN]
         else:
             mute_chain_exists = False
             # В новом soft немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
-            mute_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
+            mute_jumps = jumps[ICMP_MUTE_CHAIN]
         if (
             staging_exists
             or staging_rules
@@ -1932,12 +2124,24 @@ class NetEmulationClient:
                     self._stop_tspu_sim()
                 except Exception:
                     pass
-                if input_touched:
+                should_cleanup_input = input_touched
+                if not should_cleanup_input:
+                    try:
+                        should_cleanup_input = self._has_input_artifacts()
+                    except Exception:
+                        should_cleanup_input = False
+                if should_cleanup_input:
                     try:
                         self._cleanup_input_chain()
                     except Exception:
                         pass
-                if filter_touched:
+                should_cleanup_filter = filter_touched
+                if not should_cleanup_filter:
+                    try:
+                        should_cleanup_filter = self._has_filter_artifacts()
+                    except Exception:
+                        should_cleanup_filter = False
+                if should_cleanup_filter:
                     try:
                         self._cleanup_filter_chain()
                     except Exception:

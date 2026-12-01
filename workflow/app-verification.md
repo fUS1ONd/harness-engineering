@@ -32,7 +32,7 @@
   - `python3 scripts/app-verify.py --json debug reset-state` — сбросить локальную БД, настройки и debug-overlay.
   - `python3 scripts/app-verify.py --json debug dump-diagnostics [--output <local.json>] [--device-output-path <path>]` — read-only дамп диагностики приложения (локальное сохранение на VPS через `--output`; запись в `cacheDir` на устройстве через `--device-output-path`, алиас `--output-path`).
   - Все подкоманды принимают `--device <serial>` и `--package <pkg>` (по умолчанию `ru.rumap.android.debug`).
-- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через `iptables`-цепочки `RUMAP_WL` (`filter`) и `RUMAP_WL_NAT` (`nat`) вместе с Go-перехватчиком `tspu-sim` в фазе `soft` (подробности ниже; архитектура — [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md)).
+- **Программные профили БС (`net`):** эмуляция белых списков на сотовом интерфейсе эмулятора через `iptables`-цепочки `RUMAP_WL` (`filter`/`OUTPUT`), `RUMAP_WL_IN` (`filter`/`INPUT`) и `RUMAP_WL_NAT` (`nat`) вместе с Go-перехватчиком `tspu-sim` в фазе `soft` (подробности ниже; архитектура — [ADR-0002](../docs/adr/0002-tspu-sim-in-emulator-dpi.md) и [ADR-0003](../docs/adr/0003-tspu-sim-rate-limits.md)).
 - **Реальные VPN-клиенты (`vpn`):** автоматизация установки, импорта подписок, Split Tunneling / Per-App Proxy и управления `tun0` для **Koala Clash** (`com.koala.clash`) и **Happ** (`su.happ.proxyutility`) на KVM-эмуляторе `ssh home` (подробности ниже).
 - **Отчёт и GitHub Issues:** `report` рендерит Markdown/сводку из `run.json`, `issues dedup` сверяет находки с открытыми issue, `issues create` заводит issue только после `--confirm-owner-approval` (см. ниже).
 

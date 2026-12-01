@@ -27,8 +27,34 @@ func (e *exitCodeError) Error() string { return e.err.Error() }
 
 func (e *exitCodeError) Unwrap() error { return e.err }
 
+type nflogObserver interface {
+	Run(ctx context.Context) error
+	Close() error
+}
+
+type icmpCleanupDriver interface {
+	ICMPRuleDriver
+	Cleanup() error
+}
+
+type runDeps struct {
+	openNFLOG     func(group int, onPacket func(netip.Addr)) (nflogObserver, error)
+	newICMPDriver func(chain, iface string) (icmpCleanupDriver, error)
+}
+
+func defaultRunDeps() runDeps {
+	return runDeps{
+		openNFLOG: func(group int, onPacket func(netip.Addr)) (nflogObserver, error) {
+			return OpenNFLOG(group, onPacket)
+		},
+		newICMPDriver: func(chain, iface string) (icmpCleanupDriver, error) {
+			return NewIptablesICMPDriver(chain, iface)
+		},
+	}
+}
+
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:], defaultRunDeps()); err != nil {
 		log.Printf("tspu-sim: %v", err)
 		code := 1
 		var coded *exitCodeError
@@ -39,19 +65,25 @@ func main() {
 	}
 }
 
-func run() error {
-	listenAddr := flag.String("listen", ":18443", "TCP listen address")
-	allowIPsFlag := flag.String("allow-ips", "", "comma-separated allowlisted IPv4 addresses and/or CIDRs")
-	sniPolicyFlag := flag.String("sni-policy", string(SNIPolicyIPOnly), "white-IP SNI policy: ip-only or strict-sni")
-	allowSNIFlag := flag.String("allow-sni", "", "comma-separated allowlisted domains for strict-sni")
-	soMark := flag.Int("so-mark", 0x55, "SO_MARK for upstream connections to bypass iptables REDIRECT")
-	iface := flag.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
-	blackholeTimeout := flag.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
-	dialTimeout := flag.Duration("dial-timeout", defaultDialTimeout, "upstream dial timeout")
-	controlListen := flag.String("control-listen", defaultControlListen, "loopback listen address for the control HTTP API (empty disables it)")
-	controlCmd := flag.String("control-cmd", "", "run a control client command against --control-listen: status or reset")
-	rateLimit := registerRateLimitFlags(flag.CommandLine)
-	flag.Parse()
+func run(args []string, deps runDeps) error {
+	fs := flag.NewFlagSet("tspu-sim", flag.ContinueOnError)
+	listenAddr := fs.String("listen", ":18443", "TCP listen address")
+	allowIPsFlag := fs.String("allow-ips", "", "comma-separated allowlisted IPv4 addresses and/or CIDRs")
+	sniPolicyFlag := fs.String("sni-policy", string(SNIPolicyIPOnly), "white-IP SNI policy: ip-only or strict-sni")
+	allowSNIFlag := fs.String("allow-sni", "", "comma-separated allowlisted domains for strict-sni")
+	soMark := fs.Int("so-mark", 0x55, "SO_MARK for upstream connections to bypass iptables REDIRECT")
+	iface := fs.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
+	blackholeTimeout := fs.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
+	dialTimeout := fs.Duration("dial-timeout", defaultDialTimeout, "upstream dial timeout")
+	controlListen := fs.String("control-listen", defaultControlListen, "loopback listen address for the control HTTP API (empty disables it)")
+	controlCmd := fs.String("control-cmd", "", "run a control client command against --control-listen: status or reset")
+	rateLimit := registerRateLimitFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return &exitCodeError{code: 2, err: err}
+	}
 
 	if *controlListen != "" {
 		if err := validateControlListen(*controlListen); err != nil {
@@ -82,11 +114,11 @@ func run() error {
 
 	rateLimitConfig, err := rateLimit.resolve()
 	if err != nil {
-		return fmt.Errorf("invalid rate-limit configuration: %w", err)
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid rate-limit configuration: %w", err)}
 	}
 	icmpRuntime, err := rateLimit.icmpRuntime()
 	if err != nil {
-		return fmt.Errorf("invalid icmp configuration: %w", err)
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid icmp configuration: %w", err)}
 	}
 	rateLimiter, err := NewTCPPenaltyBox(rateLimitConfig.TCP, nil)
 	if err != nil {
@@ -95,23 +127,30 @@ func run() error {
 
 	allowIPs, err := ParseAllowIPs(*allowIPsFlag)
 	if err != nil {
-		return fmt.Errorf("invalid --allow-ips: %w", err)
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid --allow-ips: %w", err)}
 	}
 	sniPolicy, err := ParseSNIPolicy(*sniPolicyFlag)
 	if err != nil {
-		return fmt.Errorf("invalid --sni-policy: %w", err)
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid --sni-policy: %w", err)}
 	}
 	policy, err := NewPolicy(allowIPs, sniPolicy, ParseAllowSNI(*allowSNIFlag))
 	if err != nil {
-		return fmt.Errorf("policy error: %w", err)
+		return &exitCodeError{code: 2, err: fmt.Errorf("policy error: %w", err)}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
+	observerErrCh := make(chan error, 1)
 	var icmpWindow *ICMPWindow
 	if rateLimitConfig.ICMP.Enabled() {
-		driver, err := NewIptablesICMPDriver(icmpRuntime.MuteChain, *iface)
+		newDriver := deps.newICMPDriver
+		if newDriver == nil {
+			newDriver = defaultRunDeps().newICMPDriver
+		}
+		driver, err := newDriver(icmpRuntime.MuteChain, *iface)
 		if err != nil {
 			return fmt.Errorf("icmp mute driver error: %w", err)
 		}
@@ -123,11 +162,28 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("icmp window error: %w", err)
 		}
+
+		var observer nflogObserver
+		if icmpRuntime.NFLogGroup > 0 {
+			openNFLOG := deps.openNFLOG
+			if openNFLOG == nil {
+				openNFLOG = defaultRunDeps().openNFLOG
+			}
+			observer, err = openNFLOG(icmpRuntime.NFLogGroup, func(dst netip.Addr) {
+				if err := icmpWindow.Record(dst); err != nil {
+					log.Printf("icmp window record %s: %v", dst, err)
+				}
+			})
+			if err != nil {
+				return fmt.Errorf("open icmp nflog observer (group %d): %w (root/CAP_NET_ADMIN is required; pass --icmp-nflog-group=0 to run without the observer)", icmpRuntime.NFLogGroup, err)
+			}
+		}
+
 		var icmpWG sync.WaitGroup
 		defer func() {
 			// Сначала останавливаем тикер и наблюдатель, иначе их Record/Tick
 			// может вернуть правило уже после Cleanup.
-			stop()
+			cancel()
 			icmpWG.Wait()
 			if err := driver.Cleanup(); err != nil {
 				log.Printf("icmp mute cleanup: %v", err)
@@ -142,23 +198,21 @@ func run() error {
 			runICMPWindowTicker(ctx, icmpWindow)
 		}()
 
-		if icmpRuntime.NFLogGroup > 0 {
-			observer, err := OpenNFLOG(icmpRuntime.NFLogGroup, func(dst netip.Addr) {
-				if err := icmpWindow.Record(dst); err != nil {
-					log.Printf("icmp window record %s: %v", dst, err)
-				}
-			})
-			if err != nil {
-				log.Printf("icmp nflog observer disabled (group %d): %v (root/CAP_NET_ADMIN is required; pass --icmp-nflog-group=0 to run without the observer)", icmpRuntime.NFLogGroup, err)
-			} else {
-				icmpWG.Add(1)
-				go func() {
-					defer icmpWG.Done()
-					if err := observer.Run(ctx); err != nil {
-						log.Printf("icmp nflog observer stopped: %v", err)
+		if observer != nil {
+			icmpWG.Add(1)
+			go func() {
+				defer icmpWG.Done()
+				if err := observer.Run(ctx); err != nil {
+					if ctx.Err() == nil {
+						log.Printf("icmp nflog observer failed: %v", err)
+						select {
+						case observerErrCh <- fmt.Errorf("icmp nflog observer: %w", err):
+						default:
+						}
+						cancel()
 					}
-				}()
-			}
+				}
+			}()
 		}
 	}
 
@@ -220,7 +274,12 @@ func run() error {
 	if err := srv.Serve(ctx, ln); err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
-	return nil
+	select {
+	case err := <-observerErrCh:
+		return err
+	default:
+		return nil
+	}
 }
 
 func runICMPWindowTicker(ctx context.Context, window *ICMPWindow) {

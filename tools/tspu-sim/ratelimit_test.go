@@ -593,7 +593,6 @@ func TestPenaltyBoxPostHardRequiresSubstantialNewBlockedTraffic(t *testing.T) {
 		t.Fatalf("unexpected state right after HARD: %+v", snap)
 	}
 
-	// 2 background blocked packets (< Cap/4 = 3) must not re-trigger HARD immediately.
 	for i := 0; i < 2; i++ {
 		box.Evaluate(DecisionBlackhole)
 		if snap := box.Snapshot(); snap.HardScheduled || snap.HardActive {
@@ -604,7 +603,6 @@ func TestPenaltyBoxPostHardRequiresSubstantialNewBlockedTraffic(t *testing.T) {
 		}
 	}
 
-	// 3rd new blocked packet reaches Cap/4 while old entries are still in the window -> schedules HARD.
 	box.Evaluate(DecisionBlackhole)
 	if snap := box.Snapshot(); !snap.HardScheduled || snap.HardActive {
 		t.Fatalf("expected second HARD to be scheduled on 3rd new blocked packet: %+v", snap)
@@ -614,7 +612,6 @@ func TestPenaltyBoxPostHardRequiresSubstantialNewBlockedTraffic(t *testing.T) {
 		t.Fatalf("second HARD not active after reaction lag: %v", got)
 	}
 
-	// After full window expiry, state resets cleanly and requires full Cap again.
 	clock.Advance(70 * time.Second)
 	for i := 0; i < 11; i++ {
 		box.Evaluate(DecisionBlackhole)
