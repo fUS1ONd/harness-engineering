@@ -19,14 +19,17 @@
    - Учитываются все заблокированные симулятором TCP-попытки (`blackhole` и `pass-round1-then-blackhole`); `allow` к белым IP не учитывается. Повтор адреса занимает новую строку.
    - Параметры:
      - `mts`: `cap = 1080`, `reaction_lag = 19s`, `block_sec = 140s`, `window_sec = 240s`.
-     - `fast`: `cap = 150`, `reaction_lag = 3s`, `block_sec = 20s`, `window_sec = 45s`.
-   - При достижении `cap` запускается отложенный триггер на `reaction_lag`, затем включается временный `HARD` на `block_sec` (все TCP, включая белые IP, уходят в `blackhole`). Суб-пороговый трафик не продлевает блок; счётчик очищается по истечении `window_sec`.
-3. **Окно безответных ICMP:**
-   - Учитываются уникальные не-белые IPv4-адреса внутри открытого окна `window_sec`.
+     - `fast`: `cap = 120`, `reaction_lag = 3s`, `block_sec = 30s`, `window_sec = 150s` (достижимо при реальном темпе автокалибровки `rumap-android` ~1.33 пробы/с и даёт валидный `tcp_cap >= 50` после safety margin).
+   - При достижении `cap` запускается отложенный триггер на `reaction_lag`, затем включается временный `HARD` на `block_sec` (все TCP, включая белые IP, уходят в `blackhole`). Суб-пороговый трафик не продлевает блок; счётчик очищается по истечении `window_sec`. После завершения `HARD` повторная активация блока при неистёкшем окне требует минимум `max(1, cap/4)` новых заблокированных попыток, чтобы единичный фоновый пакет ОС не срывал канал обратно в `HARD`.
+3. **Окно безответных ICMP и фильтрация `echo-reply` в `INPUT`:**
+   - Учитываются уникальные не-белые IPv4-адреса внутри открытого окна `window_sec` через пассивный перехват исходящих `echo-request` в `RUMAP_WL` (`OUTPUT` → `NFLOG --nflog-group 42`, без `OUTPUT DROP`).
    - Параметры:
      - `mts`: `cap = 1500`, `window_sec = 300s`, `quiet_recovery_sec = 30s`, `mute_drop_rate = 0.85`.
-     - `fast`: `cap = 150`, `window_sec = 45s`, `quiet_recovery_sec = 10s`, `mute_drop_rate = 0.85`.
-   - При переполнении включается вероятностный `DROP` (`mute_drop_rate`) на ICMP-трафик (включая белые IP), при этом TCP остаётся в `soft`.
+     - `fast`: `cap = 120`, `window_sec = 150s`, `quiet_recovery_sec = 10s`, `mute_drop_rate = 0.85`.
+   - Блокировка не-белых ICMP и динамическая ICMP-немота выполняются на входящих `echo-reply` в `INPUT` (`-i $CELL_IF`):
+     - статическая цепочка `RUMAP_WL_IN` пропускает `127.0.0.0/8`, `10.0.2.0/24` и белые IP (`-s <ip> -j RETURN`), а остальные `echo-reply` отбрасывает (`DROP`);
+     - при переполнении окна `tspu-sim` вставляет динамическую цепочку `RUMAP_WL_ICMP_MUTE` в начало `INPUT` (`-I INPUT 1 -i $CELL_IF`) с вероятностным `DROP` (`mute_drop_rate`) входящих `echo-reply` (включая белые IP), при этом TCP остаётся в `soft`.
+   - Причина выбора `INPUT echo-reply DROP` вместо `OUTPUT echo-request DROP`: на ядре Android правило `DROP` в `OUTPUT` синхронно возвращает `EPERM` в `sendto()` для не-root `SOCK_DGRAM IPPROTO_ICMP`, тогда как реальный ТСПУ даёт тихий таймаут ответа.
 4. **Локальная наблюдаемость и управление:**
    - `tspu-sim` поднимает локальный HTTP-интерфейс управления (`/status`, `/reset`) на loopback внутри эмулятора.
    - Клиент стенда отображает состояние окон в `net status` и предоставляет команду `net reset-buckets`.

@@ -170,7 +170,7 @@ func TestICMPDriverEnsureChain(t *testing.T) {
 func TestICMPDriverEnableMute(t *testing.T) {
 	runner := &fakeCommandRunner{handler: respondOn(map[string]error{
 		"iptables -w -N MUTE":                     errChainExists(),
-		"iptables -w -C OUTPUT -o radio0 -j MUTE": errBadRule(),
+		"iptables -w -C INPUT -i radio0 -j MUTE": errBadRule(),
 	})}
 	driver := newTestDriver(t, "MUTE", "radio0", runner)
 
@@ -181,11 +181,11 @@ func TestICMPDriverEnableMute(t *testing.T) {
 	want := [][]string{
 		{"iptables", "-w", "-N", "MUTE"},
 		{"iptables", "-w", "-F", "MUTE"},
-		{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
-		{"iptables", "-w", "-I", "OUTPUT", "1", "-o", "radio0", "-j", "MUTE"},
-		{"iptables", "-w", "-A", "MUTE", "-d", "127.0.0.0/8", "-j", "RETURN"},
-		{"iptables", "-w", "-A", "MUTE", "-d", "10.0.2.0/24", "-j", "RETURN"},
-		{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-request", "-m", "statistic", "--mode", "random", "--probability", "0.85", "-j", "DROP"},
+		{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
+		{"iptables", "-w", "-I", "INPUT", "1", "-i", "radio0", "-j", "MUTE"},
+		{"iptables", "-w", "-A", "MUTE", "-s", "127.0.0.0/8", "-j", "RETURN"},
+		{"iptables", "-w", "-A", "MUTE", "-s", "10.0.2.0/24", "-j", "RETURN"},
+		{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-reply", "-m", "statistic", "--mode", "random", "--probability", "0.85", "-j", "DROP"},
 	}
 	if got := drainCalls(runner); !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls =\n%v\nwant\n%v", got, want)
@@ -194,7 +194,7 @@ func TestICMPDriverEnableMute(t *testing.T) {
 	if err := driver.EnableMute(0.85); err != nil {
 		t.Fatalf("second EnableMute: %v", err)
 	}
-	if calls := drainCalls(runner); !hasCall(calls, "iptables", "-w", "-I", "OUTPUT", "1", "-o", "radio0", "-j", "MUTE") {
+	if calls := drainCalls(runner); !hasCall(calls, "iptables", "-w", "-I", "INPUT", "1", "-i", "radio0", "-j", "MUTE") {
 		t.Fatalf("second EnableMute did not insert a fresh jump: %v", calls)
 	}
 }
@@ -215,8 +215,8 @@ func TestICMPDriverEnableMuteReportsRealErrors(t *testing.T) {
 
 	t.Run("jump insertion", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -j MUTE":   errBadRule(),
-			"iptables -w -I OUTPUT 1 -j MUTE": errPermissionDenied(),
+			"iptables -w -C INPUT -j MUTE":   errBadRule(),
+			"iptables -w -I INPUT 1 -j MUTE": errPermissionDenied(),
 		})}
 		driver := newTestDriver(t, "MUTE", "", runner)
 		if err := driver.EnableMute(0.5); err == nil {
@@ -240,17 +240,17 @@ func TestICMPDriverDropRules(t *testing.T) {
 		{
 			name:     "probabilistic",
 			rate:     0.5,
-			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-request", "-m", "statistic", "--mode", "random", "--probability", "0.5", "-j", "DROP"},
+			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-reply", "-m", "statistic", "--mode", "random", "--probability", "0.5", "-j", "DROP"},
 		},
 		{
 			name:     "small positive rate keeps precision",
 			rate:     0.00001,
-			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-request", "-m", "statistic", "--mode", "random", "--probability", "0.00001", "-j", "DROP"},
+			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-reply", "-m", "statistic", "--mode", "random", "--probability", "0.00001", "-j", "DROP"},
 		},
 		{
 			name:     "full",
 			rate:     1,
-			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"},
+			wantRule: []string{"iptables", "-w", "-A", "MUTE", "-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"},
 		},
 	}
 	for _, tc := range cases {
@@ -265,9 +265,9 @@ func TestICMPDriverDropRules(t *testing.T) {
 			if dropIdx < 0 {
 				t.Fatalf("drop rule %v not found in calls %v", tc.wantRule, calls)
 			}
-			jumpIdx := callIndex(calls, "iptables", "-w", "-I", "OUTPUT", "1", "-j", "MUTE")
+			jumpIdx := callIndex(calls, "iptables", "-w", "-I", "INPUT", "1", "-j", "MUTE")
 			if jumpIdx < 0 {
-				jumpIdx = callIndex(calls, "iptables", "-w", "-C", "OUTPUT", "-j", "MUTE")
+				jumpIdx = callIndex(calls, "iptables", "-w", "-C", "INPUT", "-j", "MUTE")
 			}
 			if jumpIdx < 0 || jumpIdx > dropIdx {
 				t.Fatalf("jump must be installed before the DROP rule: jump=%d drop=%d calls=%v", jumpIdx, dropIdx, calls)
@@ -331,14 +331,14 @@ func TestICMPDriverDisableMute(t *testing.T) {
 func TestICMPDriverCleanup(t *testing.T) {
 	t.Run("removes jump and chain", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -o radio0 -j MUTE": errBadRule(),
+			"iptables -w -C INPUT -i radio0 -j MUTE": errBadRule(),
 		})}
 		driver := newTestDriver(t, "MUTE", "radio0", runner)
 		if err := driver.Cleanup(); err != nil {
 			t.Fatalf("Cleanup: %v", err)
 		}
 		want := [][]string{
-			{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
 			{"iptables", "-w", "-F", "MUTE"},
 			{"iptables", "-w", "-X", "MUTE"},
 		}
@@ -352,7 +352,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 		checks := 0
 		runner := &fakeCommandRunner{handler: func(call []string) error {
 			joined := strings.Join(call, " ")
-			if joined == "iptables -w -C OUTPUT -o radio0 -j MUTE" {
+			if joined == "iptables -w -C INPUT -i radio0 -j MUTE" {
 				mu.Lock()
 				defer mu.Unlock()
 				checks++
@@ -368,11 +368,11 @@ func TestICMPDriverCleanup(t *testing.T) {
 			t.Fatalf("Cleanup: %v", err)
 		}
 		want := [][]string{
-			{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
-			{"iptables", "-w", "-D", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
-			{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
-			{"iptables", "-w", "-D", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
-			{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-D", "INPUT", "-i", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-D", "INPUT", "-i", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
 			{"iptables", "-w", "-F", "MUTE"},
 			{"iptables", "-w", "-X", "MUTE"},
 		}
@@ -383,7 +383,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 
 	t.Run("missing jump and chain is a no-op", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -o radio0 -j MUTE": errBadRule(),
+			"iptables -w -C INPUT -i radio0 -j MUTE": errBadRule(),
 			"iptables -w -F MUTE":                     errNoSuchChain(),
 			"iptables -w -X MUTE":                     errNoSuchChain(),
 		})}
@@ -392,7 +392,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 			t.Fatalf("Cleanup: %v", err)
 		}
 		want := [][]string{
-			{"iptables", "-w", "-C", "OUTPUT", "-o", "radio0", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-i", "radio0", "-j", "MUTE"},
 			{"iptables", "-w", "-F", "MUTE"},
 			{"iptables", "-w", "-X", "MUTE"},
 		}
@@ -403,14 +403,14 @@ func TestICMPDriverCleanup(t *testing.T) {
 
 	t.Run("jump without interface", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -j MUTE": errBadRule(),
+			"iptables -w -C INPUT -j MUTE": errBadRule(),
 		})}
 		driver := newTestDriver(t, "MUTE", "", runner)
 		if err := driver.Cleanup(); err != nil {
 			t.Fatalf("Cleanup: %v", err)
 		}
 		want := [][]string{
-			{"iptables", "-w", "-C", "OUTPUT", "-j", "MUTE"},
+			{"iptables", "-w", "-C", "INPUT", "-j", "MUTE"},
 			{"iptables", "-w", "-F", "MUTE"},
 			{"iptables", "-w", "-X", "MUTE"},
 		}
@@ -421,7 +421,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 
 	t.Run("propagates real jump check error", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -o radio0 -j MUTE": errPermissionDenied(),
+			"iptables -w -C INPUT -i radio0 -j MUTE": errPermissionDenied(),
 		})}
 		driver := newTestDriver(t, "MUTE", "radio0", runner)
 		err := driver.Cleanup()
@@ -435,7 +435,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 
 	t.Run("propagates real jump delete error", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -D OUTPUT -o radio0 -j MUTE": errPermissionDenied(),
+			"iptables -w -D INPUT -i radio0 -j MUTE": errPermissionDenied(),
 		})}
 		driver := newTestDriver(t, "MUTE", "radio0", runner)
 		err := driver.Cleanup()
@@ -449,7 +449,7 @@ func TestICMPDriverCleanup(t *testing.T) {
 
 	t.Run("propagates real chain delete error", func(t *testing.T) {
 		runner := &fakeCommandRunner{handler: respondOn(map[string]error{
-			"iptables -w -C OUTPUT -o radio0 -j MUTE": errBadRule(),
+			"iptables -w -C INPUT -i radio0 -j MUTE": errBadRule(),
 			"iptables -w -X MUTE":                     errPermissionDenied(),
 		})}
 		driver := newTestDriver(t, "MUTE", "radio0", runner)

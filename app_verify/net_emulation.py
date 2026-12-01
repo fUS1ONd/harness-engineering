@@ -1,9 +1,10 @@
 """Программная эмуляция белых списков (БС) на Android-эмуляторе стенда.
 
 Профили `off`/`soft`/`hard`/`down` реализуются выделенными цепочками `iptables`
-(`RUMAP_WL` в `filter`, а в фазе `soft` также `RUMAP_WL_NAT` в `nat` вместе с
-перехватчиком `tspu-sim`), подключаемыми к `OUTPUT` строго через сотовый интерфейс
-`$CELL_IF`. Wi-Fi, VPN, loopback и диапазон эмулятора (`10.0.2.0/24`) не затрагиваются.
+(`RUMAP_WL` в `filter`, а в фазе `soft` также `RUMAP_WL_IN` в `filter`/`INPUT` и
+`RUMAP_WL_NAT` в `nat` вместе с перехватчиком `tspu-sim`), подключаемыми к
+`OUTPUT`/`INPUT` строго через сотовый интерфейс `$CELL_IF`. Wi-Fi, VPN, loopback
+и диапазон эмулятора (`10.0.2.0/24`) не затрагиваются.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from .core import StandError
 
 CHAIN_NAME = "RUMAP_WL"
 STAGING_CHAIN = f"{CHAIN_NAME}_NEXT"
+IN_CHAIN_NAME = "RUMAP_WL_IN"
+IN_STAGING_CHAIN = f"{IN_CHAIN_NAME}_NEXT"
 NAT_CHAIN_NAME = "RUMAP_WL_NAT"
 NAT_STAGING_CHAIN = f"{NAT_CHAIN_NAME}_NEXT"
 
@@ -69,6 +72,10 @@ _SAFETY_RULES: tuple[tuple[str, ...], ...] = (
     ("-d", "127.0.0.0/8", "-j", "RETURN"),
     ("-d", "10.0.2.0/24", "-j", "RETURN"),
 )
+_INPUT_SAFETY_RULES: tuple[tuple[str, ...], ...] = (
+    ("-s", "127.0.0.0/8", "-j", "RETURN"),
+    ("-s", "10.0.2.0/24", "-j", "RETURN"),
+)
 
 _ANDROID_ARCH_TO_GOARCH: dict[str, str] = {
     "x86_64": "amd64",
@@ -87,6 +94,7 @@ _RATE_NUMBER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _FORBIDDEN_EXACT = frozenset({"lo", "wlan0"})
 _FORBIDDEN_PREFIXES = ("tun", "wlan")
 _ICMP_ECHO_REQUEST_TYPES = frozenset({"echo-request", "8", "8/0"})
+_ICMP_ECHO_REPLY_TYPES = frozenset({"echo-reply", "0", "0/0"})
 _NETWORK_BLOCK_RE = re.compile(r"NetworkAgentInfo\s*\{")
 _TRANSPORTS_RE = re.compile(r"Transports:\s*([^\n\]]*)", re.IGNORECASE)
 _INTERFACE_RE_LINE = re.compile(r"InterfaceName:\s*([^\s,}\]]+)")
@@ -143,6 +151,7 @@ class NetStatus:
     vpn_active: bool
     vpn_interface: str | None
     rules: tuple[str, ...] = ()
+    in_rules: tuple[str, ...] = ()
     nat_rules: tuple[str, ...] = ()
     tspu_sim: TspuSimStatus = TspuSimStatus()
     rate_limits: dict[str, Any] | None = None
@@ -152,6 +161,7 @@ class NetStatus:
             "ok": True,
             "profile": self.profile,
             "chain": CHAIN_NAME,
+            "in_chain": IN_CHAIN_NAME,
             "nat_chain": NAT_CHAIN_NAME,
             "allowed_ips": list(self.allowed_ips),
             "cell_if": self.cell_interface,
@@ -162,6 +172,7 @@ class NetStatus:
             "vpn_active": self.vpn_active,
             "vpn_interface": self.vpn_interface,
             "rules": list(self.rules),
+            "in_rules": list(self.in_rules),
             "nat_rules": list(self.nat_rules),
             "tspu_sim": self.tspu_sim.to_dict(),
             "rate_limits": self.rate_limits,
@@ -673,7 +684,6 @@ def build_profile_rules(
                     str(nflog_group),
                 ]
             )
-        rules.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
         return rules
 
     rules.append(["-p", "tcp", "--dport", "443", "-j", "DROP"])
@@ -685,6 +695,25 @@ def build_profile_rules(
             )
 
     rules.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
+    return rules
+
+
+def build_input_rules(
+    profile: str,
+    allow_ips: Iterable[str] | None = None,
+) -> list[list[str]]:
+    """Генерирует правила цепочки `RUMAP_WL_IN` в `filter`/`INPUT` (без `-A RUMAP_WL_IN`)."""
+    normalized = normalize_profile(profile)
+    if normalized != "soft":
+        return []
+
+    whitelist = allowed_ips(allow_ips)
+    rules: list[list[str]] = [list(rule) for rule in _INPUT_SAFETY_RULES]
+    for ip in whitelist:
+        rules.append(["-s", ip, "-j", "RETURN"])
+    # Фильтруем входящие echo-reply в INPUT, а не echo-request в OUTPUT:
+    # DROP в OUTPUT синхронно даёт EPERM в sendto() для SOCK_DGRAM ICMP на Android.
+    rules.append(["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"])
     return rules
 
 
@@ -855,14 +884,22 @@ def _has_soft_nat_rules(
     return has_mark_return and has_redirect_443 and has_redirect_80
 
 
+def _has_soft_input_rules(in_rules: Sequence[Sequence[str]]) -> bool:
+    return any(
+        _matches(tokens, proto="icmp", icmp_types=_ICMP_ECHO_REPLY_TYPES, jump="DROP")
+        for tokens in in_rules
+    )
+
+
 def detect_profile(
     rule_lines: Sequence[str],
     nat_rule_lines: Sequence[str] | None = None,
     *,
+    in_rule_lines: Sequence[str] | None = None,
     expected_port: int = TSPU_SIM_PORT,
     expected_so_mark: int = TSPU_SIM_SO_MARK,
 ) -> str:
-    """Определяет профиль по фактическим правилам `iptables -S RUMAP_WL` (и `RUMAP_WL_NAT`)."""
+    """Определяет профиль по фактическим правилам `RUMAP_WL`, `RUMAP_WL_IN` и `RUMAP_WL_NAT`."""
     rules = [
         _rule_tokens(line)
         for line in rule_lines
@@ -877,8 +914,17 @@ def detect_profile(
         if nat_rule_lines is not None
         else None
     )
+    in_rules = (
+        [
+            _rule_tokens(line)
+            for line in in_rule_lines
+            if line.strip().startswith("-A ")
+        ]
+        if in_rule_lines is not None
+        else None
+    )
     if not rules:
-        if nat_rules:
+        if nat_rules or in_rules:
             return "custom"
         return "off"
 
@@ -898,15 +944,17 @@ def detect_profile(
     )
 
     if tcp_drop and icmp_return and icmp_drop and not tcp_return and not udp_drop:
-        return "custom" if nat_rules else "hard"
+        return "custom" if (nat_rules or in_rules) else "hard"
     if tcp_drop and icmp_drop and not icmp_return and not tcp_return and not udp_drop:
-        return "custom" if nat_rules else "down"
-    if udp_drop and icmp_drop and not tcp_drop and not tcp_return:
+        return "custom" if (nat_rules or in_rules) else "down"
+    if udp_drop and not tcp_drop and not tcp_return and not icmp_drop:
         if nat_rules is not None and not _has_soft_nat_rules(
             nat_rules,
             expected_port=expected_port,
             expected_so_mark=expected_so_mark,
         ):
+            return "custom"
+        if in_rules is not None and not _has_soft_input_rules(in_rules):
             return "custom"
         return "soft"
     return "custom"
@@ -949,8 +997,10 @@ def _jump_matches(
     cell_interface: str,
     target: str,
     proto: str | None = None,
+    hook: str = "OUTPUT",
 ) -> bool:
-    if _option_value(tokens, "-o") != cell_interface:
+    iface_flag = "-i" if hook == "INPUT" else "-o"
+    if _option_value(tokens, iface_flag) != cell_interface:
         return False
     if _jump(tokens) != target:
         return False
@@ -1365,19 +1415,20 @@ class NetEmulationClient:
         _, rules = self._read_chain_state(chain, table=table)
         return rules
 
-    def _output_jumps_by_chain(
-        self, chains: Sequence[str], *, table: str | None = None
+    def _hook_jumps_by_chain(
+        self, hook: str, chains: Sequence[str], *, table: str | None = None
     ) -> dict[str, list[tuple[int, list[str]]]]:
         targets = set(chains)
-        output = self._iptables("-S", "OUTPUT", table=table)
+        output = self._iptables("-S", hook, table=table)
         jumps: dict[str, list[tuple[int, list[str]]]] = {chain: [] for chain in chains}
         position = 0
+        prefix = f"-A {hook}"
         for line in output.stdout_text.splitlines():
             stripped = line.strip()
-            if not stripped.startswith("-A OUTPUT"):
+            if not stripped.startswith(prefix):
                 continue
             tokens = _rule_tokens(stripped)
-            if tokens[:2] != ["-A", "OUTPUT"]:
+            if tokens[:2] != ["-A", hook]:
                 continue
             position += 1
             target = _jump(tokens)
@@ -1385,16 +1436,40 @@ class NetEmulationClient:
                 jumps[target].append((position, tokens[2:]))
         return jumps
 
+    def _hook_jumps(
+        self, hook: str, chain: str, *, table: str | None = None
+    ) -> list[tuple[int, list[str]]]:
+        """Позиции (с 1) и аргументы правил `hook`, прыгающих в `chain`."""
+        return self._hook_jumps_by_chain(hook, (chain,), table=table)[chain]
+
+    def _output_jumps_by_chain(
+        self, chains: Sequence[str], *, table: str | None = None
+    ) -> dict[str, list[tuple[int, list[str]]]]:
+        return self._hook_jumps_by_chain("OUTPUT", chains, table=table)
+
     def _output_jumps(
         self, chain: str, *, table: str | None = None
     ) -> list[tuple[int, list[str]]]:
         """Позиции (с 1) и аргументы правил `OUTPUT`, прыгающих в `chain`."""
-        return self._output_jumps_by_chain((chain,), table=table)[chain]
+        return self._hook_jumps("OUTPUT", chain, table=table)
 
-    def _drop_chain(self, chain: str, *, table: str | None = None) -> None:
-        """Идемпотентно снимает все ссылки `OUTPUT -> chain`, чистит и удаляет цепочку."""
-        for _, rule in self._output_jumps(chain, table=table):
-            self._iptables("-D", "OUTPUT", *rule, table=table, check=False)
+    def _input_jumps_by_chain(
+        self, chains: Sequence[str], *, table: str | None = None
+    ) -> dict[str, list[tuple[int, list[str]]]]:
+        return self._hook_jumps_by_chain("INPUT", chains, table=table)
+
+    def _input_jumps(
+        self, chain: str, *, table: str | None = None
+    ) -> list[tuple[int, list[str]]]:
+        """Позиции (с 1) и аргументы правил `INPUT`, прыгающих в `chain`."""
+        return self._hook_jumps("INPUT", chain, table=table)
+
+    def _drop_chain(
+        self, chain: str, *, table: str | None = None, hook: str = "OUTPUT"
+    ) -> None:
+        """Идемпотентно снимает все ссылки `hook -> chain`, чистит и удаляет цепочку."""
+        for _, rule in self._hook_jumps(hook, chain, table=table):
+            self._iptables("-D", hook, *rule, table=table, check=False)
         self._iptables("-F", chain, table=table, check=False)
         self._iptables("-X", chain, table=table, check=False)
 
@@ -1404,11 +1479,12 @@ class NetEmulationClient:
         chain: str,
         staging_chain: str,
         table: str | None = None,
+        hook: str = "OUTPUT",
     ) -> None:
-        self._drop_chain(staging_chain, table=table)
-        self._drop_chain(chain, table=table)
+        self._drop_chain(staging_chain, table=table, hook=hook)
+        self._drop_chain(chain, table=table, hook=hook)
         managed = (staging_chain, chain)
-        remaining_jumps = self._output_jumps_by_chain(managed, table=table)
+        remaining_jumps = self._hook_jumps_by_chain(hook, managed, table=table)
         leftover_jumps = [name for name in managed if remaining_jumps[name]]
         leftover_chains = [
             name for name in managed if self._read_chain_state(name, table=table)[0]
@@ -1416,7 +1492,7 @@ class NetEmulationClient:
         if leftover_jumps or leftover_chains:
             details: list[str] = []
             if leftover_jumps:
-                details.append(f"остались прыжки OUTPUT -> {', '.join(leftover_jumps)}")
+                details.append(f"остались прыжки {hook} -> {', '.join(leftover_jumps)}")
             if leftover_chains:
                 details.append(f"остались цепочки {', '.join(leftover_chains)}")
             raise StandError(f"Не удалось полностью очистить правила БС: {'; '.join(details)}")
@@ -1445,14 +1521,31 @@ class NetEmulationClient:
             table=None,
         )
 
+    def _cleanup_input_chain(self) -> None:
+        self._cleanup_table_chains(
+            chain=IN_CHAIN_NAME,
+            staging_chain=IN_STAGING_CHAIN,
+            table=None,
+            hook="INPUT",
+        )
+
     def _cleanup_icmp_mute_chain(self) -> None:
         """Идемпотентно снимает динамическую ICMP-немоту, пережившую SIGKILL tspu-sim."""
-        self._drop_chain(ICMP_MUTE_CHAIN)
-        remaining_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
+        for _, rule in self._input_jumps(ICMP_MUTE_CHAIN):
+            self._iptables("-D", "INPUT", *rule, check=False)
+        # На случай апгрейда со старой версии, вешавшей ICMP_MUTE_CHAIN в OUTPUT.
+        for _, rule in self._output_jumps(ICMP_MUTE_CHAIN):
+            self._iptables("-D", "OUTPUT", *rule, check=False)
+        self._iptables("-F", ICMP_MUTE_CHAIN, check=False)
+        self._iptables("-X", ICMP_MUTE_CHAIN, check=False)
+        remaining_input_jumps = self._input_jumps(ICMP_MUTE_CHAIN)
+        remaining_output_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
         chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
-        if remaining_jumps or chain_exists:
+        if remaining_input_jumps or remaining_output_jumps or chain_exists:
             details: list[str] = []
-            if remaining_jumps:
+            if remaining_input_jumps:
+                details.append(f"остались прыжки INPUT -> {ICMP_MUTE_CHAIN}")
+            if remaining_output_jumps:
                 details.append(f"остались прыжки OUTPUT -> {ICMP_MUTE_CHAIN}")
             if chain_exists:
                 details.append(f"осталась цепочка {ICMP_MUTE_CHAIN}")
@@ -1461,10 +1554,11 @@ class NetEmulationClient:
             )
 
     def _teardown_soft_state(self) -> None:
-        """Снимает NAT-прыжки, гасит tspu-sim и только затем чистит цепочки filter/ICMP."""
+        """Снимает NAT-прыжки, гасит tspu-sim и только затем чистит цепочки filter/INPUT/ICMP."""
         self._cleanup_nat_chain()
         self._stop_tspu_sim()
         self._cleanup_icmp_mute_chain()
+        self._cleanup_input_chain()
         self._cleanup_filter_chain()
 
     def _fill_chain(
@@ -1483,25 +1577,29 @@ class NetEmulationClient:
         *,
         table: str | None = None,
         proto: str | None = None,
+        hook: str = "OUTPUT",
     ) -> None:
-        """Одной командой `-R` перенаправляет прыжок из `OUTPUT`, не оставляя окна без правил."""
-        jump = ["-o", cell_interface]
+        """Одной командой `-R` перенаправляет прыжок из `hook`, не оставляя окна без правил."""
+        iface_flag = "-i" if hook == "INPUT" else "-o"
+        jump = [iface_flag, cell_interface]
         if proto is not None:
             jump.extend(["-p", proto])
         jump.extend(["-j", target])
-        existing = self._output_jumps(source, table=table)
+        existing = self._hook_jumps(hook, source, table=table)
         if existing:
             position, _ = existing[0]
-            self._iptables("-R", "OUTPUT", str(position), *jump, table=table)
+            self._iptables("-R", hook, str(position), *jump, table=table)
             for _, rule in existing[1:]:
-                self._iptables("-D", "OUTPUT", *rule, table=table, check=False)
+                self._iptables("-D", hook, *rule, table=table, check=False)
         else:
-            self._iptables("-I", "OUTPUT", "1", *jump, table=table)
+            self._iptables("-I", hook, "1", *jump, table=table)
         if not any(
-            _jump_matches(rule, cell_interface=cell_interface, target=target, proto=proto)
-            for _, rule in self._output_jumps(target, table=table)
+            _jump_matches(
+                rule, cell_interface=cell_interface, target=target, proto=proto, hook=hook
+            )
+            for _, rule in self._hook_jumps(hook, target, table=table)
         ):
-            raise StandError(f"Прыжок OUTPUT -> {target} не установлен; правила БС не применены")
+            raise StandError(f"Прыжок {hook} -> {target} не установлен; правила БС не применены")
 
     def _replace_table_chain(
         self,
@@ -1512,21 +1610,22 @@ class NetEmulationClient:
         staging_chain: str,
         table: str | None = None,
         proto: str | None = None,
+        hook: str = "OUTPUT",
     ) -> None:
         """Атомарно подменяет правила цепочки в указанной таблице `iptables`."""
-        self._drop_chain(staging_chain, table=table)
+        self._drop_chain(staging_chain, table=table, hook=hook)
         self._fill_chain(staging_chain, rules, table=table)
         self._switch_jump(
-            chain, staging_chain, cell_interface, table=table, proto=proto
+            chain, staging_chain, cell_interface, table=table, proto=proto, hook=hook
         )
         self._fill_chain(chain, rules, table=table)
         self._switch_jump(
-            staging_chain, chain, cell_interface, table=table, proto=proto
+            staging_chain, chain, cell_interface, table=table, proto=proto, hook=hook
         )
-        self._drop_chain(staging_chain, table=table)
+        self._drop_chain(staging_chain, table=table, hook=hook)
 
     def _replace_chain(self, rules: Sequence[Sequence[str]], cell_interface: str) -> None:
-        """Атомарно подменяет правила `RUMAP_WL` в таблице `filter`."""
+        """Атомарно подменяет правила `RUMAP_WL` в таблице `filter` (`OUTPUT`)."""
         self._replace_table_chain(
             rules,
             cell_interface,
@@ -1534,6 +1633,19 @@ class NetEmulationClient:
             staging_chain=STAGING_CHAIN,
             table=None,
             proto=None,
+            hook="OUTPUT",
+        )
+
+    def _replace_input_chain(self, rules: Sequence[Sequence[str]], cell_interface: str) -> None:
+        """Атомарно подменяет правила `RUMAP_WL_IN` в таблице `filter` (`INPUT`)."""
+        self._replace_table_chain(
+            rules,
+            cell_interface,
+            chain=IN_CHAIN_NAME,
+            staging_chain=IN_STAGING_CHAIN,
+            table=None,
+            proto=None,
+            hook="INPUT",
         )
 
     def _replace_nat_chain(self, rules: Sequence[Sequence[str]], cell_interface: str) -> None:
@@ -1545,6 +1657,7 @@ class NetEmulationClient:
             staging_chain=NAT_STAGING_CHAIN,
             table="nat",
             proto="tcp",
+            hook="OUTPUT",
         )
 
     def _apply_wifi(self, action: str | None) -> None:
@@ -1631,6 +1744,10 @@ class NetEmulationClient:
         staging_exists, staging_rules = self._read_chain_state(STAGING_CHAIN)
         jumps = self._output_jumps_by_chain((CHAIN_NAME, STAGING_CHAIN))
 
+        in_exists, in_rules = self._read_chain_state(IN_CHAIN_NAME)
+        in_staging_exists, in_staging_rules = self._read_chain_state(IN_STAGING_CHAIN)
+        in_jumps = self._input_jumps_by_chain((IN_CHAIN_NAME, IN_STAGING_CHAIN))
+
         nat_exists, nat_rules = self._read_chain_state(NAT_CHAIN_NAME, table="nat")
         nat_staging_exists, nat_staging_rules = self._read_chain_state(
             NAT_STAGING_CHAIN, table="nat"
@@ -1648,29 +1765,45 @@ class NetEmulationClient:
         profile = detect_profile(
             rules,
             nat_rules,
+            in_rule_lines=in_rules,
             expected_port=self.tspu_sim_port,
             expected_so_mark=self.tspu_sim_so_mark,
         )
         if profile != "soft":
             mute_chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
-            mute_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
+            mute_jumps = self._input_jumps(ICMP_MUTE_CHAIN) + self._output_jumps(
+                ICMP_MUTE_CHAIN
+            )
         else:
             mute_chain_exists = False
-            mute_jumps = []
+            # В новом soft немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
+            mute_jumps = self._output_jumps(ICMP_MUTE_CHAIN)
         if (
             staging_exists
             or staging_rules
             or jumps[STAGING_CHAIN]
+            or in_staging_exists
+            or in_staging_rules
+            or in_jumps[IN_STAGING_CHAIN]
             or nat_staging_exists
             or nat_staging_rules
             or nat_jumps[NAT_STAGING_CHAIN]
         ):
             profile = "custom"
         elif profile == "off" and (
-            jumps[CHAIN_NAME] or nat_exists or nat_jumps[NAT_CHAIN_NAME]
+            jumps[CHAIN_NAME]
+            or in_exists
+            or in_jumps[IN_CHAIN_NAME]
+            or nat_exists
+            or nat_jumps[NAT_CHAIN_NAME]
         ):
             profile = "custom"
-        elif profile in ("hard", "down") and (nat_exists or nat_jumps[NAT_CHAIN_NAME]):
+        elif profile in ("hard", "down") and (
+            in_exists
+            or in_jumps[IN_CHAIN_NAME]
+            or nat_exists
+            or nat_jumps[NAT_CHAIN_NAME]
+        ):
             profile = "custom"
         elif profile != "off":
             cell_if = snapshot.cell_interface
@@ -1681,13 +1814,19 @@ class NetEmulationClient:
             if not has_filter_jump:
                 profile = "custom"
             elif profile == "soft":
+                has_in_jump = cell_if is not None and any(
+                    _jump_matches(
+                        rule, cell_interface=cell_if, target=IN_CHAIN_NAME, hook="INPUT"
+                    )
+                    for _, rule in in_jumps[IN_CHAIN_NAME]
+                )
                 has_nat_jump = cell_if is not None and any(
                     _jump_matches(
                         rule, cell_interface=cell_if, target=NAT_CHAIN_NAME, proto="tcp"
                     )
                     for _, rule in nat_jumps[NAT_CHAIN_NAME]
                 )
-                if not has_nat_jump:
+                if not has_in_jump or not has_nat_jump:
                     profile = "custom"
                 elif tspu_sim.running and tspu_sim.port != self.tspu_sim_port:
                     profile = "custom"
@@ -1706,6 +1845,7 @@ class NetEmulationClient:
             vpn_active=snapshot.vpn_active,
             vpn_interface=snapshot.vpn_interface,
             rules=rules + staging_rules,
+            in_rules=in_rules + in_staging_rules,
             nat_rules=nat_rules + nat_staging_rules,
             tspu_sim=tspu_sim,
             rate_limits=rate_limits,
@@ -1743,6 +1883,7 @@ class NetEmulationClient:
             self._ensure_remote_tspu_sim(local_bin, local_sha256)
             nat_touched = False
             filter_touched = False
+            input_touched = False
             try:
                 self._start_tspu_sim(
                     allow_ips=allowed_ips(whitelist),
@@ -1770,6 +1911,11 @@ class NetEmulationClient:
                     ),
                     cell_interface,
                 )
+                input_touched = True
+                self._replace_input_chain(
+                    build_input_rules(normalized, whitelist),
+                    cell_interface,
+                )
             except Exception:
                 should_cleanup_nat = nat_touched
                 if not should_cleanup_nat:
@@ -1786,6 +1932,11 @@ class NetEmulationClient:
                     self._stop_tspu_sim()
                 except Exception:
                     pass
+                if input_touched:
+                    try:
+                        self._cleanup_input_chain()
+                    except Exception:
+                        pass
                 if filter_touched:
                     try:
                         self._cleanup_filter_chain()
@@ -1796,6 +1947,7 @@ class NetEmulationClient:
             assert cell_interface is not None
             self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
             self._cleanup_nat_chain()
+            self._cleanup_input_chain()
             self._stop_tspu_sim()
 
         self._apply_wifi(wifi_action)

@@ -26,6 +26,7 @@ from .net_emulation import (
     CHAIN_NAME,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_SNI_POLICY,
+    IN_CHAIN_NAME,
     NAT_CHAIN_NAME,
     PROFILES,
     RATE_LIMIT_PRESETS,
@@ -782,6 +783,9 @@ def _render_net_status_text(status: NetStatus) -> str:
         lines.extend(_render_rate_limits_lines(status.rate_limits))
     lines.append(f"filter_rules ({CHAIN_NAME}): {len(status.rules)}")
     for rule in status.rules:
+        lines.append(f"  {rule}")
+    lines.append(f"input_rules ({IN_CHAIN_NAME}): {len(status.in_rules)}")
+    for rule in status.in_rules:
         lines.append(f"  {rule}")
     lines.append(f"nat_rules ({NAT_CHAIN_NAME}): {len(status.nat_rules)}")
     for rule in status.nat_rules:

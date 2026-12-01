@@ -77,7 +77,7 @@ func (d *IptablesICMPDriver) EnableMute(dropRate float64) error {
 		return err
 	}
 	for _, prefix := range []string{icmpMuteSafetyLoopback, icmpMuteSafetyEmulator} {
-		if err := d.iptablesLocked("-A", d.chain, "-d", prefix, "-j", "RETURN"); err != nil {
+		if err := d.iptablesLocked("-A", d.chain, "-s", prefix, "-j", "RETURN"); err != nil {
 			return fmt.Errorf("add icmp mute safety rule for %s: %w", prefix, err)
 		}
 	}
@@ -107,14 +107,14 @@ func (d *IptablesICMPDriver) Cleanup() error {
 	var firstErr error
 	jump := d.jumpArgsLocked()
 	for i := 0; i < 32; i++ {
-		checkErr := d.iptablesLocked(append([]string{"-C", "OUTPUT"}, jump...)...)
+		checkErr := d.iptablesLocked(append([]string{"-C", "INPUT"}, jump...)...)
 		if checkErr != nil {
 			if !isRuleMissingErr(checkErr) && firstErr == nil {
 				firstErr = fmt.Errorf("check icmp mute jump: %w", checkErr)
 			}
 			break
 		}
-		if err := d.iptablesLocked(append([]string{"-D", "OUTPUT"}, jump...)...); err != nil {
+		if err := d.iptablesLocked(append([]string{"-D", "INPUT"}, jump...)...); err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("remove icmp mute jump: %w", err)
 			}
@@ -143,10 +143,10 @@ func (d *IptablesICMPDriver) ensureChainLocked() error {
 
 func (d *IptablesICMPDriver) ensureJumpLocked() error {
 	jump := d.jumpArgsLocked()
-	if err := d.iptablesLocked(append([]string{"-C", "OUTPUT"}, jump...)...); err == nil {
+	if err := d.iptablesLocked(append([]string{"-C", "INPUT"}, jump...)...); err == nil {
 		return nil
 	}
-	if err := d.iptablesLocked(append([]string{"-I", "OUTPUT", "1"}, jump...)...); err != nil {
+	if err := d.iptablesLocked(append([]string{"-I", "INPUT", "1"}, jump...)...); err != nil {
 		return fmt.Errorf("insert icmp mute jump: %w", err)
 	}
 	return nil
@@ -156,11 +156,13 @@ func (d *IptablesICMPDriver) jumpArgsLocked() []string {
 	if d.iface == "" {
 		return []string{"-j", d.chain}
 	}
-	return []string{"-o", d.iface, "-j", d.chain}
+	return []string{"-i", d.iface, "-j", d.chain}
 }
 
 func (d *IptablesICMPDriver) dropRuleLocked(dropRate float64) []string {
-	rule := []string{"-p", "icmp", "--icmp-type", "echo-request"}
+	// Фильтруем входящие echo-reply в INPUT, а не echo-request в OUTPUT:
+	// DROP в OUTPUT синхронно возвращает EPERM в sendto() для SOCK_DGRAM ICMP.
+	rule := []string{"-p", "icmp", "--icmp-type", "echo-reply"}
 	if dropRate >= 1.0 {
 		return append(rule, "-j", "DROP")
 	}

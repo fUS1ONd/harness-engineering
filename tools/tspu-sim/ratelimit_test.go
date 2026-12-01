@@ -72,16 +72,16 @@ func TestResolveRateLimitConfigPresets(t *testing.T) {
 			preset: "fast",
 			want: RateLimitConfig{
 				Preset: RateLimitPresetFast,
-				TCP:    TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second},
-				ICMP:   ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
+				TCP:    TCPLimitConfig{Cap: 120, ReactionLag: 3 * time.Second, Block: 30 * time.Second, Window: 150 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 120, Window: 150 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
 			preset: "Fast",
 			want: RateLimitConfig{
 				Preset: RateLimitPresetFast,
-				TCP:    TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second},
-				ICMP:   ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
+				TCP:    TCPLimitConfig{Cap: 120, ReactionLag: 3 * time.Second, Block: 30 * time.Second, Window: 150 * time.Second},
+				ICMP:   ICMPLimitConfig{Cap: 120, Window: 150 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85},
 			},
 		},
 		{
@@ -118,11 +118,11 @@ func TestResolveRateLimitConfigOverrides(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveRateLimitConfig: %v", err)
 		}
-		want := TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second}
+		want := TCPLimitConfig{Cap: 120, ReactionLag: 3 * time.Second, Block: 30 * time.Second, Window: 150 * time.Second}
 		if got.TCP != want {
 			t.Fatalf("got %+v, want %+v", got.TCP, want)
 		}
-		wantICMP := ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
+		wantICMP := ICMPLimitConfig{Cap: 120, Window: 150 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
 		if got.ICMP != wantICMP {
 			t.Fatalf("got icmp %+v, want %+v", got.ICMP, wantICMP)
 		}
@@ -281,7 +281,7 @@ func TestRateLimitFlags(t *testing.T) {
 		{
 			name:    "fast preset",
 			args:    []string{"--rate-limit", "fast"},
-			wantTCP: TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second},
+			wantTCP: TCPLimitConfig{Cap: 120, ReactionLag: 3 * time.Second, Block: 30 * time.Second, Window: 150 * time.Second},
 		},
 		{
 			name:    "off preset",
@@ -351,7 +351,7 @@ func TestRateLimitFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve: %v", err)
 		}
-		want := TCPLimitConfig{Cap: 150, ReactionLag: 3 * time.Second, Block: 20 * time.Second, Window: 45 * time.Second}
+		want := TCPLimitConfig{Cap: 120, ReactionLag: 3 * time.Second, Block: 30 * time.Second, Window: 150 * time.Second}
 		if cfg.TCP != want {
 			t.Fatalf("resolve = %+v, want %+v", cfg.TCP, want)
 		}
@@ -580,6 +580,54 @@ func TestPenaltyBoxRetriggersAfterBlockWhileEntriesRemain(t *testing.T) {
 	}
 }
 
+func TestPenaltyBoxPostHardRequiresSubstantialNewBlockedTraffic(t *testing.T) {
+	clock := newFakeClock()
+	box := mustPenaltyBox(t, TCPLimitConfig{Cap: 12, ReactionLag: time.Second, Block: 5 * time.Second, Window: 60 * time.Second}, clock)
+
+	for i := 0; i < 12; i++ {
+		box.Evaluate(DecisionBlackhole)
+	}
+	clock.Advance(6 * time.Second)
+
+	if snap := box.Snapshot(); snap.HardActive || snap.HardScheduled || snap.Entries != 12 {
+		t.Fatalf("unexpected state right after HARD: %+v", snap)
+	}
+
+	// 2 background blocked packets (< Cap/4 = 3) must not re-trigger HARD immediately.
+	for i := 0; i < 2; i++ {
+		box.Evaluate(DecisionBlackhole)
+		if snap := box.Snapshot(); snap.HardScheduled || snap.HardActive {
+			t.Fatalf("background blocked packet #%d prematurely re-triggered HARD: %+v", i+1, snap)
+		}
+		if got := box.Evaluate(DecisionAllow); got != DecisionAllow {
+			t.Fatalf("white IP blocked after background packet #%d: %v", i+1, got)
+		}
+	}
+
+	// 3rd new blocked packet reaches Cap/4 while old entries are still in the window -> schedules HARD.
+	box.Evaluate(DecisionBlackhole)
+	if snap := box.Snapshot(); !snap.HardScheduled || snap.HardActive {
+		t.Fatalf("expected second HARD to be scheduled on 3rd new blocked packet: %+v", snap)
+	}
+	clock.Advance(time.Second)
+	if got := box.Evaluate(DecisionAllow); got != DecisionBlackhole {
+		t.Fatalf("second HARD not active after reaction lag: %v", got)
+	}
+
+	// After full window expiry, state resets cleanly and requires full Cap again.
+	clock.Advance(70 * time.Second)
+	for i := 0; i < 11; i++ {
+		box.Evaluate(DecisionBlackhole)
+		if snap := box.Snapshot(); snap.HardScheduled || snap.HardActive {
+			t.Fatalf("HARD triggered below cap after full window expiry at #%d: %+v", i+1, snap)
+		}
+	}
+	box.Evaluate(DecisionBlackhole)
+	if snap := box.Snapshot(); !snap.HardScheduled {
+		t.Fatalf("HARD not scheduled at full cap after window expiry: %+v", snap)
+	}
+}
+
 func TestPenaltyBoxWindowExpiryRestoresBudget(t *testing.T) {
 	clock := newFakeClock()
 	box := mustPenaltyBox(t, TCPLimitConfig{Cap: 100, ReactionLag: time.Second, Block: 5 * time.Second, Window: 10 * time.Second}, clock)
@@ -767,7 +815,7 @@ func TestPenaltyBoxConcurrentAccess(t *testing.T) {
 
 func TestICMPRateLimitFlags(t *testing.T) {
 	mtsICMP := ICMPLimitConfig{Cap: 1500, Window: 300 * time.Second, QuietRecovery: 30 * time.Second, MuteDropRate: 0.85}
-	fastICMP := ICMPLimitConfig{Cap: 150, Window: 45 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
+	fastICMP := ICMPLimitConfig{Cap: 120, Window: 150 * time.Second, QuietRecovery: 10 * time.Second, MuteDropRate: 0.85}
 
 	cases := []struct {
 		name     string
@@ -799,7 +847,7 @@ func TestICMPRateLimitFlags(t *testing.T) {
 		{name: "drop rate above one", args: []string{"--icmp-mute-drop-rate", "1.5"}, wantErr: true},
 		{name: "negative drop rate", args: []string{"--icmp-mute-drop-rate", "-0.5"}, wantErr: true},
 		{name: "zero drop rate with enabled cap", args: []string{"--rate-limit", "fast", "--icmp-mute-drop-rate", "0"}, wantErr: true},
-		{name: "quiet recovery above window", args: []string{"--rate-limit", "fast", "--icmp-quiet-recovery", "46s"}, wantErr: true},
+		{name: "quiet recovery above window", args: []string{"--rate-limit", "fast", "--icmp-quiet-recovery", "151s"}, wantErr: true},
 		{name: "zero window with enabled cap", args: []string{"--rate-limit", "fast", "--icmp-window", "0s"}, wantErr: true},
 	}
 

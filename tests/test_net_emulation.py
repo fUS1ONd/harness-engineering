@@ -22,6 +22,8 @@ from app_verify.net_emulation import (
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
     ICMP_MUTE_CHAIN,
+    IN_CHAIN_NAME,
+    IN_STAGING_CHAIN,
     NAT_CHAIN_NAME,
     NAT_STAGING_CHAIN,
     NetEmulationClient,
@@ -37,6 +39,7 @@ from app_verify.net_emulation import (
     RateLimitOptions,
     TspuSimStatus,
     allowed_ips,
+    build_input_rules,
     build_nat_rules,
     build_profile_rules,
     build_tspu_sim_args,
@@ -97,11 +100,11 @@ def _format_iptables_s_rule(rule: list[str]) -> str:
     idx = 0
     while idx < len(rule):
         token = rule[idx]
-        if token == "-d" and idx + 1 < len(rule):
+        if token in ("-d", "-s") and idx + 1 < len(rule):
             dest = rule[idx + 1]
             if "/" not in dest:
                 dest = f"{dest}/32"
-            formatted.extend(["-d", dest])
+            formatted.extend([token, dest])
             idx += 2
             continue
         if token == "-p" and idx + 1 < len(rule):
@@ -110,7 +113,12 @@ def _format_iptables_s_rule(rule: list[str]) -> str:
             idx += 2
             continue
         if token == "--icmp-type" and idx + 1 < len(rule):
-            icmp_type = "8" if rule[idx + 1] == "echo-request" else rule[idx + 1]
+            raw_type = rule[idx + 1]
+            icmp_type = (
+                "8"
+                if raw_type == "echo-request"
+                else ("0" if raw_type == "echo-reply" else raw_type)
+            )
             formatted.extend(["--icmp-type", icmp_type])
             idx += 2
             continue
@@ -134,6 +142,8 @@ class _FakeAdb:
         uid: str = "0",
         chain_rules: list[list[str]] | None = None,
         output_rules: list[list[str]] | None = None,
+        in_chain_rules: list[list[str]] | None = None,
+        input_rules: list[list[str]] | None = None,
         nat_chain_rules: list[list[str]] | None = None,
         nat_output_rules: list[list[str]] | None = None,
         uname_m: str | None = "x86_64",
@@ -169,7 +179,10 @@ class _FakeAdb:
         self.chains: dict[str, list[list[str]]] = {}
         if chain_rules is not None:
             self.chains[CHAIN_NAME] = [list(rule) for rule in chain_rules]
+        if in_chain_rules is not None:
+            self.chains[IN_CHAIN_NAME] = [list(rule) for rule in in_chain_rules]
         self.output_rules: list[list[str]] = [list(rule) for rule in output_rules or []]
+        self.input_rules: list[list[str]] = [list(rule) for rule in input_rules or []]
 
         self.nat_chains: dict[str, list[list[str]]] = {}
         if nat_chain_rules is not None:
@@ -421,13 +434,17 @@ class _FakeAdb:
 
     def _iptables_command(self, argv: list[str], *, table: str = "filter") -> CommandResult:
         chains, output_rules = self._table_state(table)
+        hook_rules: dict[str, list[list[str]]] = {"OUTPUT": output_rules}
+        if table == "filter":
+            hook_rules["INPUT"] = self.input_rules
 
         if argv[:1] == ["-S"]:
             target = argv[1]
-            if target == "OUTPUT":
-                lines = ["-P OUTPUT ACCEPT"]
+            if target in hook_rules:
+                lines = [f"-P {target} ACCEPT"]
                 lines.extend(
-                    "-A OUTPUT " + _format_iptables_s_rule(rule) for rule in output_rules
+                    f"-A {target} " + _format_iptables_s_rule(rule)
+                    for rule in hook_rules[target]
                 )
                 return _ok("\n".join(lines) + "\n")
             chain = chains.get(target)
@@ -454,32 +471,34 @@ class _FakeAdb:
             return _ok()
 
         if argv[:1] == ["-I"]:
-            if argv[1] != "OUTPUT" or argv[2] != "1":
+            if argv[1] not in hook_rules or argv[2] != "1":
                 return _fail("unsupported insert")
             if argv[-1] not in chains:
                 return _fail("iptables: No chain/target/match by that name.")
-            output_rules.insert(0, list(argv[3:]))
+            hook_rules[argv[1]].insert(0, list(argv[3:]))
             return _ok()
 
         if argv[:1] == ["-R"]:
-            if argv[1] != "OUTPUT":
+            if argv[1] not in hook_rules:
                 return _fail("unsupported replace")
+            rules_list = hook_rules[argv[1]]
             index = int(argv[2]) - 1
-            if not 0 <= index < len(output_rules):
+            if not 0 <= index < len(rules_list):
                 return _fail("iptables: Index of replacement too big.")
             if argv[-1] not in chains:
                 return _fail("iptables: No chain/target/match by that name.")
-            output_rules[index] = list(argv[3:])
+            rules_list[index] = list(argv[3:])
             return _ok()
 
         if argv[:1] == ["-D"]:
             target = argv[1]
             rule = list(argv[2:])
-            if target == "OUTPUT":
+            if target in hook_rules:
+                rules_list = hook_rules[target]
                 raw_target = " ".join(rule)
-                for idx, existing in enumerate(output_rules):
+                for idx, existing in enumerate(rules_list):
                     if existing == rule or _format_iptables_s_rule(existing) == raw_target:
-                        output_rules.pop(idx)
+                        rules_list.pop(idx)
                         return _ok()
                 return _fail("iptables: No chain/target/match by that name.")
             chain = chains.get(target)
@@ -501,7 +520,11 @@ class _FakeAdb:
                 return _fail("iptables: No chain/target/match by that name.")
             if chains[name]:
                 return _fail("iptables: Directory not empty.")
-            if any(rule[-1] == name for rule in output_rules):
+            if any(
+                rule[-1] == name
+                for rules_list in hook_rules.values()
+                for rule in rules_list
+            ):
                 return _fail("iptables: Too many links.")
             del chains[name]
             return _ok()
@@ -510,6 +533,9 @@ class _FakeAdb:
 
     def jumps_to_chain(self) -> list[list[str]]:
         return [rule for rule in self.output_rules if rule[-1] == CHAIN_NAME]
+
+    def jumps_to_in_chain(self) -> list[list[str]]:
+        return [rule for rule in self.input_rules if rule[-1] == IN_CHAIN_NAME]
 
     def jumps_to_nat_chain(self) -> list[list[str]]:
         return [rule for rule in self.nat_output_rules if rule[-1] == NAT_CHAIN_NAME]
@@ -616,7 +642,7 @@ class CellInterfaceValidationTests(unittest.TestCase):
 
 
 class RuleGenerationTests(unittest.TestCase):
-    def test_soft_filter_allows_white_ips_and_drops_quic_and_icmp_without_touching_dns_or_tcp(self) -> None:
+    def test_soft_filter_allows_white_ips_and_drops_quic_and_logs_icmp_without_output_drop(self) -> None:
         rules = build_profile_rules("soft", ["1.2.3.4", "5.6.7.8"])
 
         expected = [
@@ -640,30 +666,38 @@ class RuleGenerationTests(unittest.TestCase):
                 str(TSPU_SIM_ICMP_NFLOG_GROUP),
             ]
         )
-        expected.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
         self.assertEqual(rules, expected)
         rendered = " ".join(" ".join(rule) for rule in rules)
         self.assertNotIn("53", rendered)
         self.assertNotIn("-p tcp", rendered)
+        self.assertNotIn("echo-request -j DROP", rendered)
 
-    def test_soft_filter_emits_nflog_before_icmp_drop_and_can_disable_it(self) -> None:
+    def test_soft_filter_emits_nflog_and_can_disable_it(self) -> None:
         rules = build_profile_rules("soft", nflog_group=7)
         nflog_index = next(
             index for index, rule in enumerate(rules) if "NFLOG" in rule
         )
-        drop_index = next(
-            index
-            for index, rule in enumerate(rules)
-            if rule[-2:] == ["-j", "DROP"] and rule[1:2] == ["icmp"]
-        )
-        self.assertLess(nflog_index, drop_index)
         self.assertEqual(rules[nflog_index][-2:], ["--nflog-group", "7"])
 
         without_nflog = build_profile_rules("soft", nflog_group=0)
         self.assertFalse(any("NFLOG" in rule for rule in without_nflog))
-        self.assertEqual(
-            without_nflog[-1], ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        self.assertEqual(without_nflog[-1], ["-p", "udp", "--dport", "443", "-j", "DROP"])
+
+    def test_soft_input_rules_allow_safety_and_white_ips_and_drop_echo_reply(self) -> None:
+        rules = build_input_rules("soft", ["1.2.3.4", "5.6.7.8"])
+        expected = [
+            ["-s", "127.0.0.0/8", "-j", "RETURN"],
+            ["-s", "10.0.2.0/24", "-j", "RETURN"],
+        ]
+        expected.extend(
+            ["-s", ip, "-j", "RETURN"]
+            for ip in (*DEFAULT_WHITELISTED_IPS, "1.2.3.4", "5.6.7.8")
         )
+        expected.append(["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"])
+        self.assertEqual(rules, expected)
+        for profile in ("off", "hard", "down"):
+            with self.subTest(profile=profile):
+                self.assertEqual(build_input_rules(profile), [])
 
     def test_soft_nat_redirects_tcp_443_and_80_with_so_mark_and_safety_exclusions(self) -> None:
         rules = build_nat_rules("soft")
@@ -1254,11 +1288,17 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(status.cell_interface, "rmnet_data0")
         self.assertEqual(fake.jumps_to_chain(), [["-o", "rmnet_data0", "-j", CHAIN_NAME]])
         self.assertEqual(
+            fake.jumps_to_in_chain(), [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]]
+        )
+        self.assertEqual(
             fake.jumps_to_nat_chain(),
             [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
         )
         self.assertEqual(
             fake.chains[CHAIN_NAME], build_profile_rules("soft", ["1.2.3.4"])
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("soft", ["1.2.3.4"])
         )
         self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("soft"))
         self.assertTrue(fake.tspu_sim_running)
@@ -1313,6 +1353,8 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         )
         self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
         self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [])
         self.assertFalse(fake.tspu_sim_running)
         self.assertEqual(fake.killed_pids, [])
         self.assertGreaterEqual(fake.pkill_calls, 2)
@@ -1486,12 +1528,15 @@ class IcmpMuteCleanupTests(_ClientTestMixin, unittest.TestCase):
     @staticmethod
     def _seed_mute_chain(fake: _FakeAdb) -> None:
         fake.chains[ICMP_MUTE_CHAIN] = [
-            ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+            ["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"]
         ]
-        fake.output_rules.insert(0, ["-o", "rmnet_data0", "-j", ICMP_MUTE_CHAIN])
+        fake.input_rules.insert(0, ["-i", "rmnet_data0", "-j", ICMP_MUTE_CHAIN])
 
     def _assert_mute_chain_gone(self, fake: _FakeAdb) -> None:
         self.assertNotIn(ICMP_MUTE_CHAIN, fake.chains)
+        self.assertFalse(
+            any(rule[-1] == ICMP_MUTE_CHAIN for rule in fake.input_rules)
+        )
         self.assertFalse(
             any(rule[-1] == ICMP_MUTE_CHAIN for rule in fake.output_rules)
         )
@@ -1618,21 +1663,56 @@ class IcmpMuteCleanupTests(_ClientTestMixin, unittest.TestCase):
 
         self.assertEqual(client.status().profile, "soft")
 
+    def test_cleanup_icmp_mute_chain_also_removes_legacy_output_jump(self) -> None:
+        fake = _FakeAdb()
+        fake.chains[ICMP_MUTE_CHAIN] = [
+            ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        ]
+        fake.output_rules.insert(0, ["-o", "rmnet_data0", "-j", ICMP_MUTE_CHAIN])
+
+        self._client(fake)._cleanup_icmp_mute_chain()
+
+        self._assert_mute_chain_gone(fake)
+
+    def test_status_marks_custom_when_legacy_output_mute_jump_present_in_soft(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+        client.apply_profile("soft")
+        fake.chains[ICMP_MUTE_CHAIN] = [
+            ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"]
+        ]
+        fake.output_rules.insert(0, ["-o", "rmnet_data0", "-j", ICMP_MUTE_CHAIN])
+
+        self.assertEqual(client.status().profile, "custom")
+
 
 class StatusTests(_ClientTestMixin, unittest.TestCase):
     def test_detects_every_profile_from_actual_rules(self) -> None:
         cases = (
-            ("soft", build_profile_rules("soft"), build_nat_rules("soft")),
-            ("hard", build_profile_rules("hard"), None),
-            ("down", build_profile_rules("down"), None),
-            ("custom", [["-p", "tcp", "--dport", "80", "-j", "DROP"]], None),
-            ("custom", build_profile_rules("soft"), None),
-            ("custom", build_profile_rules("hard"), build_nat_rules("soft")),
+            (
+                "soft",
+                build_profile_rules("soft"),
+                build_nat_rules("soft"),
+                build_input_rules("soft"),
+            ),
+            ("hard", build_profile_rules("hard"), None, None),
+            ("down", build_profile_rules("down"), None, None),
+            ("custom", [["-p", "tcp", "--dport", "80", "-j", "DROP"]], None, None),
+            ("custom", build_profile_rules("soft"), None, build_input_rules("soft")),
+            ("custom", build_profile_rules("soft"), build_nat_rules("soft"), None),
+            ("custom", build_profile_rules("hard"), build_nat_rules("soft"), None),
+            ("custom", build_profile_rules("hard"), None, build_input_rules("soft")),
         )
-        for expected, rules, nat_rules in cases:
+        for expected, rules, nat_rules, in_rules in cases:
             fake = _FakeAdb(
                 chain_rules=rules,
                 output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+                in_chain_rules=in_rules,
+                input_rules=(
+                    [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]]
+                    if in_rules is not None
+                    else None
+                ),
                 nat_chain_rules=nat_rules,
                 nat_output_rules=(
                     [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]]
@@ -1640,7 +1720,11 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                     else None
                 ),
             )
-            with self.subTest(expected=expected, has_nat=nat_rules is not None):
+            with self.subTest(
+                expected=expected,
+                has_nat=nat_rules is not None,
+                has_in=in_rules is not None,
+            ):
                 self.assertEqual(self._client(fake).status().profile, expected)
 
         off_fake = _FakeAdb()
@@ -1674,9 +1758,32 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         fake_missing_nat_jump = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
         )
         self.assertEqual(self._client(fake_missing_nat_jump).status().profile, "custom")
+
+        # В soft цепочка RUMAP_WL_IN есть, но прыжка INPUT -> RUMAP_WL_IN нет -> custom.
+        fake_missing_in_jump = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertEqual(self._client(fake_missing_in_jump).status().profile, "custom")
+
+        # В soft прыжок INPUT висит на чужом интерфейсе -> custom.
+        fake_wrong_in_if = _FakeAdb(
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "radio0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertEqual(self._client(fake_wrong_in_if).status().profile, "custom")
 
         # В soft прыжок nat висит на чужом интерфейсе -> custom.
         fake_wrong_nat_if = _FakeAdb(
@@ -1722,10 +1829,13 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
 
     def test_reports_wifi_cellular_vpn_and_allowed_ips(self) -> None:
         rules = build_profile_rules("soft", ["1.2.3.4"])
+        in_rules = build_input_rules("soft", ["1.2.3.4"])
         fake = _FakeAdb(
             connectivity=CELL_WIFI_VPN,
             chain_rules=rules,
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=in_rules,
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             wifi_on=True,
@@ -1743,6 +1853,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(status.vpn_interface, "tun0")
         self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"))
         self.assertEqual(status.rules, tuple(_rule_lines(rules)))
+        self.assertEqual(status.in_rules, tuple(_rule_lines(in_rules, chain=IN_CHAIN_NAME)))
 
     def test_reports_vpn_without_wifi(self) -> None:
         fake = _FakeAdb(
@@ -1775,7 +1886,15 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
             "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
             "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
-            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
+        ]
+        real_soft_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL_IN -s 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
         ]
         real_soft_nat = [
             "-N RUMAP_WL_NAT",
@@ -1820,6 +1939,12 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         ]
         self.assertEqual(detect_profile(real_soft), "soft")
         self.assertEqual(detect_profile(real_soft, real_soft_nat), "soft")
+        self.assertEqual(
+            detect_profile(real_soft, real_soft_nat, in_rule_lines=real_soft_in), "soft"
+        )
+        self.assertEqual(
+            detect_profile(real_soft, real_soft_nat, in_rule_lines=[]), "custom"
+        )
         self.assertEqual(detect_profile(real_soft, real_soft_nat_with_mask), "soft")
         self.assertEqual(detect_profile(real_soft, real_soft_nat_wrong_port), "custom")
         self.assertEqual(detect_profile(real_soft, real_soft_nat_wrong_mark), "custom")
@@ -2008,6 +2133,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             connectivity=CELL_WIFI_VPN,
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             tspu_sim_pid=4242,
@@ -2017,6 +2144,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["profile"], "soft")
         self.assertEqual(payload["chain"], CHAIN_NAME)
+        self.assertEqual(payload["in_chain"], IN_CHAIN_NAME)
         self.assertEqual(payload["nat_chain"], NAT_CHAIN_NAME)
         for key in (
             "allowed_ips",
@@ -2028,6 +2156,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             "vpn_active",
             "vpn_interface",
             "rules",
+            "in_rules",
             "nat_rules",
             "tspu_sim",
         ):
@@ -2059,6 +2188,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         fake_running = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft", port=19443),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             tspu_sim_pid=7777,
@@ -2086,6 +2217,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         fake_stopped = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             tspu_sim_pid=None,
@@ -2329,6 +2462,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         fake = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             tspu_sim_pid=4321,
@@ -2351,6 +2486,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
             out,
         )
         self.assertIn(f"filter_rules ({CHAIN_NAME}):", out)
+        self.assertIn(f"input_rules ({IN_CHAIN_NAME}):", out)
+        self.assertIn("-A RUMAP_WL_IN", out)
         self.assertIn(f"nat_rules ({NAT_CHAIN_NAME}):", out)
         self.assertIn("-A RUMAP_WL_NAT", out)
 
@@ -2399,6 +2536,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         fake = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
             tspu_sim_pid=5050,

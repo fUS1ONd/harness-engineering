@@ -77,10 +77,10 @@ func presetTCPLimit(preset RateLimitPreset) TCPLimitConfig {
 	switch preset {
 	case RateLimitPresetFast:
 		return TCPLimitConfig{
-			Cap:         150,
+			Cap:         120,
 			ReactionLag: 3 * time.Second,
-			Block:       20 * time.Second,
-			Window:      45 * time.Second,
+			Block:       30 * time.Second,
+			Window:      150 * time.Second,
 		}
 	case RateLimitPresetOff:
 		return TCPLimitConfig{}
@@ -98,8 +98,8 @@ func presetICMPLimit(preset RateLimitPreset) ICMPLimitConfig {
 	switch preset {
 	case RateLimitPresetFast:
 		return ICMPLimitConfig{
-			Cap:           150,
-			Window:        45 * time.Second,
+			Cap:           120,
+			Window:        150 * time.Second,
 			QuietRecovery: 10 * time.Second,
 			MuteDropRate:  0.85,
 		}
@@ -332,11 +332,12 @@ type TCPPenaltyBox struct {
 	cfg   TCPLimitConfig
 	clock Clock
 
-	entries   []time.Time
-	head      int
-	hardSet   bool
-	hardStart time.Time
-	hardUntil time.Time
+	entries            []time.Time
+	head               int
+	hardSet            bool
+	hardStart          time.Time
+	hardUntil          time.Time
+	retriggerRemaining int
 }
 
 func NewTCPPenaltyBox(cfg TCPLimitConfig, clock Clock) (*TCPPenaltyBox, error) {
@@ -367,10 +368,15 @@ func (b *TCPPenaltyBox) Evaluate(base Decision) Decision {
 	b.pruneLocked(now)
 	if base != DecisionAllow {
 		b.entries = append(b.entries, now)
-		if !b.hardSet && b.activeLenLocked() >= b.cfg.Cap {
-			b.hardStart = now.Add(b.cfg.ReactionLag)
-			b.hardUntil = b.hardStart.Add(b.cfg.Block)
-			b.hardSet = true
+		if !b.hardSet {
+			if b.retriggerRemaining > 0 {
+				b.retriggerRemaining--
+			}
+			if b.retriggerRemaining == 0 && b.activeLenLocked() >= b.cfg.Cap {
+				b.hardStart = now.Add(b.cfg.ReactionLag)
+				b.hardUntil = b.hardStart.Add(b.cfg.Block)
+				b.hardSet = true
+			}
 		}
 	}
 	if b.hardSet && !now.Before(b.hardStart) && now.Before(b.hardUntil) {
@@ -416,10 +422,19 @@ func (b *TCPPenaltyBox) Reset() {
 	b.hardSet = false
 	b.hardStart = time.Time{}
 	b.hardUntil = time.Time{}
+	b.retriggerRemaining = 0
 }
 
 func (b *TCPPenaltyBox) activeLenLocked() int {
 	return len(b.entries) - b.head
+}
+
+func (b *TCPPenaltyBox) retriggerThresholdLocked() int {
+	threshold := b.cfg.Cap / 4
+	if threshold < 1 {
+		return 1
+	}
+	return threshold
 }
 
 func (b *TCPPenaltyBox) refreshLocked(now time.Time) {
@@ -427,6 +442,7 @@ func (b *TCPPenaltyBox) refreshLocked(now time.Time) {
 		b.hardSet = false
 		b.hardStart = time.Time{}
 		b.hardUntil = time.Time{}
+		b.retriggerRemaining = b.retriggerThresholdLocked()
 	}
 }
 
@@ -443,6 +459,7 @@ func (b *TCPPenaltyBox) pruneLocked(now time.Time) {
 	if b.head == len(b.entries) {
 		b.entries = nil
 		b.head = 0
+		b.retriggerRemaining = 0
 		return
 	}
 	b.compactLocked()

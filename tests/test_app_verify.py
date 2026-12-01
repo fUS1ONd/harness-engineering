@@ -701,7 +701,16 @@ class CliTests(unittest.TestCase):
                     b"-A RUMAP_WL -d 10.0.2.0/24 -j RETURN\n"
                     b"-A RUMAP_WL -d 77.88.55.242/32 -j RETURN\n"
                     b"-A RUMAP_WL -p udp -m udp --dport 443 -j DROP\n"
-                    b"-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP\n",
+                    b"-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42\n",
+                )
+            if cmd == "iptables -w 5 -S RUMAP_WL_IN":
+                return CommandResult(
+                    0,
+                    b"-N RUMAP_WL_IN\n"
+                    b"-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN\n"
+                    b"-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP\n",
                 )
             if cmd == "iptables -w 5 -t nat -S RUMAP_WL_NAT":
                 return CommandResult(
@@ -713,10 +722,16 @@ class CliTests(unittest.TestCase):
                     b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 18443\n"
                     b"-A RUMAP_WL_NAT -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 18443\n",
                 )
-            if cmd in ("iptables -w 5 -S RUMAP_WL_NEXT", "iptables -w 5 -t nat -S RUMAP_WL_NAT_NEXT"):
+            if cmd in (
+                "iptables -w 5 -S RUMAP_WL_NEXT",
+                "iptables -w 5 -S RUMAP_WL_IN_NEXT",
+                "iptables -w 5 -t nat -S RUMAP_WL_NAT_NEXT",
+            ):
                 return CommandResult(1, stderr=b"iptables: No chain/target/match by that name.\n")
             if cmd == "iptables -w 5 -S OUTPUT":
                 return CommandResult(0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -j RUMAP_WL\n")
+            if cmd == "iptables -w 5 -S INPUT":
+                return CommandResult(0, b"-P INPUT ACCEPT\n-A INPUT -i rmnet_data0 -j RUMAP_WL_IN\n")
             if cmd == "iptables -w 5 -t nat -S OUTPUT":
                 return CommandResult(
                     0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -p tcp -j RUMAP_WL_NAT\n"
