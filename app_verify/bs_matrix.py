@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -23,7 +25,7 @@ from uuid import uuid4
 from .android import AndroidKvmAdapter, find_local_adb
 from .core import StandError
 from .debug_hooks import DEFAULT_DEBUG_PACKAGE, DebugHooksClient
-from .net_emulation import TSPU_SIM_PROFILES, NetEmulationClient, NetStatus, normalize_allow_ips
+from .net_emulation import TSPU_SIM_PROFILES, CgnatCapOptions, NetEmulationClient, NetStatus, normalize_allow_ips
 from .remnawave import TemporarySubscription
 from .vpn_clients import HappSigillError, SUBSCRIPTION_URL_ENV, VpnClientsManager, resolve_subscription_url
 
@@ -32,7 +34,7 @@ SCENARIOS = (
     "cellular-phases", "wifi-cellular", "wifi-toggle", "manual-check",
     "koala-accept-all", "koala-excluded", "doze-resume", "cold-start", "happ",
 )
-PRERELEASE_SCENARIOS = ("profile-matrix",)
+PRERELEASE_SCENARIOS = ("profile-matrix", "calibration-yota-rst", "calibration-cgnat-cap")
 ALL_SCENARIOS = (*SCENARIOS, *PRERELEASE_SCENARIOS)
 PROFILE_MATRIX_CHAIN = ("off", "soft", "yota-rst", "tls-reset", "half-bs", "hard", "down", "off")
 _POLICY_CANONICAL = {
@@ -109,6 +111,22 @@ MANUAL_RETAP_INTERVAL_S = 6.0
 MANUAL_MAX_SUBMIT_TAPS = 3
 START = "Запустить"
 STOP_CALIBRATION = "Остановить"
+CALIBRATION_START_LABELS = ("Подобрать скорость", "Запустить калибровку", "Повторить")
+_CALIBRATION_RUNNING_STATES = frozenset({"running", "in_progress", "active", "started"})
+_CALIBRATION_OUTCOME_ALIASES = {
+    "ceilingreached": "CeilingReached",
+    "thresholdfound": "ThresholdFound",
+    "failed": "Failed",
+    "aborted": "Aborted",
+    "cancelled": "Cancelled",
+    "canceled": "Cancelled",
+}
+AIMD_LOAD_KEYS = ("effective_cap", "current_rate", "rate", "pacing_rps", "concurrency", "tcp_cap")
+DEFAULT_CGNAT_PRESSURE = CgnatCapOptions(
+    cgnat_max_tuples=4,
+    cgnat_over_action="delay",
+    cgnat_over_delay="2s",
+)
 NUDGE_INTERVAL_S = 20.0
 DOZE_DEBOUNCE_GUARD_S = 35.0
 
@@ -487,8 +505,28 @@ class Matrix:
         })
         return row["fields"]
 
-    def profile(self, profile: str, wifi: str, *, vpn: bool = False) -> None:
-        self.net.apply_profile(profile, allow_ips=self.allow_ips, wifi=wifi)
+    def _supports_apply_profile_kwarg(self, name: str) -> bool:
+        try:
+            params = inspect.signature(self.net.apply_profile).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            param.name == name or param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params
+        )
+
+    def profile(
+        self,
+        profile: str,
+        wifi: str,
+        *,
+        vpn: bool = False,
+        cgnat_cap: CgnatCapOptions | None = None,
+    ) -> None:
+        if cgnat_cap is not None and self._supports_apply_profile_kwarg("cgnat_cap"):
+            self.net.apply_profile(profile, allow_ips=self.allow_ips, wifi=wifi, cgnat_cap=cgnat_cap)
+        else:
+            self.net.apply_profile(profile, allow_ips=self.allow_ips, wifi=wifi)
         self.network(profile, wifi, vpn=vpn)
 
     @staticmethod
@@ -1233,6 +1271,574 @@ class Matrix:
                 self.net.reset()
             except Exception as exc:
                 self.metrics["profile_matrix_reset_error"] = str(exc)
+
+    def _diag_cursor(self) -> tuple[set[str], int]:
+        rows = self.diag_rows()
+        ts_set = {str(row["ts"]) for row in rows if row.get("ts") is not None}
+        return ts_set, len(rows)
+
+    def _fresh_diag_rows(self, before_ts: set[str], before_len: int) -> list[dict[str, Any]]:
+        rows = self.diag_rows()
+        if len(rows) >= before_len:
+            return rows[before_len:]
+        return [row for row in rows if str(row.get("ts")) not in before_ts]
+
+    @staticmethod
+    def _is_numeric(value: Any) -> bool:
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+    @staticmethod
+    def _normalize_calibration_outcome(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        compact = re.sub(r"[\s_-]+", "", stripped).lower()
+        return _CALIBRATION_OUTCOME_ALIASES.get(compact, stripped)
+
+    @staticmethod
+    def _is_calibration_running(runtime: dict[str, Any]) -> bool:
+        cal = runtime.get("calibration")
+        if isinstance(cal, dict):
+            if cal.get("running") is True:
+                return True
+            state = str(cal.get("status") or cal.get("state") or "").strip().lower()
+            if state in _CALIBRATION_RUNNING_STATES:
+                return True
+        if runtime.get("calibration_running") is True:
+            return True
+        top_state = str(runtime.get("calibration_status") or "").strip().lower()
+        return top_state in _CALIBRATION_RUNNING_STATES
+
+    @classmethod
+    def _extract_calibration_state(
+        cls,
+        runtime: dict[str, Any],
+        cal_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        cal = runtime.get("calibration") if isinstance(runtime.get("calibration"), dict) else {}
+        outcome = cls._normalize_calibration_outcome(
+            cal.get("outcome")
+            or cal.get("calibration_outcome")
+            or cal.get("result")
+            or runtime.get("calibration_outcome")
+        )
+        load_profile = (
+            cal.get("load_profile")
+            or cal.get("loadProfile")
+            or runtime.get("load_profile")
+            or runtime.get("loadProfile")
+        )
+        fast_reject_as_pass = (
+            cal["fast_reject_as_pass"]
+            if "fast_reject_as_pass" in cal
+            else runtime.get("fast_reject_as_pass")
+        )
+        run_id = (
+            cal.get("run_id")
+            or cal.get("id")
+            or cal.get("completed_at")
+            or runtime.get("calibration_completed_at")
+        )
+
+        for row in reversed(cal_rows):
+            fields = row.get("fields") if isinstance(row.get("fields"), dict) else row
+            if outcome is None:
+                outcome = cls._normalize_calibration_outcome(
+                    fields.get("outcome")
+                    or fields.get("calibration_outcome")
+                    or fields.get("result")
+                    or row.get("outcome")
+                )
+            if load_profile is None:
+                load_profile = fields.get("load_profile") or fields.get("loadProfile")
+            if fast_reject_as_pass is None and "fast_reject_as_pass" in fields:
+                fast_reject_as_pass = fields.get("fast_reject_as_pass")
+            if run_id is None and row.get("ts") is not None:
+                run_id = row.get("ts")
+
+        return {
+            "outcome": outcome,
+            "load_profile": load_profile,
+            "fast_reject_as_pass": fast_reject_as_pass,
+            "run_id": run_id,
+            "cal": cal,
+        }
+
+    @classmethod
+    def _validate_load_profile(cls, load_profile: Any, *, scenario: str) -> int | float:
+        require(
+            isinstance(load_profile, dict),
+            f"Сценарий {scenario}: отсутствует валидный LoadProfile",
+        )
+        tcp_cap = load_profile["tcp_cap"] if "tcp_cap" in load_profile else load_profile.get("tcpCap")
+        require(
+            cls._is_numeric(tcp_cap) and tcp_cap > 0,
+            f"Сценарий {scenario}: невалидный LoadProfile.tcp_cap={tcp_cap!r} (ожидалось > 0)",
+        )
+        return tcp_cap
+
+    @staticmethod
+    def _is_false_pass_probe(entry: dict[str, Any]) -> bool:
+        fk = str(entry.get("failure_kind") or entry.get("failureKind") or "").strip().lower()
+        if fk != "fast_reject":
+            return False
+        reach = str(
+            entry.get("reachability")
+            or entry.get("classification")
+            or entry.get("outcome")
+            or entry.get("verdict")
+            or entry.get("result")
+            or entry.get("status")
+            or ""
+        ).strip().lower()
+        return reach == "pass" or entry.get("passed") is True or entry.get("is_pass") is True
+
+    @classmethod
+    def _ensure_no_fast_reject_as_pass(
+        cls,
+        *,
+        scenario: str,
+        runtime: dict[str, Any],
+        state: dict[str, Any],
+        fresh_rows: list[dict[str, Any]],
+        fresh_points: list[dict[str, Any]],
+    ) -> int:
+        counters: list[tuple[str, Any]] = []
+        if state.get("fast_reject_as_pass") is not None:
+            counters.append(("calibration.fast_reject_as_pass", state["fast_reject_as_pass"]))
+        if "fast_reject_as_pass" in runtime:
+            counters.append(("runtime.fast_reject_as_pass", runtime["fast_reject_as_pass"]))
+
+        false_pass_sources: list[str] = []
+        cal = state.get("cal") if isinstance(state.get("cal"), dict) else {}
+        for list_key in ("probes", "samples", "events"):
+            items = cal.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and cls._is_false_pass_probe(item):
+                        false_pass_sources.append(f"calibration.{list_key}")
+
+        for row in fresh_rows:
+            fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+            if "fast_reject_as_pass" in fields:
+                counters.append(("diag_rows.fast_reject_as_pass", fields["fast_reject_as_pass"]))
+            if cls._is_false_pass_probe(row) or (fields and cls._is_false_pass_probe(fields)):
+                false_pass_sources.append(f"diag_rows({row.get('category')})")
+            for list_key in ("probes", "samples", "events", "results", "cut", "pass"):
+                items = fields.get(list_key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and cls._is_false_pass_probe(item):
+                            false_pass_sources.append(f"diag_rows.{list_key}")
+
+        for event in fresh_points:
+            if isinstance(event, dict) and cls._is_false_pass_probe(event):
+                false_pass_sources.append("points_v2")
+
+        max_counter = 0
+        for source_name, count in counters:
+            if cls._is_numeric(count):
+                if count > 0:
+                    false_pass_sources.append(f"{source_name}={count}")
+                    max_counter = max(max_counter, int(count))
+
+        require(
+            not false_pass_sources,
+            f"Сценарий {scenario}: обнаружен ложный Pass на пробе с failure_kind=fast_reject ({', '.join(false_pass_sources)})",
+        )
+        return max_counter
+
+    def _start_calibration_if_needed(self) -> bool:
+        """Запускает калибровку на экране `calibration`, если она ещё не выполняется."""
+        if self._is_calibration_running(self.diagnostics()):
+            return True
+
+        def find_or_running() -> tuple[str, tuple[int, int] | None] | None:
+            if self._is_calibration_running(self.diagnostics()):
+                return ("__already_running__", None)
+            tree = self.screen()
+            for label in CALIBRATION_START_LABELS:
+                position = self.ui_element(tree, label)
+                if position is not None:
+                    return (label, position)
+            return None
+
+        joined = " / ".join(f"«{label}»" for label in CALIBRATION_START_LABELS)
+        label, position = self.wait(find_or_running, f"На экране нет элемента {joined}", timeout=20)
+        if position is None:
+            return True
+        self.tap_at(position)
+        self.metrics["calibration_start_button"] = label
+        return False
+
+    def _run_calibration_and_validate(
+        self,
+        *,
+        scenario: str,
+        expected_outcome: str,
+        check_fast_reject: bool = False,
+    ) -> dict[str, Any]:
+        if self.stop_calibration_if_running():
+            self.wait(
+                lambda: not self._is_calibration_running(self.diagnostics()),
+                f"Сценарий {scenario}: предыдущая калибровка не остановилась",
+            )
+        before_ts, before_len = self._diag_cursor()
+        before_points_len = (
+            len(_fetch_points_v2_events(self.points_v2_url))
+            if (check_fast_reject and self.points_v2_url)
+            else 0
+        )
+        self.debug.navigate("calibration")
+        pre_runtime = self.diagnostics()
+        before_cal_rows = [
+            row for row in self._fresh_diag_rows(before_ts, before_len)
+            if row.get("category") == "calibration"
+        ]
+        before_state = self._extract_calibration_state(pre_runtime, before_cal_rows)
+        seen_running = self._start_calibration_if_needed()
+
+        last_error: str | None = None
+
+        def completed() -> dict[str, Any] | None:
+            nonlocal seen_running, last_error
+            runtime = self.diagnostics()
+            if self._is_calibration_running(runtime):
+                seen_running = True
+                return None
+            fresh_rows = self._fresh_diag_rows(before_ts, before_len)
+            cal_rows = [row for row in fresh_rows if row.get("category") == "calibration"]
+            state = self._extract_calibration_state(runtime, cal_rows)
+            if not state["outcome"]:
+                last_error = f"Сценарий {scenario}: калибровка завершилась без calibration_outcome"
+                return None
+            if (
+                not seen_running
+                and not cal_rows
+                and before_state["outcome"] is not None
+                and state == before_state
+            ):
+                return None
+            return {"runtime": runtime, "state": state, "fresh_rows": fresh_rows}
+
+        try:
+            result = self.wait(completed, f"Сценарий {scenario}: калибровка не завершилась в отведённое время")
+        except StandError as exc:
+            if last_error:
+                raise StandError(last_error) from exc
+            raise
+
+        state = result["state"]
+        outcome = state["outcome"]
+        require(
+            outcome == expected_outcome,
+            f"Сценарий {scenario}: ожидался исход калибровки {expected_outcome}, получено {outcome!r}",
+        )
+        tcp_cap = self._validate_load_profile(state["load_profile"], scenario=scenario)
+        self.metrics["calibration_outcome"] = outcome
+        self.metrics["load_profile"] = state["load_profile"]
+        self.metrics["tcp_cap"] = tcp_cap
+
+        if check_fast_reject:
+            fresh_points = (
+                _fetch_points_v2_events(self.points_v2_url)[before_points_len:]
+                if self.points_v2_url
+                else []
+            )
+            self.metrics["fast_reject_as_pass"] = self._ensure_no_fast_reject_as_pass(
+                scenario=scenario,
+                runtime=result["runtime"],
+                state=state,
+                fresh_rows=result["fresh_rows"],
+                fresh_points=fresh_points,
+            )
+
+        return {
+            "runtime": result["runtime"],
+            "state": state,
+            "outcome": outcome,
+            "load_profile": state["load_profile"],
+            "tcp_cap": tcp_cap,
+            "fresh_rows": result["fresh_rows"],
+        }
+
+    def calibration_yota_rst(self) -> None:
+        step_label = "setup"
+        try:
+            self.clear_conflict()
+            self.profile("yota-rst", "off")
+            step_label = "calibration"
+            self._run_calibration_and_validate(
+                scenario="calibration-yota-rst",
+                expected_outcome="CeilingReached",
+                check_fast_reject=True,
+            )
+            step_label = "stability"
+            stability = self.collect_stability()
+            self.metrics["stability"] = stability
+            if stability["status"] != "pass":
+                raise StandError(
+                    f"Сценарий calibration-yota-rst: обнаружены crash/ANR "
+                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                )
+        except MatrixInterrupted:
+            raise
+        except Exception:
+            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                "calibration-yota-rst", step_label=step_label,
+            )
+            raise
+        finally:
+            try:
+                self.net.reset()
+            except Exception as exc:
+                self.metrics["calibration_yota_rst_reset_error"] = str(exc)
+
+    @classmethod
+    def _extract_channel_health(
+        cls,
+        runtime: dict[str, Any],
+        round_fields: dict[str, Any] | None = None,
+    ) -> str | None:
+        overall = cls._normalize_health(runtime.get("health"))
+        if overall is not None:
+            return overall
+        tcp_health = cls._extract_protocol_states(runtime, round_fields)["tcp"][1]
+        if tcp_health is not None:
+            return tcp_health
+        if isinstance(round_fields, dict):
+            return cls._normalize_health(round_fields.get("health"))
+        return None
+
+    @classmethod
+    def _extract_aimd_snapshot(
+        cls,
+        runtime: dict[str, Any],
+        cal_state: dict[str, Any],
+        fresh_rows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        aimd = runtime.get("aimd") if isinstance(runtime.get("aimd"), dict) else {}
+        aimd_rows = [row for row in fresh_rows if row.get("category") == "aimd"]
+        latest_aimd_fields: dict[str, Any] = {}
+        if aimd_rows:
+            last = aimd_rows[-1]
+            latest_aimd_fields = last.get("fields") if isinstance(last.get("fields"), dict) else last
+        load_profile = cal_state.get("load_profile") if isinstance(cal_state.get("load_profile"), dict) else {}
+
+        sources = (aimd, latest_aimd_fields, runtime, load_profile)
+        rates: dict[str, float] = {}
+        for key in AIMD_LOAD_KEYS:
+            for src in sources:
+                if key in src and cls._is_numeric(src[key]):
+                    rates[key] = float(src[key])
+                    break
+
+        backoff_count: int | None = None
+        for src in (aimd, latest_aimd_fields):
+            if "backoff_count" in src and cls._is_numeric(src["backoff_count"]):
+                backoff_count = int(src["backoff_count"])
+                break
+        if backoff_count is None:
+            for key in ("aimd_backoff_count", "backoff_count"):
+                if key in runtime and cls._is_numeric(runtime[key]):
+                    backoff_count = int(runtime[key])
+                    break
+
+        state_str = str(
+            aimd.get("state") or aimd.get("event") or latest_aimd_fields.get("state") or ""
+        ).strip().lower()
+        aimd_degraded = (
+            bool(aimd_rows)
+            or aimd.get("degraded") is True
+            or state_str in {"degraded", "backoff", "throttled", "reducing"}
+        )
+        return {
+            "rates": rates,
+            "backoff_count": backoff_count,
+            "aimd_degraded": aimd_degraded,
+            "state": state_str,
+        }
+
+    @staticmethod
+    def _find_load_reduction(
+        before_rates: dict[str, float],
+        after_rates: dict[str, float],
+    ) -> dict[str, Any] | None:
+        for key in AIMD_LOAD_KEYS:
+            if key in before_rates and key in after_rates and after_rates[key] < before_rates[key]:
+                return {"metric": key, "before": before_rates[key], "after": after_rates[key]}
+        if (
+            "effective_cap" in after_rates
+            and "tcp_cap" in before_rates
+            and after_rates["effective_cap"] < before_rates["tcp_cap"]
+        ):
+            return {
+                "metric": "effective_cap_vs_tcp_cap",
+                "before": before_rates["tcp_cap"],
+                "after": after_rates["effective_cap"],
+            }
+        return None
+
+    def calibration_cgnat_cap(self, *, pressure_options: CgnatCapOptions | None = None) -> None:
+        step_label = "setup"
+        try:
+            self.clear_conflict()
+            self.profile("cgnat-cap", "off")
+            step_label = "calibration"
+            cal_result = self._run_calibration_and_validate(
+                scenario="calibration-cgnat-cap",
+                expected_outcome="ThresholdFound",
+            )
+            self.wait(
+                lambda: self.diagnostics().get("work_status") == "RUNNING",
+                "Сценарий calibration-cgnat-cap: наблюдение не вернулось в RUNNING после калибровки",
+            )
+            before_runtime = self.diagnostics()
+            before_aimd = self._extract_aimd_snapshot(before_runtime, cal_result["state"], [])
+            require(
+                bool(before_aimd["rates"]),
+                "Сценарий calibration-cgnat-cap: не удалось зафиксировать исходную нагрузку/темп AIMD",
+            )
+            self.metrics["aimd_before"] = before_aimd
+
+            step_label = "aimd-pressure"
+            diag_ts, diag_len = self._diag_cursor()
+            self.profile("cgnat-cap", "off", cgnat_cap=pressure_options or DEFAULT_CGNAT_PRESSURE)
+
+            last_aimd_error: str | None = None
+
+            def aimd_reacted() -> dict[str, Any] | None:
+                nonlocal last_aimd_error
+                runtime = self.diagnostics()
+                fresh_rows = self._fresh_diag_rows(diag_ts, diag_len)
+                fresh_rounds = [
+                    row for row in fresh_rows
+                    if row.get("category") == "phase" and row.get("msg") == ROUND_MESSAGE
+                ]
+                latest_round_fields = fresh_rounds[-1].get("fields") if fresh_rounds else None
+                channel_health = self._extract_channel_health(runtime, latest_round_fields)
+                after_aimd = self._extract_aimd_snapshot(runtime, cal_result["state"], fresh_rows)
+                backoff_increased = (
+                    after_aimd["backoff_count"] is not None
+                    and after_aimd["backoff_count"] > (before_aimd["backoff_count"] or 0)
+                )
+                degraded = channel_health == "Degraded" or after_aimd["aimd_degraded"] or backoff_increased
+                if not degraded:
+                    last_aimd_error = (
+                        "Сценарий calibration-cgnat-cap: не зафиксирована деградация белых канареек или событие AIMD"
+                    )
+                    return None
+                reduction = self._find_load_reduction(before_aimd["rates"], after_aimd["rates"])
+                if reduction is None:
+                    last_aimd_error = (
+                        f"Сценарий calibration-cgnat-cap: AIMD не снизил нагрузку "
+                        f"(before={before_aimd['rates']}, after={after_aimd['rates']})"
+                    )
+                    return None
+                return {
+                    "runtime": runtime,
+                    "after_aimd": after_aimd,
+                    "reduction": reduction,
+                    "channel_health": channel_health,
+                }
+
+            try:
+                backoff = self.wait(
+                    aimd_reacted,
+                    "Сценарий calibration-cgnat-cap: AIMD не отреагировал на деградацию белых канареек",
+                )
+            except StandError as exc:
+                if last_aimd_error:
+                    raise StandError(last_aimd_error) from exc
+                raise
+
+            self.metrics["aimd_after"] = backoff["after_aimd"]
+            self.metrics["aimd_reduction"] = backoff["reduction"]
+            work_status = backoff["runtime"].get("work_status")
+            require(
+                work_status == "RUNNING",
+                f"Сценарий calibration-cgnat-cap: приложение ушло в паузу при деградации (work_status={work_status!r})",
+            )
+
+            step_label = "aimd-recovery"
+            recovery_rounds_before = self.cursor()
+            recovery_diag_ts, recovery_diag_len = self._diag_cursor()
+            self.profile("cgnat-cap", "off")
+
+            last_recovery_error: str | None = None
+
+            def recovered() -> dict[str, Any] | None:
+                nonlocal last_recovery_error
+                runtime = self.diagnostics()
+                if runtime.get("network_conflict") != "NONE":
+                    last_recovery_error = (
+                        f"Сценарий calibration-cgnat-cap: конфликт сети при восстановлении "
+                        f"({runtime.get('network_conflict')})"
+                    )
+                    return None
+                work_status_now = runtime.get("work_status")
+                if work_status_now != "RUNNING":
+                    last_recovery_error = (
+                        f"Сценарий calibration-cgnat-cap: приложение ушло в паузу после ослабления давления "
+                        f"(work_status={work_status_now!r})"
+                    )
+                    return None
+                if runtime.get("phase") == "OFF" and self.nudge_recheck():
+                    runtime = self.diagnostics()
+                fresh_rounds = [
+                    row for row in self.rounds()
+                    if row["ts"] not in recovery_rounds_before and not row.get("fields", {}).get("blocked_by")
+                ]
+                fresh_rows = self._fresh_diag_rows(recovery_diag_ts, recovery_diag_len)
+                latest_fields = fresh_rounds[-1].get("fields") if fresh_rounds else None
+                channel_health = self._extract_channel_health(runtime, latest_fields)
+                if channel_health != "Healthy":
+                    last_recovery_error = (
+                        f"Сценарий calibration-cgnat-cap: канал не восстановился до Healthy (health={channel_health!r})"
+                    )
+                    return None
+                if not fresh_rounds and not any(row.get("category") in {"phase", "aimd"} for row in fresh_rows):
+                    last_recovery_error = (
+                        "Сценарий calibration-cgnat-cap: промер/AIMD не продолжили работу после восстановления"
+                    )
+                    return None
+                return {"runtime": runtime, "health": channel_health, "fresh_rounds": len(fresh_rounds)}
+
+            try:
+                rec = self.wait(
+                    recovered,
+                    "Сценарий calibration-cgnat-cap: канал не восстановился после ослабления давления",
+                )
+            except StandError as exc:
+                if last_recovery_error:
+                    raise StandError(last_recovery_error) from exc
+                raise
+
+            self.metrics["recovery_health"] = rec["health"]
+            self.metrics["recovery_work_status"] = rec["runtime"].get("work_status")
+
+            step_label = "stability"
+            stability = self.collect_stability()
+            self.metrics["stability"] = stability
+            if stability["status"] != "pass":
+                raise StandError(
+                    f"Сценарий calibration-cgnat-cap: обнаружены crash/ANR "
+                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                )
+        except MatrixInterrupted:
+            raise
+        except Exception:
+            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                "calibration-cgnat-cap", step_label=step_label,
+            )
+            raise
+        finally:
+            try:
+                self.net.reset()
+            except Exception as exc:
+                self.metrics["calibration_cgnat_cap_reset_error"] = str(exc)
 
     def disconnect(self, client: str) -> dict:
         status = self.vpn.status(client)

@@ -26,7 +26,7 @@ from app_verify.bs_matrix import (
 )
 from app_verify.cli import run_cli
 from app_verify.core import LogAnomaly, LogReport, StandError, StandStatus
-from app_verify.net_emulation import DEFAULT_SNI_POLICY, NetStatus, TspuSimStatus
+from app_verify.net_emulation import DEFAULT_SNI_POLICY, CgnatCapOptions, NetStatus, TspuSimStatus
 from app_verify.remnawave import TemporarySubscription, _config as remnawave_config
 from app_verify.vpn_clients import HappSigillError, VpnClientStatus
 
@@ -58,6 +58,27 @@ class MatrixCliTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["scenarios"], ["profile-matrix"])
         self.assertEqual(run.call_args.kwargs["artifacts_dir"], Path("/tmp/bs-artifacts"))
         self.assertEqual(run.call_args.kwargs["points_v2_url"], "http://127.0.0.1:18080/points/v2")
+
+    def test_bs_matrix_accepts_calibration_prerelease_scenarios(self):
+        report = {"verdict": "pass", "exit_code": 0}
+        cases = (
+            (["--scenario", "calibration-yota-rst"], ["calibration-yota-rst"]),
+            (["--scenario", "calibration-cgnat-cap"], ["calibration-cgnat-cap"]),
+            (
+                ["--scenario", "calibration-yota-rst", "--scenario", "calibration-cgnat-cap"],
+                ["calibration-yota-rst", "calibration-cgnat-cap"],
+            ),
+        )
+        for scenario_args, expected in cases:
+            with self.subTest(scenarios=expected), patch("app_verify.cli.run_bs_matrix", return_value=report) as run:
+                out = io.StringIO()
+                code = run_cli(["bs-matrix", "--apk", "sample.apk", *scenario_args], stdout=out)
+                self.assertEqual(code, 0)
+                self.assertEqual(run.call_args.kwargs["scenarios"], expected)
+        for name in ("calibration-yota-rst", "calibration-cgnat-cap"):
+            self.assertIn(name, PRERELEASE_SCENARIOS)
+            self.assertIn(name, ALL_SCENARIOS)
+            self.assertNotIn(name, SCENARIOS)
 
 
 class FakeStand:
@@ -1381,3 +1402,472 @@ class ProfileMatrixTests(unittest.TestCase):
     def test_points_v2_mock_server_stop_without_start_does_not_hang(self):
         server = PointsV2MockServer()
         server.stop()
+
+
+class CalibrationStand(ProfileMatrixStand):
+    EXPECTED_STATE = {
+        **ProfileMatrixStand.EXPECTED_STATE,
+        "cgnat-cap": (("Filtered", "Healthy"), ("Off", "Healthy"), "SOFT"),
+    }
+
+    def __init__(self, *, abi="x86_64", points_v2_url=None):
+        super().__init__(abi=abi, points_v2_url=points_v2_url)
+        self.calibration_start_label = "Подобрать скорость"
+        self.calibration_result = None
+        self.calibration_top_level = False
+        self.calibration_diag_only = False
+        self.calibration_polls_until_done = 0
+        self.aimd_state = None
+        self.cgnat_cap_calls = []
+        self.on_calibration_finish = None
+        self.on_pressure = None
+        self.on_relax = None
+        self.pressure_applied = False
+
+    def apply_profile(
+        self,
+        profile,
+        *,
+        allow_ips,
+        wifi,
+        sni_policy=DEFAULT_SNI_POLICY,
+        allow_sni=None,
+        cgnat_cap=None,
+    ):
+        if profile == "cgnat-cap":
+            self.cgnat_cap_calls.append(cgnat_cap)
+        super().apply_profile(
+            profile,
+            allow_ips=allow_ips,
+            wifi=wifi,
+            sni_policy=sni_policy,
+            allow_sni=allow_sni,
+        )
+        if profile == "cgnat-cap" and cgnat_cap is not None:
+            self.pressure_applied = True
+            if self.on_pressure is not None:
+                self.on_pressure(self, cgnat_cap)
+            else:
+                self._default_apply_pressure()
+        elif self.pressure_applied and profile in {"cgnat-cap", "off"} and cgnat_cap is None:
+            self.pressure_applied = False
+            if self.on_relax is not None:
+                self.on_relax(self)
+            else:
+                self._default_relax_pressure()
+
+    def _default_apply_pressure(self):
+        self.tcp_health = "Degraded"
+        self.overall_health = "Degraded"
+        if self.aimd_state is None:
+            self.aimd_state = {"effective_cap": 20, "current_rate": 20, "concurrency": 8, "backoff_count": 0}
+        self.aimd_state = {
+            **self.aimd_state,
+            "effective_cap": max(1, int(self.aimd_state.get("effective_cap", 20)) // 2),
+            "current_rate": max(1, int(self.aimd_state.get("current_rate", 20)) // 2),
+            "backoff_count": int(self.aimd_state.get("backoff_count", 0)) + 1,
+            "state": "backoff",
+        }
+        self.entries.append({
+            "ts": str(len(self.entries)),
+            "category": "aimd",
+            "msg": "aimd backoff",
+            "fields": dict(self.aimd_state),
+        })
+
+    def _default_relax_pressure(self):
+        self.tcp_health = "Healthy"
+        self.overall_health = "Healthy"
+        if self.aimd_state is not None:
+            self.aimd_state = {**self.aimd_state, "state": "healthy"}
+        self.round()
+
+    def _finish_calibration(self):
+        self.calibration_running = False
+        if self.on_calibration_finish is not None:
+            self.on_calibration_finish(self)
+            return
+        if self.profile_name == "yota-rst":
+            self.calibration_result = {
+                "outcome": "CeilingReached",
+                "load_profile": {"tcp_cap": 16, "concurrency": 8},
+                "fast_reject_as_pass": 0,
+            }
+            self.entries.append({
+                "ts": str(len(self.entries)),
+                "category": "calibration",
+                "msg": "calibration finished",
+                "fields": {
+                    "outcome": "CeilingReached",
+                    "load_profile": {"tcp_cap": 16, "concurrency": 8},
+                    "fast_reject_as_pass": 0,
+                    "probes": [
+                        {"target": "1.1.1.1", "failure_kind": "fast_reject", "reachability": "negative"},
+                    ],
+                },
+            })
+        elif self.profile_name == "cgnat-cap":
+            self.calibration_result = {
+                "outcome": "ThresholdFound",
+                "load_profile": {"tcp_cap": 20, "concurrency": 8},
+            }
+            self.aimd_state = {
+                "effective_cap": 20,
+                "current_rate": 20,
+                "concurrency": 8,
+                "backoff_count": 0,
+            }
+            self.entries.append({
+                "ts": str(len(self.entries)),
+                "category": "calibration",
+                "msg": "calibration finished",
+                "fields": dict(self.calibration_result),
+            })
+
+    def dump_diagnostics(self):
+        if self.calibration_running and self.calibration_polls_until_done > 0:
+            self.calibration_polls_until_done -= 1
+            if self.calibration_polls_until_done == 0:
+                self._finish_calibration()
+        base = super().dump_diagnostics()
+        runtime = base.diagnostics["runtime"]
+        if not self.calibration_diag_only:
+            if self.calibration_top_level:
+                runtime["calibration_running"] = self.calibration_running
+                if self.calibration_result:
+                    runtime["calibration_outcome"] = self.calibration_result.get("outcome")
+                    runtime["load_profile"] = self.calibration_result.get("load_profile")
+                    if "fast_reject_as_pass" in self.calibration_result:
+                        runtime["fast_reject_as_pass"] = self.calibration_result["fast_reject_as_pass"]
+            else:
+                cal = {"running": self.calibration_running}
+                if self.calibration_result:
+                    cal.update(self.calibration_result)
+                runtime["calibration"] = cal
+        if self.aimd_state is not None:
+            runtime["aimd"] = dict(self.aimd_state)
+        return base
+
+    def screen_xml(self):
+        if self.tab == "calibration" and not self.battery_onboarding:
+            options = ["Остановить"] if self.calibration_running else [self.calibration_start_label]
+            self.elements = {i * 10 + 5: label for i, label in enumerate(options, 1)}
+            nodes = "".join(
+                f'<node text="{xml_escape(label)}" enabled="true" bounds="[{i * 10},0][{i * 10 + 10},10]"/>'
+                for i, label in enumerate(options, 1)
+            )
+            return f'<?xml version="1.0" encoding="UTF-8"?><hierarchy>{nodes}</hierarchy>'
+        return super().screen_xml()
+
+    def command(self, argv, **_kwargs):
+        args = shlex.split(argv[-1])
+        if args[:2] == ["input", "tap"]:
+            label = self.elements[int(args[2])]
+            if label in {"Подобрать скорость", "Запустить калибровку", "Повторить"}:
+                self.actions.append(("tap", label))
+                self.calibration_running = True
+                if self.calibration_polls_until_done <= 0:
+                    self._finish_calibration()
+                return CommandResult(0)
+        return super().command(argv, **_kwargs)
+
+
+class CalibrationYotaRstTests(unittest.TestCase):
+    run_matrix = MatrixRunTests.run_matrix
+
+    def test_yota_rst_calibration_happy_path(self):
+        for label in ("Подобрать скорость", "Запустить калибровку", "Повторить"):
+            with self.subTest(start_label=label):
+                stand = CalibrationStand()
+                stand.calibration_start_label = label
+                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+                self.assertEqual(report["verdict"], "pass", report)
+                self.assertEqual(report["exit_code"], 0)
+                entry = report["scenarios"]["calibration-yota-rst"]
+                self.assertEqual(entry["status"], "pass")
+                self.assertEqual(entry["metrics"]["calibration_outcome"], "CeilingReached")
+                self.assertEqual(entry["metrics"]["tcp_cap"], 16)
+                self.assertIn(("tap", label), stand.actions)
+                self.assertEqual(stand.profile_name, "off")
+
+    def test_yota_rst_waits_if_calibration_already_running_in_diagnostics(self):
+        stand = CalibrationStand()
+        stand.calibration_running = True
+        stand.calibration_polls_until_done = 2
+        with patch.object(stand, "screen_xml", wraps=stand.screen_xml):
+            # Имитируем ситуацию, где на экране уже бежит калибровка (или stop не нашёл кнопку),
+            # и диагностика сообщает running=True до завершения.
+            orig_stop = Matrix.stop_calibration_if_running
+            with patch.object(Matrix, "stop_calibration_if_running", return_value=False):
+                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+        self.assertEqual(report["verdict"], "pass", report)
+        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["calibration_outcome"], "CeilingReached")
+
+    def test_yota_rst_supports_diag_rows_fallback_and_snake_case_outcome(self):
+        stand = CalibrationStand()
+        stand.calibration_diag_only = True
+
+        def finish_with_snake(s):
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "calibration",
+                "msg": "done",
+                "fields": {
+                    "calibration_outcome": "ceiling_reached",
+                    "load_profile": {"tcp_cap": 12},
+                },
+            })
+
+        stand.on_calibration_finish = finish_with_snake
+        report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+        self.assertEqual(report["verdict"], "pass", report)
+        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["calibration_outcome"], "CeilingReached")
+        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["tcp_cap"], 12)
+
+    def test_yota_rst_fails_when_tcp_cap_is_zero(self):
+        stand = CalibrationStand()
+        stand.on_calibration_finish = lambda s: setattr(
+            s, "calibration_result", {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 0}},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifacts_dir = Path(tmpdir)
+            report = self.run_matrix(stand, scenarios=["calibration-yota-rst"], artifacts_dir=artifacts_dir)
+            self.assertEqual(report["verdict"], "fail")
+            self.assertEqual(report["exit_code"], 2)
+            entry = report["scenarios"]["calibration-yota-rst"]
+            self.assertEqual(entry["status"], "fail")
+            self.assertIn("tcp_cap", entry["reason"])
+            artifacts = entry["failure_artifacts"]
+            self.assertEqual(artifacts["net_status"]["profile"], "yota-rst")
+            self.assertTrue(artifacts["ui_dump"])
+            self.assertIn("sample log line", artifacts["logcat"])
+            self.assertTrue(artifacts["screenshot"]["valid"])
+            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
+        self.assertEqual(stand.profile_name, "off")
+        self.assertIn("reset", stand.actions)
+
+    def test_yota_rst_fails_on_wrong_outcome(self):
+        for bad_outcome in ("ThresholdFound", "Failed"):
+            with self.subTest(outcome=bad_outcome):
+                stand = CalibrationStand()
+                stand.on_calibration_finish = lambda s, o=bad_outcome: setattr(
+                    s, "calibration_result", {"outcome": o, "load_profile": {"tcp_cap": 16}},
+                )
+                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["exit_code"], 2)
+                self.assertIn("CeilingReached", report["scenarios"]["calibration-yota-rst"]["reason"])
+                self.assertEqual(stand.profile_name, "off")
+
+    def test_yota_rst_fails_on_false_pass_for_fast_reject(self):
+        def finish_with_false_pass_probe(s):
+            s.calibration_result = {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 16}}
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "calibration",
+                "msg": "probe",
+                "fields": {"failure_kind": "fast_reject", "reachability": "pass"},
+            })
+
+        def finish_with_counter(s):
+            s.calibration_result = {
+                "outcome": "CeilingReached",
+                "load_profile": {"tcp_cap": 16},
+                "fast_reject_as_pass": 1,
+            }
+
+        for name, fn in (("probe_row", finish_with_false_pass_probe), ("counter", finish_with_counter)):
+            with self.subTest(case=name):
+                stand = CalibrationStand()
+                stand.on_calibration_finish = fn
+                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["exit_code"], 2)
+                self.assertIn("fast_reject", report["scenarios"]["calibration-yota-rst"]["reason"].lower())
+                self.assertEqual(stand.profile_name, "off")
+
+    def test_yota_rst_fails_on_false_pass_in_points_v2(self):
+        with PointsV2MockServer() as server:
+            stand = CalibrationStand(points_v2_url=server.url)
+
+            def finish_and_post(s):
+                s.calibration_result = {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 16}}
+                req = urllib.request.Request(
+                    server.url,
+                    data=json.dumps({
+                        "events": [{
+                            "reachability": "pass",
+                            "failure_kind": "fast_reject",
+                            "frame_policy": "filtered",
+                            "frame_health": "healthy",
+                        }],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    resp.read()
+
+            stand.on_calibration_finish = finish_and_post
+            report = self.run_matrix(stand, scenarios=["calibration-yota-rst"], points_v2_url=server.url)
+            self.assertEqual(report["verdict"], "fail")
+            self.assertEqual(report["exit_code"], 2)
+            self.assertIn("fast_reject", report["scenarios"]["calibration-yota-rst"]["reason"].lower())
+            self.assertEqual(stand.profile_name, "off")
+
+    def test_yota_rst_supports_top_level_diagnostics_and_fails_on_crash(self):
+        stand = CalibrationStand()
+        stand.calibration_top_level = True
+        report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
+        self.assertEqual(report["verdict"], "pass", report)
+
+        crash_stand = CalibrationStand()
+        crash_stand.logs.crashes.append(LogAnomaly("crash", "FATAL EXCEPTION", ["java.lang.RuntimeException"]))
+        crash_report = self.run_matrix(crash_stand, scenarios=["calibration-yota-rst"])
+        self.assertEqual(crash_report["verdict"], "fail")
+        self.assertEqual(crash_report["exit_code"], 2)
+        self.assertEqual(crash_stand.profile_name, "off")
+
+
+class CalibrationCgnatCapTests(unittest.TestCase):
+    run_matrix = MatrixRunTests.run_matrix
+
+    def test_cgnat_cap_happy_path_verifies_threshold_aimd_backoff_and_recovery(self):
+        stand = CalibrationStand()
+        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
+        self.assertEqual(report["verdict"], "pass", report)
+        self.assertEqual(report["exit_code"], 0)
+        entry = report["scenarios"]["calibration-cgnat-cap"]
+        self.assertEqual(entry["status"], "pass")
+        metrics = entry["metrics"]
+        self.assertEqual(metrics["calibration_outcome"], "ThresholdFound")
+        self.assertEqual(metrics["tcp_cap"], 20)
+        self.assertEqual(metrics["aimd_before"]["rates"]["effective_cap"], 20.0)
+        self.assertEqual(metrics["aimd_after"]["rates"]["effective_cap"], 10.0)
+        self.assertLess(metrics["aimd_reduction"]["after"], metrics["aimd_reduction"]["before"])
+        self.assertEqual(metrics["recovery_health"], "Healthy")
+        self.assertEqual(metrics["recovery_work_status"], "RUNNING")
+        self.assertEqual(len(stand.cgnat_cap_calls), 3)
+        self.assertIsNone(stand.cgnat_cap_calls[0])
+        self.assertIsInstance(stand.cgnat_cap_calls[1], CgnatCapOptions)
+        self.assertEqual(stand.cgnat_cap_calls[1].cgnat_max_tuples, 4)
+        self.assertEqual(stand.cgnat_cap_calls[1].cgnat_over_action, "delay")
+        self.assertIsNone(stand.cgnat_cap_calls[2])
+        self.assertEqual(stand.profile_name, "off")
+
+    def test_cgnat_cap_handles_mock_without_cgnat_cap_kwarg(self):
+        class LegacyApplyStand(CalibrationStand):
+            def apply_profile(self, profile, *, allow_ips, wifi, sni_policy=DEFAULT_SNI_POLICY, allow_sni=None):
+                ProfileMatrixStand.apply_profile(
+                    self, profile, allow_ips=allow_ips, wifi=wifi, sni_policy=sni_policy, allow_sni=allow_sni,
+                )
+                if profile == "cgnat-cap" and self.aimd_state is not None:
+                    if not self.pressure_applied:
+                        self.pressure_applied = True
+                        self._default_apply_pressure()
+                    else:
+                        self.pressure_applied = False
+                        self._default_relax_pressure()
+
+        stand = LegacyApplyStand()
+        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
+        self.assertEqual(report["verdict"], "pass", report)
+
+    def test_cgnat_cap_fails_on_wrong_calibration_outcome(self):
+        stand = CalibrationStand()
+        stand.on_calibration_finish = lambda s: setattr(
+            s, "calibration_result", {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 20}},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifacts_dir = Path(tmpdir)
+            report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"], artifacts_dir=artifacts_dir)
+            self.assertEqual(report["verdict"], "fail")
+            self.assertEqual(report["exit_code"], 2)
+            entry = report["scenarios"]["calibration-cgnat-cap"]
+            self.assertEqual(entry["status"], "fail")
+            self.assertIn("ThresholdFound", entry["reason"])
+            artifacts = entry["failure_artifacts"]
+            self.assertEqual(artifacts["net_status"]["profile"], "cgnat-cap")
+            self.assertTrue(artifacts["ui_dump"])
+            self.assertIn("sample log line", artifacts["logcat"])
+            self.assertTrue(artifacts["screenshot"]["valid"])
+            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
+        self.assertEqual(stand.profile_name, "off")
+        self.assertIn("reset", stand.actions)
+
+    def test_cgnat_cap_fails_when_aimd_does_not_reduce_load(self):
+        stand = CalibrationStand()
+
+        def degrade_without_backoff(s, _opts):
+            s.tcp_health = "Degraded"
+            s.overall_health = "Degraded"
+            s.aimd_state = {
+                "effective_cap": 20,
+                "current_rate": 20,
+                "concurrency": 8,
+                "backoff_count": 1,
+                "state": "degraded",
+            }
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "aimd",
+                "msg": "aimd no reduction",
+                "fields": dict(s.aimd_state),
+            })
+
+        stand.on_pressure = degrade_without_backoff
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifacts_dir = Path(tmpdir)
+            report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"], artifacts_dir=artifacts_dir)
+            self.assertEqual(report["verdict"], "fail")
+            self.assertEqual(report["exit_code"], 2)
+            entry = report["scenarios"]["calibration-cgnat-cap"]
+            self.assertEqual(entry["status"], "fail")
+            self.assertIn("AIMD", entry["reason"])
+            artifacts = entry["failure_artifacts"]
+            self.assertEqual(artifacts["net_status"]["profile"], "cgnat-cap")
+            self.assertTrue(artifacts["ui_dump"])
+            self.assertIn("sample log line", artifacts["logcat"])
+            self.assertTrue(artifacts["screenshot"]["valid"])
+            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
+        self.assertEqual(stand.profile_name, "off")
+        self.assertIn("reset", stand.actions)
+
+    def test_cgnat_cap_fails_when_app_enters_permanent_pause(self):
+        for pause_stage in ("pressure", "recovery"):
+            with self.subTest(stage=pause_stage):
+                stand = CalibrationStand()
+                if pause_stage == "pressure":
+                    def pause_on_pressure(s, _opts):
+                        s._default_apply_pressure()
+                        s.work_status = "PAUSED"
+
+                    stand.on_pressure = pause_on_pressure
+                else:
+                    def pause_on_recovery(s):
+                        s._default_relax_pressure()
+                        s.work_status = "STOPPED"
+
+                    stand.on_relax = pause_on_recovery
+
+                report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["exit_code"], 2)
+                entry = report["scenarios"]["calibration-cgnat-cap"]
+                self.assertEqual(entry["status"], "fail")
+                self.assertIn("пауз", entry["reason"].lower())
+                self.assertEqual(entry["failure_artifacts"]["net_status"]["profile"], "cgnat-cap")
+                self.assertEqual(stand.profile_name, "off")
+                self.assertIn("reset", stand.actions)
+
+    def test_cgnat_cap_fails_on_crash(self):
+        stand = CalibrationStand()
+        stand.on_relax = lambda s: (
+            s._default_relax_pressure(),
+            s.logs.crashes.append(LogAnomaly("crash", "FATAL EXCEPTION", ["java.lang.IllegalStateException"])),
+        )
+        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("crash", report["scenarios"]["calibration-cgnat-cap"]["reason"].lower())
+        self.assertEqual(stand.profile_name, "off")
