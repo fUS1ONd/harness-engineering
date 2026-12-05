@@ -1086,8 +1086,8 @@ class ProfileMatrixStand(FakeStand):
         if self.profile_name == "off":
             reachability, failure_kind = "pass", "none"
         elif self.profile_name in {"soft", "yota-rst", "tls-reset", "half-bs"}:
-            reachability = "aborted" if self.profile_name in {"yota-rst", "tls-reset"} else "negative"
-            failure_kind = "fast_reject" if reachability == "aborted" else "silent_timeout"
+            reachability = "negative"
+            failure_kind = "fast_reject" if self.profile_name in {"yota-rst", "tls-reset"} else "silent_timeout"
         elif self.profile_name == "hard":
             reachability, failure_kind = "negative", "silent_timeout"
         else:
@@ -1152,7 +1152,15 @@ class ProfileMatrixStand(FakeStand):
             "Unknown": "Определяем сеть…",
         }
         options = [policy_map.get(self.tcp_policy, "Определяем сеть…")]
-        health = self.overall_health or self.tcp_health
+        health = self.overall_health
+        if health is None:
+            proto_healths = (self.tcp_health, self.icmp_health)
+            if "Down" in proto_healths:
+                health = "Down"
+            elif "Degraded" in proto_healths:
+                health = "Degraded"
+            else:
+                health = "Healthy"
         if health == "Down":
             options.append("Нет связи")
         elif health == "Degraded":
@@ -1256,6 +1264,7 @@ class ProfileMatrixTests(unittest.TestCase):
     def test_profile_matrix_fails_on_invalid_or_missing_points_v2_events(self):
         invalid_cases = (
             ("invalid_reachability", {"soft": {"reachability": "bogus"}}),
+            ("pass_with_non_empty_failure_kind", {"off": {"reachability": "pass", "failure_kind": "silent_timeout"}}),
             ("negative_with_none_failure_kind", {"soft": {"reachability": "negative", "failure_kind": "none"}}),
             ("invalid_failure_kind", {"tls-reset": {"failure_kind": "weird_err"}}),
             ("false_hard_frame_policy_on_down", {"down": {"frame_policy": "hard"}}),
@@ -1306,5 +1315,69 @@ class ProfileMatrixTests(unittest.TestCase):
         self.assertEqual(report["cleanup"]["net_reset"]["status"], "pass")
         self.assertEqual(len(stand.reverse_ports), 1)
         self.assertIn(("reverse_remove", f"tcp:{stand.reverse_ports[0]}"), stand.actions)
-        with self.assertRaises(Exception):
+        with self.assertRaises((OSError, urllib.error.URLError)):
             urllib.request.urlopen(entry["metrics"]["points_v2_url"], timeout=0.5)
+
+    def test_profile_matrix_fails_immediately_on_anr(self):
+        stand = ProfileMatrixStand()
+        orig_round = stand.round
+
+        def anr_on_half_bs():
+            orig_round()
+            if stand.profile_name == "half-bs":
+                stand.logs.anrs.append(LogAnomaly("anr", "ANR in ru.rumap.android.debug", ["Input dispatching timed out"]))
+
+        stand.round = anr_on_half_bs
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("anr", report["scenarios"]["profile-matrix"]["reason"].lower())
+
+    def test_profile_matrix_fails_when_channel_marker_missing_on_degraded(self):
+        stand = ProfileMatrixStand()
+        stand.home_ui_override = lambda s: (
+            ["Жёсткий режим"] if s.profile_name == "hard" else None
+        )
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("Degraded", report["scenarios"]["profile-matrix"]["reason"])
+
+    def test_profile_matrix_fails_fast_when_adb_reverse_fails(self):
+        stand = ProfileMatrixStand()
+        orig_command = stand.command
+
+        def fail_reverse(argv, **kwargs):
+            if "reverse" in argv and "--remove" not in argv:
+                return CommandResult(1, b"", b"error: closed")
+            return orig_command(argv, **kwargs)
+
+        stand.runner.run.side_effect = fail_reverse
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("adb reverse", report["scenarios"]["profile-matrix"]["reason"])
+        self.assertEqual(stand.profile_name, "off")
+
+    def test_profile_matrix_signal_stops_mock_server_and_cleans_reverse(self):
+        stand = ProfileMatrixStand()
+        orig_apply = stand.apply_profile
+
+        def raise_sigint_on_soft(profile, *, allow_ips, wifi, **kwargs):
+            if profile == "soft":
+                signal.raise_signal(signal.SIGINT)
+            return orig_apply(profile, allow_ips=allow_ips, wifi=wifi, **kwargs)
+
+        stand.apply_profile = raise_sigint_on_soft
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["exit_code"], 128 + signal.SIGINT)
+        self.assertEqual(stand.profile_name, "off")
+        self.assertEqual(len(stand.reverse_ports), 1)
+        self.assertIn(("reverse_remove", f"tcp:{stand.reverse_ports[0]}"), stand.actions)
+        url = report["scenarios"]["profile-matrix"]["metrics"]["points_v2_url"]
+        with self.assertRaises((OSError, urllib.error.URLError)):
+            urllib.request.urlopen(url, timeout=0.5)
+
+    def test_points_v2_mock_server_stop_without_start_does_not_hang(self):
+        server = PointsV2MockServer()
+        server.stop()

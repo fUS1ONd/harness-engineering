@@ -23,7 +23,7 @@ from uuid import uuid4
 from .android import AndroidKvmAdapter, find_local_adb
 from .core import StandError
 from .debug_hooks import DEFAULT_DEBUG_PACKAGE, DebugHooksClient
-from .net_emulation import _TSPU_SIM_PROFILES, NetEmulationClient, NetStatus, normalize_allow_ips
+from .net_emulation import TSPU_SIM_PROFILES, NetEmulationClient, NetStatus, normalize_allow_ips
 from .remnawave import TemporarySubscription
 from .vpn_clients import HappSigillError, SUBSCRIPTION_URL_ENV, VpnClientsManager, resolve_subscription_url
 
@@ -83,7 +83,8 @@ HOME_POLICY_LABELS: dict[str, tuple[str, ...]] = {
     "Down": ("Нет связи",),
     "Unknown": ("Определяем сеть…", "Определяем сеть..."),
 }
-CHANNEL_HEALTH_MARKERS = ("Канал нестабилен", "Канал деградировал", "Нет связи", "Degraded", "Down")
+CHANNEL_HEALTH_MARKERS = ("Канал нестабилен", "Канал деградировал", "Нет связи")
+_CHANNEL_HEALTH_LATIN_RE = re.compile(r"\b(?:Degraded|Down)\b")
 VALID_POINTS_REACHABILITY = frozenset({"pass", "negative", "aborted"})
 VALID_POINTS_FAILURE_KINDS = frozenset(
     {"none", "silent_timeout", "fast_reject", "intercepted", "local_error", ""}
@@ -169,6 +170,9 @@ class PointsV2MockServer:
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "invalid content-length"})
                     return
+                if length < 0:
+                    self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                    return
                 raw = self.rfile.read(length)
                 try:
                     payload = json.loads(raw.decode("utf-8"))
@@ -219,11 +223,14 @@ class PointsV2MockServer:
         return self
 
     def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        thread = self._thread
+        self._thread = None
+        try:
+            if thread is not None:
+                self._server.shutdown()
+                thread.join(timeout=2.0)
+        finally:
+            self._server.server_close()
 
     def __enter__(self) -> "PointsV2MockServer":
         return self.start()
@@ -236,7 +243,7 @@ def _fetch_points_v2_events(url: str) -> list[dict[str, Any]]:
     try:
         with urllib.request.urlopen(url, timeout=5.0) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+    except (OSError, urllib.error.URLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise StandError(f"Ошибка чтения /points/v2 ({url}): {exc}") from exc
     if isinstance(payload, dict) and isinstance(payload.get("events"), list):
         return [item for item in payload["events"] if isinstance(item, dict)]
@@ -486,7 +493,7 @@ class Matrix:
 
     @staticmethod
     def _expected_tspu_sim_running(status: NetStatus, profile: str) -> bool:
-        if profile in _TSPU_SIM_PROFILES:
+        if profile in TSPU_SIM_PROFILES:
             return True
         if profile == "yota-rst":
             return status.fallback == "tspu-sim"
@@ -948,7 +955,10 @@ class Matrix:
             any(label in val for val in texts for label in expected_labels),
             f"Профиль {profile}: на главном экране отсутствует статус политики {tcp_policy}",
         )
-        has_channel_marker = any(marker in val for val in texts for marker in CHANNEL_HEALTH_MARKERS)
+        has_channel_marker = any(
+            any(marker in val for marker in CHANNEL_HEALTH_MARKERS) or _CHANNEL_HEALTH_LATIN_RE.search(val)
+            for val in texts
+        )
         if channel_health in ("Degraded", "Down"):
             require(
                 has_channel_marker,
@@ -984,7 +994,12 @@ class Matrix:
                 failure_kind in VALID_POINTS_FAILURE_KINDS,
                 f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
             )
-            if reachability != "pass":
+            if reachability == "pass":
+                require(
+                    failure_kind in ("", "none"),
+                    f"Профиль {profile}: при reachability=pass failure_kind должен быть пустым/none, получено {raw_failure_kind!r}",
+                )
+            else:
                 require(
                     failure_kind not in ("", "none"),
                     f"Профиль {profile}: при reachability={reachability} failure_kind не может быть {raw_failure_kind!r}",
@@ -1013,18 +1028,17 @@ class Matrix:
                 f"Профиль {profile}: frame_health={frame_health} не соответствует профилю",
             )
 
-    def _setup_adb_reverse(self, port: int) -> bool:
+    def _setup_adb_reverse(self, port: int) -> None:
         try:
             res = self.adapter.runner.run(
                 [self.adb, "-s", self.device, "reverse", f"tcp:{port}", f"tcp:{port}"],
                 timeout=self.config.adb_timeout_s,
             )
-            if res.returncode == 0:
-                return True
-            self.metrics["adb_reverse_error"] = res.stderr_text.strip() or f"code={res.returncode}"
         except Exception as exc:
-            self.metrics["adb_reverse_error"] = str(exc)
-        return False
+            raise StandError(f"Не удалось настроить adb reverse tcp:{port}: {exc}") from exc
+        if res.returncode != 0:
+            details = res.stderr_text.strip() or res.stdout_text.strip() or f"code={res.returncode}"
+            raise StandError(f"Не удалось настроить adb reverse tcp:{port}: {details}")
 
     def _teardown_adb_reverse(self, port: int) -> None:
         try:
@@ -1041,7 +1055,10 @@ class Matrix:
         except Exception as exc:
             net_status = {"error": str(exc)}
 
-        ui_dump = self.screen() or str(self.metrics.get("last_ui") or "")
+        try:
+            ui_dump = self.screen() or str(self.metrics.get("last_ui") or "")
+        except Exception as exc:
+            ui_dump = str(self.metrics.get("last_ui") or f"error: {exc}")
 
         logcat_tail = ""
         try:
@@ -1093,18 +1110,21 @@ class Matrix:
         prev_prof: str | None = None
         server: PointsV2MockServer | None = None
         reverse_port: int | None = None
-        if self.points_v2_url is None:
-            server = PointsV2MockServer().start()
-            points_url = server.url
-            if self._setup_adb_reverse(server.port):
-                reverse_port = server.port
-            fetch_events: Callable[[], list[dict[str, Any]]] = server.events
-        else:
-            points_url = self.points_v2_url
-            fetch_events = lambda: _fetch_points_v2_events(points_url)  # noqa: E731
-        self.metrics["points_v2_url"] = points_url
-
         try:
+            if self.points_v2_url is None:
+                server = PointsV2MockServer().start()
+                points_url = server.url
+                self.metrics["points_v2_url"] = points_url
+                self._setup_adb_reverse(server.port)
+                reverse_port = server.port
+                fetch_events: Callable[[], list[dict[str, Any]]] = server.events
+            else:
+                points_url = self.points_v2_url
+                self.metrics["points_v2_url"] = points_url
+
+                def fetch_events() -> list[dict[str, Any]]:
+                    return _fetch_points_v2_events(points_url)
+
             for step_idx, prof in enumerate(PROFILE_MATRIX_CHAIN):
                 try:
                     step_start = time.monotonic()
@@ -1154,13 +1174,16 @@ class Matrix:
                         raise
 
                     self.last_round_at = time.monotonic()
-                    self.debug.navigate("diaglog")
-                    self.screen()
                     states = settled["states"]
                     runtime = settled["runtime"]
-                    channel_health = self._normalize_health(runtime.get("health")) or (
-                        "Down" if "Down" in (states["tcp"][1], states["icmp"][1]) else states["tcp"][1]
-                    )
+                    proto_healths = (states["tcp"][1], states["icmp"][1])
+                    if "Down" in proto_healths:
+                        fallback_health = "Down"
+                    elif "Degraded" in proto_healths:
+                        fallback_health = "Degraded"
+                    else:
+                        fallback_health = "Healthy"
+                    channel_health = self._normalize_health(runtime.get("health")) or fallback_health
                     self._verify_home_ui(prof, states["tcp"][0], channel_health)
                     stability = self.collect_stability()
                     if stability["status"] != "pass":
@@ -1202,7 +1225,10 @@ class Matrix:
             if reverse_port is not None:
                 self._teardown_adb_reverse(reverse_port)
             if server is not None:
-                server.stop()
+                try:
+                    server.stop()
+                except Exception as exc:
+                    self.metrics["points_v2_stop_error"] = str(exc)
             try:
                 self.net.reset()
             except Exception as exc:

@@ -68,7 +68,8 @@ PROFILES: tuple[str, ...] = (
     "down",
     "icmp-unreach",
 )
-_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "cgnat-cap", "half-bs"})
+TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "cgnat-cap", "half-bs"})
+_TSPU_SIM_PROFILES: frozenset[str] = TSPU_SIM_PROFILES
 HALF_BS_MARKER_CHAIN = "RUMAP_WL_HALF_BS"
 YOTA_RST_MARKER_CHAIN = "RUMAP_WL_YOTA_RST"
 CGNAT_CAP_MARKER_CHAIN = "RUMAP_WL_CGNAT_CAP"
