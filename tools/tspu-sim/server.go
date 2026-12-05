@@ -247,7 +247,11 @@ func (s *Server) proxyRound1Then(ctx context.Context, client net.Conn, dst netip
 	// в клиентский сокет не должно уйти ни одного дополнительного байта.
 	var mu sync.Mutex
 	blocked := false
+	clientWriteErr := false
 	hasTrailing := len(trailing) > 0
+	if hasTrailing && !waitTrailing {
+		_ = upstream.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
+	}
 	u2cDone := make(chan struct{})
 	go func() {
 		defer close(u2cDone)
@@ -262,10 +266,12 @@ func (s *Server) proxyRound1Then(ctx context.Context, client net.Conn, dst netip
 					return
 				}
 				_, werr := client.Write(buf[:n])
-				mu.Unlock()
 				if werr != nil {
+					clientWriteErr = true
+					mu.Unlock()
 					return
 				}
+				mu.Unlock()
 				// Если клиент уже склеил 2-й раунд в первый TCP-пакет, отдаём ему
 				// ответ 1-го раунда от upstream и закрываем upstream после короткой паузы,
 				// не пересылая trailing в upstream.
@@ -282,7 +288,10 @@ func (s *Server) proxyRound1Then(ctx context.Context, client net.Conn, dst netip
 	triggered := false
 	if hasTrailing && !waitTrailing {
 		<-u2cDone
-		triggered = ctx.Err() == nil
+		mu.Lock()
+		failedClientWrite := clientWriteErr
+		mu.Unlock()
+		triggered = ctx.Err() == nil && !failedClientWrite
 	} else {
 		_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
 		var round2 [4096]byte
