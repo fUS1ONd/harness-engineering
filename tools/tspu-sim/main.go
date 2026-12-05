@@ -71,6 +71,8 @@ func run(args []string, deps runDeps) error {
 	allowIPsFlag := fs.String("allow-ips", "", "comma-separated allowlisted IPv4 addresses and/or CIDRs")
 	sniPolicyFlag := fs.String("sni-policy", string(SNIPolicyIPOnly), "white-IP SNI policy: ip-only or strict-sni")
 	allowSNIFlag := fs.String("allow-sni", "", "comma-separated allowlisted domains for strict-sni")
+	blockActionFlag := fs.String("block-action", string(BlockActionBlackhole), "action on blocked TCP connections: blackhole, rst or fin")
+	passRound1WithSNI := fs.Bool("pass-round1-with-sni", false, "allow round 1 TLS ClientHello even when SNI is present before applying block-action on round 2")
 	soMark := fs.Int("so-mark", 0x55, "SO_MARK for upstream connections to bypass iptables REDIRECT")
 	iface := fs.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
 	blackholeTimeout := fs.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
@@ -133,7 +135,14 @@ func run(args []string, deps runDeps) error {
 	if err != nil {
 		return &exitCodeError{code: 2, err: fmt.Errorf("invalid --sni-policy: %w", err)}
 	}
-	policy, err := NewPolicy(allowIPs, sniPolicy, ParseAllowSNI(*allowSNIFlag))
+	blockAction, err := ParseBlockAction(*blockActionFlag)
+	if err != nil {
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid --block-action: %w", err)}
+	}
+	policy, err := NewPolicyWithOptions(allowIPs, sniPolicy, ParseAllowSNI(*allowSNIFlag), PolicyOptions{
+		BlockAction:       blockAction,
+		PassRound1WithSNI: *passRound1WithSNI,
+	})
 	if err != nil {
 		return &exitCodeError{code: 2, err: fmt.Errorf("policy error: %w", err)}
 	}
@@ -232,8 +241,8 @@ func run(args []string, deps runDeps) error {
 		RateLimiter:      rateLimiter,
 	})
 
-	log.Printf("tspu-sim listening on %s (sni-policy=%s, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s)",
-		ln.Addr(), sniPolicy, len(allowIPs), *soMark, *iface,
+	log.Printf("tspu-sim listening on %s (sni-policy=%s, block-action=%s, pass-round1-with-sni=%t, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s)",
+		ln.Addr(), sniPolicy, blockAction, *passRound1WithSNI, len(allowIPs), *soMark, *iface,
 		rateLimitConfig.Preset, rateLimitConfig.TCP.Cap, rateLimitConfig.TCP.ReactionLag,
 		rateLimitConfig.TCP.Block, rateLimitConfig.TCP.Window,
 		rateLimitConfig.ICMP.Cap, rateLimitConfig.ICMP.Window, rateLimitConfig.ICMP.QuietRecovery,
@@ -245,7 +254,14 @@ func run(args []string, deps runDeps) error {
 			return fmt.Errorf("control listen %s: %w", *controlListen, err)
 		}
 		controlSrv := &http.Server{
-			Handler:           newControlHandler(rateLimitConfig.Preset, rateLimiter, icmpWindow, rateLimitConfig.ICMP),
+			Handler: newControlHandlerWithOptions(controlHandlerOptions{
+				Preset:      rateLimitConfig.Preset,
+				BlockAction: blockAction,
+				Server:      srv,
+				TCP:         rateLimiter,
+				ICMP:        icmpWindow,
+				ICMPConfig:  rateLimitConfig.ICMP,
+			}),
 			ReadHeaderTimeout: controlReadHeaderTimeout,
 			ReadTimeout:       controlReadTimeout,
 			WriteTimeout:      controlWriteTimeout,

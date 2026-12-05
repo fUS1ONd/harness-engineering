@@ -60,6 +60,10 @@ func TestRunFlagValidationReturnsExitCode2(t *testing.T) {
 			name: "invalid sni-policy",
 			args: []string{"--sni-policy", "unknown"},
 		},
+		{
+			name: "invalid block-action",
+			args: []string{"--block-action", "drop"},
+		},
 	}
 
 	for _, tc := range cases {

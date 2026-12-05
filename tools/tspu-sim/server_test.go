@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -827,4 +828,238 @@ func TestServerHardBlackholesWhiteIPAndResetRestoresIt(t *testing.T) {
 
 	limiter.Reset()
 	assertWhiteIPAllowed(t)
+}
+
+func assertConnReset(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			t.Fatalf("expected no payload on reset connection, got %d bytes (%x)", n, buf[:n])
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, syscall.ECONNRESET) {
+			return
+		}
+		t.Fatalf("expected ECONNRESET, got %T: %v", err, err)
+	}
+}
+
+func assertCleanFIN(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if n != 0 {
+		t.Fatalf("expected 0 bytes on FIN, got %d bytes (%x)", n, buf[:n])
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected clean io.EOF (FIN), got %T: %v", err, err)
+	}
+}
+
+func TestBlockActionRSTResetsAfterClientHello(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"), PolicyOptions{
+		BlockAction: BlockActionRST,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions: %v", err)
+	}
+	proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	ch := buildClientHelloRecord(t, "a.invalid")
+	if _, err := conn.Write(ch); err != nil {
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	assertConnReset(t, conn)
+
+	if got := srv.ResetConns(); got != 1 {
+		t.Fatalf("ResetConns() = %d, want 1", got)
+	}
+}
+
+func TestBlockActionRSTPassRound1ThenReset(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+
+	t.Run("no-sni-round2-reset", func(t *testing.T) {
+		policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"), PolicyOptions{
+			BlockAction: BlockActionRST,
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyWithOptions: %v", err)
+		}
+		proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		ch := buildClientHelloRecord(t, "")
+		if _, err := conn.Write(ch); err != nil {
+			t.Fatalf("write ClientHello: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			t.Fatalf("expected ServerHello header in round 1, got err: %v", err)
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			t.Fatalf("read ServerHello body: %v", err)
+		}
+		if len(body) < 1 || body[0] != 0x02 {
+			t.Fatalf("expected ServerHello (0x02), got handshake type 0x%02x", body[0])
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		drain := make([]byte, 8192)
+		for {
+			if _, err := conn.Read(drain); err != nil {
+				break
+			}
+		}
+
+		ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+		if _, err := conn.Write(ccs); err != nil {
+			t.Fatalf("write round 2 ChangeCipherSpec: %v", err)
+		}
+		assertConnReset(t, conn)
+		if got := srv.ResetConns(); got != 1 {
+			t.Fatalf("ResetConns() = %d, want 1", got)
+		}
+	})
+
+	t.Run("with-sni-pass-round1-coalesced-round2-reset", func(t *testing.T) {
+		policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"), PolicyOptions{
+			BlockAction:       BlockActionRST,
+			PassRound1WithSNI: true,
+		})
+		if err != nil {
+			t.Fatalf("NewPolicyWithOptions: %v", err)
+		}
+		proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		ch := buildClientHelloRecord(t, "a.invalid")
+		ccs := []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}
+		coalesced := append(append([]byte(nil), ch...), ccs...)
+		if _, err := conn.Write(coalesced); err != nil {
+			t.Fatalf("write coalesced ClientHello+CCS: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			t.Fatalf("expected ServerHello header in round 1, got err: %v", err)
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			t.Fatalf("read ServerHello body: %v", err)
+		}
+		if len(body) < 1 || body[0] != 0x02 {
+			t.Fatalf("expected ServerHello (0x02), got handshake type 0x%02x", body[0])
+		}
+
+		buf := make([]byte, 8192)
+		for {
+			_, rerr := conn.Read(buf)
+			if rerr != nil {
+				if !errors.Is(rerr, syscall.ECONNRESET) {
+					t.Fatalf("expected ECONNRESET after round 1 with coalesced round 2, got %T: %v", rerr, rerr)
+				}
+				break
+			}
+		}
+		if got := srv.ResetConns(); got != 1 {
+			t.Fatalf("ResetConns() = %d, want 1", got)
+		}
+	})
+}
+
+func TestBlockActionFINClosesCleanly(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, ParseAllowSNI("ya.ru"), PolicyOptions{
+		BlockAction: BlockActionFIN,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions: %v", err)
+	}
+	proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+	t.Run("with-sni-fin", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		if _, err := conn.Write(buildClientHelloRecord(t, "a.invalid")); err != nil {
+			t.Fatalf("write ClientHello: %v", err)
+		}
+		assertCleanFIN(t, conn)
+	})
+
+	t.Run("no-sni-pass-round1-then-fin", func(t *testing.T) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+
+		if _, err := conn.Write(buildClientHelloRecord(t, "")); err != nil {
+			t.Fatalf("write ClientHello: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			t.Fatalf("expected ServerHello header in round 1, got err: %v", err)
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			t.Fatalf("read ServerHello body: %v", err)
+		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		drain := make([]byte, 8192)
+		for {
+			if _, err := conn.Read(drain); err != nil {
+				break
+			}
+		}
+
+		if _, err := conn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
+			t.Fatalf("write round 2 ChangeCipherSpec: %v", err)
+		}
+		assertCleanFIN(t, conn)
+	})
+
+	if got := srv.ResetConns(); got != 0 {
+		t.Fatalf("ResetConns() = %d, want 0 for FIN", got)
+	}
 }

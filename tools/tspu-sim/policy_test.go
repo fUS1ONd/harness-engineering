@@ -190,3 +190,155 @@ func TestNormalizeDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBlockActionValidation(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want BlockAction
+	}{
+		{"blackhole", BlockActionBlackhole},
+		{"BLACKHOLE", BlockActionBlackhole},
+		{" rst ", BlockActionRST},
+		{"RST", BlockActionRST},
+		{"fin", BlockActionFIN},
+		{"  FiN\t", BlockActionFIN},
+	}
+	for _, tc := range cases {
+		if got, err := ParseBlockAction(tc.raw); err != nil || got != tc.want {
+			t.Fatalf("ParseBlockAction(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	if _, err := ParseBlockAction("drop"); err == nil {
+		t.Fatalf("expected error for invalid block-action")
+	}
+}
+
+func TestDecisionString(t *testing.T) {
+	cases := []struct {
+		d    Decision
+		want string
+	}{
+		{DecisionBlackhole, "blackhole"},
+		{DecisionAllow, "allow"},
+		{DecisionPassRound1ThenBlackhole, "pass-round1-then-blackhole"},
+		{DecisionReset, "reset"},
+		{DecisionPassRound1ThenReset, "pass-round1-then-reset"},
+		{DecisionFIN, "fin"},
+		{DecisionPassRound1ThenFIN, "pass-round1-then-fin"},
+	}
+	for _, tc := range cases {
+		if got := tc.d.String(); got != tc.want {
+			t.Fatalf("Decision(%d).String() = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestPolicyDecideBlockActionsAndPassRound1WithSNI(t *testing.T) {
+	allowIPs, err := ParseAllowIPs("87.250.250.242")
+	if err != nil {
+		t.Fatalf("ParseAllowIPs: %v", err)
+	}
+	allowSNI := ParseAllowSNI("ya.ru")
+	white := netip.MustParseAddr("87.250.250.242")
+	nonWhite := netip.MustParseAddr("1.1.1.1")
+
+	rstPolicy, err := NewPolicyWithOptions(allowIPs, SNIPolicyStrictSNI, allowSNI, PolicyOptions{
+		BlockAction: BlockActionRST,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions rst: %v", err)
+	}
+	finPolicy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, allowSNI, PolicyOptions{
+		BlockAction: BlockActionFIN,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions fin: %v", err)
+	}
+	round1SNIPolicy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, allowSNI, PolicyOptions{
+		BlockAction:       BlockActionRST,
+		PassRound1WithSNI: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions pass-round1-with-sni: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		policy *Policy
+		dst    netip.Addr
+		info   InspectResult
+		want   Decision
+	}{
+		{
+			name:   "rst non-white SNI resets immediately",
+			policy: rstPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: true, SNI: "a.invalid"},
+			want:   DecisionReset,
+		},
+		{
+			name:   "rst non-white HTTP resets immediately",
+			policy: rstPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficHTTP, Host: "a.invalid"},
+			want:   DecisionReset,
+		},
+		{
+			name:   "rst non-white ClientHello without SNI passes round 1 then resets",
+			policy: rstPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: false},
+			want:   DecisionPassRound1ThenReset,
+		},
+		{
+			name:   "rst white IP strict-sni rejects non-white SNI with reset",
+			policy: rstPolicy,
+			dst:    white,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: true, SNI: "a.invalid"},
+			want:   DecisionReset,
+		},
+		{
+			name:   "rst white IP strict-sni allows white SNI",
+			policy: rstPolicy,
+			dst:    white,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: true, SNI: "ya.ru"},
+			want:   DecisionAllow,
+		},
+		{
+			name:   "fin non-white SNI closes with FIN",
+			policy: finPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: true, SNI: "a.invalid"},
+			want:   DecisionFIN,
+		},
+		{
+			name:   "fin non-white ClientHello without SNI passes round 1 then FIN",
+			policy: finPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: false},
+			want:   DecisionPassRound1ThenFIN,
+		},
+		{
+			name:   "pass-round1-with-sni allows round 1 even with SNI on non-white IP",
+			policy: round1SNIPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: true, SNI: "a.invalid"},
+			want:   DecisionPassRound1ThenReset,
+		},
+		{
+			name:   "pass-round1-with-sni still resets HTTP on non-white IP",
+			policy: round1SNIPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficHTTP, Host: "a.invalid"},
+			want:   DecisionReset,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.policy.Decide(tc.dst, tc.info); got != tc.want {
+				t.Fatalf("Decide(%v, %+v) = %v, want %v", tc.dst, tc.info, got, tc.want)
+			}
+		})
+	}
+}

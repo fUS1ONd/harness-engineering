@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -310,6 +312,53 @@ func TestRunControlCommandAgainstHTTPServer(t *testing.T) {
 
 	if _, err := runControlCommand("bogus", server.URL, time.Second); err == nil {
 		t.Fatalf("expected error for unknown control command")
+	}
+}
+
+func TestControlStatusReportsBlockActionAndResetCount(t *testing.T) {
+	defaultServer := httptest.NewServer(newControlHandler(RateLimitPresetOff, nil, nil, ICMPLimitConfig{}))
+	defer defaultServer.Close()
+
+	defaultStatus := readControlStatus(t, mustGet(t, defaultServer.URL+"/status"))
+	if defaultStatus.BlockAction != string(BlockActionBlackhole) || defaultStatus.ResetCount != 0 {
+		t.Fatalf("default status = block_action:%q reset_count:%d, want blackhole/0", defaultStatus.BlockAction, defaultStatus.ResetCount)
+	}
+
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, nil, PolicyOptions{
+		BlockAction: BlockActionRST,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions: %v", err)
+	}
+	proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+	controlSrv := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:      RateLimitPresetOff,
+		BlockAction: policy.BlockAction(),
+		Server:      srv,
+	}))
+	defer controlSrv.Close()
+
+	before := readControlStatus(t, mustGet(t, controlSrv.URL+"/status"))
+	if before.BlockAction != string(BlockActionRST) || before.ResetCount != 0 {
+		t.Fatalf("before reset status = block_action:%q reset_count:%d, want rst/0", before.BlockAction, before.ResetCount)
+	}
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(buildClientHelloRecord(t, "a.invalid")); err != nil {
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	assertConnReset(t, conn)
+
+	after := readControlStatus(t, mustGet(t, controlSrv.URL+"/status"))
+	if after.BlockAction != string(BlockActionRST) || after.ResetCount != 1 {
+		t.Fatalf("after reset status = block_action:%q reset_count:%d, want rst/1", after.BlockAction, after.ResetCount)
 	}
 }
 

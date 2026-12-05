@@ -97,9 +97,11 @@ type controlICMPStatus struct {
 }
 
 type controlStatus struct {
-	Preset string            `json:"preset"`
-	TCP    controlTCPStatus  `json:"tcp"`
-	ICMP   controlICMPStatus `json:"icmp"`
+	Preset      string            `json:"preset"`
+	BlockAction string            `json:"block_action"`
+	ResetCount  int64             `json:"reset_count"`
+	TCP         controlTCPStatus  `json:"tcp"`
+	ICMP        controlICMPStatus `json:"icmp"`
 }
 
 func timePointer(value time.Time) *time.Time {
@@ -109,15 +111,46 @@ func timePointer(value time.Time) *time.Time {
 	return &value
 }
 
+type controlHandlerOptions struct {
+	Preset      RateLimitPreset
+	BlockAction BlockAction
+	Server      *Server
+	TCP         *TCPPenaltyBox
+	ICMP        *ICMPWindow
+	ICMPConfig  ICMPLimitConfig
+}
+
 type controlHandler struct {
-	preset     string
-	tcp        *TCPPenaltyBox
-	icmp       *ICMPWindow
-	icmpConfig ICMPLimitConfig
+	preset      string
+	blockAction string
+	server      *Server
+	tcp         *TCPPenaltyBox
+	icmp        *ICMPWindow
+	icmpConfig  ICMPLimitConfig
 }
 
 func newControlHandler(preset RateLimitPreset, tcp *TCPPenaltyBox, icmp *ICMPWindow, icmpConfig ICMPLimitConfig) http.Handler {
-	return &controlHandler{preset: string(preset), tcp: tcp, icmp: icmp, icmpConfig: icmpConfig}
+	return newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:     preset,
+		TCP:        tcp,
+		ICMP:       icmp,
+		ICMPConfig: icmpConfig,
+	})
+}
+
+func newControlHandlerWithOptions(opts controlHandlerOptions) http.Handler {
+	blockAction := opts.BlockAction
+	if blockAction == "" {
+		blockAction = BlockActionBlackhole
+	}
+	return &controlHandler{
+		preset:      string(opts.Preset),
+		blockAction: string(blockAction),
+		server:      opts.Server,
+		tcp:         opts.TCP,
+		icmp:        opts.ICMP,
+		icmpConfig:  opts.ICMPConfig,
+	}
 }
 
 func (h *controlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -156,8 +189,14 @@ func (h *controlHandler) reset() error {
 }
 
 func (h *controlHandler) snapshot() controlStatus {
+	var resetCount int64
+	if h.server != nil {
+		resetCount = h.server.ResetConns()
+	}
 	status := controlStatus{
-		Preset: h.preset,
+		Preset:      h.preset,
+		BlockAction: h.blockAction,
+		ResetCount:  resetCount,
 		TCP: controlTCPStatus{
 			Config: controlTCPConfig{},
 		},
