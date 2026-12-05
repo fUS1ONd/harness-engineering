@@ -4,7 +4,9 @@ import os
 import shlex
 import signal
 import subprocess
+import tempfile
 import unittest
+import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +14,16 @@ from unittest.mock import Mock, patch
 from xml.sax.saxutils import escape as xml_escape
 
 from app_verify.android import AndroidStandConfig, CommandResult
-from app_verify.bs_matrix import PACKAGE, SCENARIOS, run_bs_matrix
+from app_verify.bs_matrix import (
+    ALL_SCENARIOS,
+    PACKAGE,
+    PRERELEASE_SCENARIOS,
+    PROFILE_MATRIX_CHAIN,
+    SCENARIOS,
+    Matrix,
+    PointsV2MockServer,
+    run_bs_matrix,
+)
 from app_verify.cli import run_cli
 from app_verify.core import LogAnomaly, LogReport, StandError, StandStatus
 from app_verify.net_emulation import DEFAULT_SNI_POLICY, NetStatus, TspuSimStatus
@@ -30,6 +41,23 @@ class MatrixCliTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(json.loads(out.getvalue()), report)
                 self.assertEqual(run.call_args.kwargs["scenarios"], ["happ"])
+
+    def test_bs_matrix_accepts_profile_matrix_artifacts_dir_and_points_v2_url(self):
+        report = {"verdict": "pass", "exit_code": 0}
+        with patch("app_verify.cli.run_bs_matrix", return_value=report) as run:
+            out = io.StringIO()
+            code = run_cli([
+                "bs-matrix", "--apk", "sample.apk",
+                "--scenario", "profile-matrix",
+                "--artifacts-dir", "/tmp/bs-artifacts",
+                "--points-v2-url", "http://127.0.0.1:18080/points/v2",
+            ], stdout=out)
+        self.assertEqual(code, 0)
+        self.assertIn("profile-matrix", PRERELEASE_SCENARIOS)
+        self.assertIn("profile-matrix", ALL_SCENARIOS)
+        self.assertEqual(run.call_args.kwargs["scenarios"], ["profile-matrix"])
+        self.assertEqual(run.call_args.kwargs["artifacts_dir"], Path("/tmp/bs-artifacts"))
+        self.assertEqual(run.call_args.kwargs["points_v2_url"], "http://127.0.0.1:18080/points/v2")
 
 
 class FakeStand:
@@ -747,6 +775,59 @@ class MatrixRunTests(unittest.TestCase):
                 self.assertEqual(report["cleanup"]["net_reset"]["status"], "fail")
                 self.assertIn(expected_reason, report["cleanup"]["net_reset"]["reason"])
 
+    def test_network_checks_tspu_sim_across_all_profiles(self):
+        cases = (
+            ("soft", None, True),
+            ("tls-reset", None, True),
+            ("cgnat-cap", None, True),
+            ("half-bs", None, True),
+            ("yota-rst", "tspu-sim", True),
+            ("yota-rst", None, False),
+            ("off", None, False),
+            ("hard", None, False),
+            ("down", None, False),
+            ("icmp-unreach", None, False),
+        )
+        for profile, fallback, expected_running in cases:
+            with self.subTest(profile=profile, fallback=fallback, expected_running=expected_running):
+                stand = FakeStand()
+                status = NetStatus(
+                    profile, (), "radio0", False, False, "wlan0", True, False, None,
+                    fallback=fallback,
+                    tspu_sim=TspuSimStatus(running=expected_running, pid=123 if expected_running else None),
+                )
+                with (
+                    patch("app_verify.bs_matrix.find_local_adb", return_value="/fake/adb"),
+                    patch("app_verify.bs_matrix.NetEmulationClient", return_value=SimpleNamespace(status=lambda: status)),
+                    patch("app_verify.bs_matrix.DebugHooksClient", return_value=stand),
+                    patch("app_verify.bs_matrix.VpnClientsManager", return_value=stand),
+                ):
+                    matrix = Matrix(stand, subscription_url="", allow_ips=[], phase_timeout=0.01, manual_target="ya.ru")
+                    matrix.network(profile, "off")
+                    self.assertEqual(matrix.metrics["last_network"]["tspu_sim"]["running"], expected_running)
+
+                wrong_status = NetStatus(
+                    profile, (), "radio0", False, False, "wlan0", True, False, None,
+                    fallback=fallback,
+                    tspu_sim=TspuSimStatus(running=not expected_running, pid=123 if not expected_running else None),
+                )
+                clock = [0.0]
+
+                def fake_sleep(seconds):
+                    clock[0] += seconds
+
+                with (
+                    patch("app_verify.bs_matrix.find_local_adb", return_value="/fake/adb"),
+                    patch("app_verify.bs_matrix.NetEmulationClient", return_value=SimpleNamespace(status=lambda: wrong_status)),
+                    patch("app_verify.bs_matrix.DebugHooksClient", return_value=stand),
+                    patch("app_verify.bs_matrix.VpnClientsManager", return_value=stand),
+                    patch("app_verify.bs_matrix.time.monotonic", side_effect=lambda: clock[0]),
+                    patch("app_verify.bs_matrix.time.sleep", side_effect=fake_sleep),
+                ):
+                    matrix = Matrix(stand, subscription_url="", allow_ips=[], phase_timeout=0.01, manual_target="ya.ru")
+                    with self.assertRaisesRegex(StandError, f"Не установилась топология {profile}"):
+                        matrix.network(profile, "off")
+
 
 class SubscriptionTests(unittest.TestCase):
     def test_cleanup_looks_up_user_when_creation_response_was_lost(self):
@@ -912,3 +993,318 @@ class UiDumpTests(unittest.TestCase):
         self.assertIn("pkill_uiautomator", stand.actions)
         self.assertIn(("tap", "Продолжить"), stand.actions)
         self.assertFalse(stand.battery_onboarding)
+
+
+class ProfileMatrixStand(FakeStand):
+    EXPECTED_STATE = {
+        "off": (("Off", "Healthy"), ("Off", "Healthy"), "OFF"),
+        "soft": (("Filtered", "Healthy"), ("Off", "Healthy"), "SOFT"),
+        "yota-rst": (("Filtered", "Healthy"), ("Filtered", "Healthy"), "SOFT"),
+        "tls-reset": (("Filtered", "Healthy"), ("Off", "Healthy"), "SOFT"),
+        "half-bs": (("Filtered", "Healthy"), ("Off", "Healthy"), "SOFT"),
+        "hard": (("Hard", "Healthy"), ("Hard", "Degraded"), "HARD"),
+        "down": (("Filtered", "Down"), ("Unknown", "Down"), "DOWN"),
+    }
+
+    def __init__(self, *, abi="x86_64", points_v2_url=None):
+        super().__init__(abi=abi)
+        self.tcp_policy = "Off"
+        self.tcp_health = "Healthy"
+        self.icmp_policy = "Off"
+        self.icmp_health = "Healthy"
+        self.overall_health = None
+        self.state_overrides = {}
+        self.home_ui_override = None
+        self.mock_points_v2_url = points_v2_url
+        self.points_event_overrides = {}
+        self.skip_points_post_for = set()
+        self.reverse_ports = []
+        self.logs = LogReport("android", "01-01 00:00:00.000  100  100 I rumap: sample log line\n", None)
+
+    def screenshot(self, output_path):
+        self.actions.append(("screenshot", str(output_path)))
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-payload-0123456789")
+        return SimpleNamespace(
+            to_dict=lambda: {"kind": "screenshot", "path": str(out), "size_bytes": out.stat().st_size, "valid": True},
+        )
+
+    def command(self, argv, **_kwargs):
+        if len(argv) >= 4 and argv[1:3] == ["-s", self.config.local_serial] and argv[3] == "reverse":
+            if argv[4] == "--remove":
+                self.actions.append(("reverse_remove", argv[5]))
+            else:
+                self.actions.append(("reverse", argv[4], argv[5]))
+                port = int(argv[4].split(":")[1])
+                self.reverse_ports.append(port)
+                self.mock_points_v2_url = f"http://127.0.0.1:{port}/points/v2"
+            return CommandResult(0, b"", b"")
+        return super().command(argv, **_kwargs)
+
+    def apply_profile(self, profile, *, allow_ips, wifi, sni_policy=DEFAULT_SNI_POLICY, allow_sni=None):
+        self.actions.append(("profile", profile, wifi))
+        previous = self.profile_name
+        self.profile_name, self.wifi = profile, wifi
+        self.tspu_sim_running = profile in {"soft", "tls-reset", "cgnat-cap", "half-bs"}
+        self.tspu_sim_pid = 4321 if self.tspu_sim_running else None
+        self.nat_rules = ("-A RUMAP_WL_NAT -p tcp --dport 443 -j REDIRECT --to-ports 18443",) if self.tspu_sim_running else ()
+        if not (previous == "off" and profile == "soft"):
+            self.round()
+
+    def round(self):
+        if not self.process or self.bg:
+            return
+        (tcp_policy, tcp_health), (icmp_policy, icmp_health), phase = self.state_overrides.get(
+            self.profile_name, self.EXPECTED_STATE[self.profile_name],
+        )
+        self.tcp_policy = tcp_policy
+        self.tcp_health = tcp_health
+        self.icmp_policy = icmp_policy
+        self.icmp_health = icmp_health
+        self.phase = phase
+        mark = {
+            "addr": "1.1.1.1", "wire_icmp": "ok", "wire_tcp": "ok",
+            "modem_icmp": "timeout", "modem_tcp": "timeout",
+        }
+        fields = {
+            "phase": self.phase, "took_ms": 950, "local_ip": "10.0.2.15",
+            "cut": [mark], "pass": [mark],
+            "protocols": {
+                "tcp": {"policy": self.tcp_policy, "health": self.tcp_health},
+                "icmp": {"policy": self.icmp_policy, "health": self.icmp_health},
+            },
+        }
+        self.entries.append({
+            "ts": str(len(self.entries)), "category": "phase", "msg": "раунд проверки ориентиров",
+            "fields": fields,
+        })
+        if self.mock_points_v2_url and self.profile_name not in self.skip_points_post_for:
+            self._post_points_event()
+
+    def _post_points_event(self):
+        if self.profile_name == "off":
+            reachability, failure_kind = "pass", "none"
+        elif self.profile_name in {"soft", "yota-rst", "tls-reset", "half-bs"}:
+            reachability = "aborted" if self.profile_name in {"yota-rst", "tls-reset"} else "negative"
+            failure_kind = "fast_reject" if reachability == "aborted" else "silent_timeout"
+        elif self.profile_name == "hard":
+            reachability, failure_kind = "negative", "silent_timeout"
+        else:
+            reachability, failure_kind = "negative", "silent_timeout"
+        event = {
+            "profile": self.profile_name,
+            "reachability": reachability,
+            "failure_kind": failure_kind,
+            "frame_policy": self.tcp_policy.lower(),
+            "frame_health": (self.overall_health or self.tcp_health).lower(),
+        }
+        event.update(self.points_event_overrides.get(self.profile_name, {}))
+        req = urllib.request.Request(
+            self.mock_points_v2_url,
+            data=json.dumps({"events": [event]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            resp.read()
+
+    def dump_diagnostics(self):
+        runtime = {
+            "phase": self.phase,
+            "network_conflict": self.conflict,
+            "runtime_present": True,
+            "work_status": self.work_status,
+            "vpn_active": self.active is not None,
+            "battery_onboarding_required": self.battery_onboarding,
+            "protocols": {
+                "tcp": {"policy": self.tcp_policy, "health": self.tcp_health},
+                "icmp": {"policy": self.icmp_policy, "health": self.icmp_health},
+            },
+        }
+        if self.overall_health is not None:
+            runtime["health"] = self.overall_health
+        return SimpleNamespace(diagnostics={"mock_preset": "clear", "runtime": runtime})
+
+    def screen_xml(self):
+        if self.tab == "home" and not self.battery_onboarding:
+            if self.home_ui_override is not None:
+                override = self.home_ui_override(self) if callable(self.home_ui_override) else self.home_ui_override
+                if override is not None:
+                    options = list(override)
+                else:
+                    options = self._default_home_options()
+            else:
+                options = self._default_home_options()
+            self.elements = {i * 10 + 5: label for i, label in enumerate(options, 1)}
+            nodes = "".join(
+                f'<node text="{xml_escape(label)}" enabled="true" bounds="[{i * 10},0][{i * 10 + 10},10]"/>'
+                for i, label in enumerate(options, 1)
+            )
+            return f'<?xml version="1.0" encoding="UTF-8"?><hierarchy>{nodes}</hierarchy>'
+        return super().screen_xml()
+
+    def _default_home_options(self):
+        policy_map = {
+            "Off": "Ограничений нет",
+            "Filtered": "Белые списки",
+            "Hard": "Жёсткий режим",
+            "Unknown": "Определяем сеть…",
+        }
+        options = [policy_map.get(self.tcp_policy, "Определяем сеть…")]
+        health = self.overall_health or self.tcp_health
+        if health == "Down":
+            options.append("Нет связи")
+        elif health == "Degraded":
+            options.append("Канал нестабилен")
+        if self.work_status != "RUNNING":
+            options.append("Запустить")
+        return options
+
+
+class ProfileMatrixTests(unittest.TestCase):
+    run_matrix = MatrixRunTests.run_matrix
+
+    def test_profile_matrix_chain_verifies_tcp_and_icmp_policy_and_health(self):
+        stand = ProfileMatrixStand()
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "pass", report)
+        scenario = report["scenarios"]["profile-matrix"]
+        self.assertEqual(scenario["status"], "pass")
+        steps = scenario["metrics"]["steps"]
+        self.assertEqual([step["profile"] for step in steps], list(PROFILE_MATRIX_CHAIN))
+        self.assertEqual(
+            steps[0]["tcp"], {"policy": "Off", "health": "Healthy"},
+        )
+        self.assertEqual(
+            steps[5]["icmp"], {"policy": "Hard", "health": "Degraded"},
+        )
+        self.assertEqual(
+            steps[6]["tcp"], {"policy": "Filtered", "health": "Down"},
+        )
+
+    def test_profile_matrix_fails_on_tcp_or_icmp_policy_health_mismatch(self):
+        bad_cases = (
+            ("down_false_hard_tcp", "down", (("Hard", "Down"), ("Filtered", "Down"), "DOWN")),
+            ("down_false_hard_icmp", "down", (("Filtered", "Down"), ("Hard", "Down"), "DOWN")),
+            ("hard_wrong_tcp_policy", "hard", (("Filtered", "Healthy"), ("Hard", "Healthy"), "HARD")),
+            ("soft_wrong_icmp_health", "soft", (("Filtered", "Healthy"), ("Off", "Down"), "SOFT")),
+            ("off_wrong_tcp_policy", "off", (("Filtered", "Healthy"), ("Off", "Healthy"), "OFF")),
+        )
+        for case_name, bad_profile, override in bad_cases:
+            with self.subTest(case=case_name):
+                stand = ProfileMatrixStand()
+                stand.state_overrides[bad_profile] = override
+                report = self.run_matrix(stand, scenarios=["profile-matrix"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["exit_code"], 2)
+                self.assertEqual(report["scenarios"]["profile-matrix"]["status"], "fail")
+                self.assertEqual(report["cleanup"]["net_reset"]["status"], "pass")
+
+    def test_profile_matrix_fails_when_channel_marker_appears_on_healthy(self):
+        stand = ProfileMatrixStand()
+        stand.home_ui_override = lambda s: (
+            ["Белые списки", "Канал нестабилен"] if s.profile_name == "soft" else None
+        )
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["scenarios"]["profile-matrix"]["status"], "fail")
+        self.assertIn("Healthy", report["scenarios"]["profile-matrix"]["reason"])
+
+    def test_profile_matrix_fails_when_channel_marker_missing_on_down(self):
+        stand = ProfileMatrixStand()
+        stand.home_ui_override = lambda s: (
+            ["Белые списки"] if s.profile_name == "down" else None
+        )
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["scenarios"]["profile-matrix"]["status"], "fail")
+        self.assertIn("Down", report["scenarios"]["profile-matrix"]["reason"])
+
+    def test_profile_matrix_fails_immediately_on_crash(self):
+        stand = ProfileMatrixStand()
+        orig_round = stand.round
+
+        def crash_on_tls_reset():
+            orig_round()
+            if stand.profile_name == "tls-reset":
+                stand.logs.crashes.append(LogAnomaly("crash", "FATAL EXCEPTION", ["java.lang.RuntimeException"]))
+
+        stand.round = crash_on_tls_reset
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("crash", report["scenarios"]["profile-matrix"]["reason"].lower())
+        # Убеждаемся, что упали на tls-reset, не дожидаясь hard/down.
+        visited = [step["profile"] for step in report["scenarios"]["profile-matrix"]["metrics"]["steps"]]
+        self.assertNotIn("hard", visited)
+
+    def test_profile_matrix_uses_external_points_v2_url_and_verifies_events(self):
+        with PointsV2MockServer() as server:
+            stand = ProfileMatrixStand(points_v2_url=server.url)
+            report = self.run_matrix(stand, scenarios=["profile-matrix"], points_v2_url=server.url)
+            self.assertEqual(report["verdict"], "pass", report)
+            self.assertEqual(stand.reverse_ports, [])
+            self.assertGreaterEqual(len(server.events()), len(PROFILE_MATRIX_CHAIN))
+            self.assertGreaterEqual(
+                report["scenarios"]["profile-matrix"]["metrics"]["points_v2_events_total"],
+                len(PROFILE_MATRIX_CHAIN),
+            )
+
+    def test_profile_matrix_fails_on_invalid_or_missing_points_v2_events(self):
+        invalid_cases = (
+            ("invalid_reachability", {"soft": {"reachability": "bogus"}}),
+            ("negative_with_none_failure_kind", {"soft": {"reachability": "negative", "failure_kind": "none"}}),
+            ("invalid_failure_kind", {"tls-reset": {"failure_kind": "weird_err"}}),
+            ("false_hard_frame_policy_on_down", {"down": {"frame_policy": "hard"}}),
+            ("wrong_frame_health_on_down", {"down": {"frame_health": "healthy"}}),
+        )
+        for case_name, overrides in invalid_cases:
+            with self.subTest(case=case_name):
+                stand = ProfileMatrixStand()
+                stand.points_event_overrides.update(overrides)
+                report = self.run_matrix(stand, scenarios=["profile-matrix"])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertEqual(report["exit_code"], 2)
+                self.assertEqual(report["scenarios"]["profile-matrix"]["status"], "fail")
+
+        stand_missing = ProfileMatrixStand()
+        stand_missing.skip_points_post_for.add("tls-reset")
+        report_missing = self.run_matrix(stand_missing, scenarios=["profile-matrix"])
+        self.assertEqual(report_missing["verdict"], "fail")
+        self.assertEqual(report_missing["exit_code"], 2)
+        self.assertIn("/points/v2", report_missing["scenarios"]["profile-matrix"]["reason"])
+
+    def test_profile_matrix_failure_collects_artifacts_resets_to_off_and_stops_server(self):
+        stand = ProfileMatrixStand()
+        stand.state_overrides["tls-reset"] = (("Hard", "Healthy"), ("Off", "Healthy"), "HARD")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifacts_dir = Path(tmpdir)
+            report = self.run_matrix(stand, scenarios=["profile-matrix"], artifacts_dir=artifacts_dir)
+            self.assertEqual(report["verdict"], "fail")
+            self.assertEqual(report["exit_code"], 2)
+            entry = report["scenarios"]["profile-matrix"]
+            self.assertEqual(entry["status"], "fail")
+            artifacts = entry["failure_artifacts"]
+            self.assertEqual(artifacts["net_status"]["profile"], "tls-reset")
+            self.assertTrue(artifacts["net_status"]["tspu_sim"]["running"])
+            self.assertTrue(artifacts["ui_dump"])
+            self.assertIn("sample log line", artifacts["logcat"])
+            self.assertTrue(artifacts["screenshot"]["valid"])
+            shot_path = Path(artifacts["screenshot"]["path"])
+            self.assertTrue(shot_path.is_file())
+            self.assertEqual(shot_path.parent, artifacts_dir / "profile-matrix")
+            self.assertTrue((artifacts_dir / "profile-matrix" / "net_status.json").is_file())
+            self.assertTrue((artifacts_dir / "profile-matrix" / "ui_dump.txt").is_file())
+            self.assertTrue((artifacts_dir / "profile-matrix" / "logcat.txt").is_file())
+
+        self.assertEqual(stand.profile_name, "off")
+        self.assertFalse(stand.tspu_sim_running)
+        self.assertIn("reset", stand.actions)
+        self.assertEqual(report["cleanup"]["net_reset"]["status"], "pass")
+        self.assertEqual(len(stand.reverse_ports), 1)
+        self.assertIn(("reverse_remove", f"tcp:{stand.reverse_ports[0]}"), stand.actions)
+        with self.assertRaises(Exception):
+            urllib.request.urlopen(entry["metrics"]["points_v2_url"], timeout=0.5)

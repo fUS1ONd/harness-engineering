@@ -9,17 +9,21 @@ import os
 import re
 import shlex
 import signal
+import threading
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from .android import AndroidKvmAdapter, find_local_adb
 from .core import StandError
 from .debug_hooks import DEFAULT_DEBUG_PACKAGE, DebugHooksClient
-from .net_emulation import NetEmulationClient, normalize_allow_ips
+from .net_emulation import _TSPU_SIM_PROFILES, NetEmulationClient, NetStatus, normalize_allow_ips
 from .remnawave import TemporarySubscription
 from .vpn_clients import HappSigillError, SUBSCRIPTION_URL_ENV, VpnClientsManager, resolve_subscription_url
 
@@ -27,6 +31,62 @@ PACKAGE = DEFAULT_DEBUG_PACKAGE
 SCENARIOS = (
     "cellular-phases", "wifi-cellular", "wifi-toggle", "manual-check",
     "koala-accept-all", "koala-excluded", "doze-resume", "cold-start", "happ",
+)
+PRERELEASE_SCENARIOS = ("profile-matrix",)
+ALL_SCENARIOS = (*SCENARIOS, *PRERELEASE_SCENARIOS)
+PROFILE_MATRIX_CHAIN = ("off", "soft", "yota-rst", "tls-reset", "half-bs", "hard", "down", "off")
+_POLICY_CANONICAL = {
+    "off": "Off",
+    "filtered": "Filtered",
+    "hard": "Hard",
+    "unknown": "Unknown",
+}
+_HEALTH_CANONICAL = {
+    "healthy": "Healthy",
+    "degraded": "Degraded",
+    "down": "Down",
+}
+PROFILE_MATRIX_EXPECTATIONS: dict[str, dict[str, tuple[frozenset[str], frozenset[str]]]] = {
+    "off": {
+        "tcp": (frozenset({"Off"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Off"}), frozenset({"Healthy"})),
+    },
+    "soft": {
+        "tcp": (frozenset({"Filtered"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Off", "Filtered"}), frozenset({"Healthy"})),
+    },
+    "yota-rst": {
+        "tcp": (frozenset({"Filtered"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Off", "Filtered"}), frozenset({"Healthy"})),
+    },
+    "tls-reset": {
+        "tcp": (frozenset({"Filtered"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Off", "Filtered"}), frozenset({"Healthy"})),
+    },
+    "half-bs": {
+        "tcp": (frozenset({"Filtered"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Off", "Filtered"}), frozenset({"Healthy"})),
+    },
+    "hard": {
+        "tcp": (frozenset({"Hard"}), frozenset({"Healthy"})),
+        "icmp": (frozenset({"Hard", "Filtered", "Off"}), frozenset({"Healthy", "Degraded"})),
+    },
+    "down": {
+        "tcp": (frozenset({"Off", "Filtered", "Unknown"}), frozenset({"Down"})),
+        "icmp": (frozenset({"Off", "Filtered", "Unknown"}), frozenset({"Down"})),
+    },
+}
+HOME_POLICY_LABELS: dict[str, tuple[str, ...]] = {
+    "Off": ("Ограничений нет",),
+    "Filtered": ("Белые списки",),
+    "Hard": ("Жёсткий режим",),
+    "Down": ("Нет связи",),
+    "Unknown": ("Определяем сеть…", "Определяем сеть..."),
+}
+CHANNEL_HEALTH_MARKERS = ("Канал нестабилен", "Канал деградировал", "Нет связи", "Degraded", "Down")
+VALID_POINTS_REACHABILITY = frozenset({"pass", "negative", "aborted"})
+VALID_POINTS_FAILURE_KINDS = frozenset(
+    {"none", "silent_timeout", "fast_reject", "intercepted", "local_error", ""}
 )
 VPN_CONFLICTS = {"VPN_BLOCKED", "VPN_LEAK"}
 RECHECK = "Проверить статус сети"
@@ -74,6 +134,117 @@ def is_domain_target(target: str) -> bool:
         return True
 
 
+class PointsV2MockServer:
+    """Локальный HTTP-мок `/points/v2` на стандартном `ThreadingHTTPServer`."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+        self._lock = threading.Lock()
+        self._events: list[dict[str, Any]] = []
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if urlsplit(self.path).path.rstrip("/") != "/points/v2":
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                self._send_json(200, {"events": owner.events()})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if urlsplit(self.path).path.rstrip("/") != "/points/v2":
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid content-length"})
+                    return
+                raw = self.rfile.read(length)
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                    return
+
+                if isinstance(payload, dict):
+                    items = payload["events"] if isinstance(payload.get("events"), list) else [payload]
+                elif isinstance(payload, list):
+                    items = payload
+                else:
+                    self._send_json(400, {"ok": False, "error": "expected json object or list"})
+                    return
+
+                if not all(isinstance(item, dict) for item in items):
+                    self._send_json(400, {"ok": False, "error": "events must be json objects"})
+                    return
+
+                with owner._lock:
+                    owner._events.extend(items)
+                self._send_json(200, {"ok": True, "accepted": len(items)})
+
+        self._server = ThreadingHTTPServer((host, port), _Handler)
+        self._server.daemon_threads = True
+        self._thread: threading.Thread | None = None
+
+    @property
+    def port(self) -> int:
+        return int(self._server.server_address[1])
+
+    @property
+    def url(self) -> str:
+        host = self._server.server_address[0]
+        return f"http://{host}:{self.port}/points/v2"
+
+    def events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._events)
+
+    def start(self) -> "PointsV2MockServer":
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=lambda: self._server.serve_forever(poll_interval=0.05),
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def __enter__(self) -> "PointsV2MockServer":
+        return self.start()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
+
+
+def _fetch_points_v2_events(url: str) -> list[dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(url, timeout=5.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        raise StandError(f"Ошибка чтения /points/v2 ({url}): {exc}") from exc
+    if isinstance(payload, dict) and isinstance(payload.get("events"), list):
+        return [item for item in payload["events"] if isinstance(item, dict)]
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    raise StandError(f"Некорректный формат ответа /points/v2 ({url})")
+
+
 class Matrix:
     def __init__(
         self,
@@ -83,6 +254,8 @@ class Matrix:
         allow_ips: list[str],
         phase_timeout: float,
         manual_target: str,
+        artifacts_dir: Path | None = None,
+        points_v2_url: str | None = None,
     ) -> None:
         self.adapter = adapter
         self.config = adapter.config
@@ -100,6 +273,8 @@ class Matrix:
         self.temporary: TemporarySubscription | None = None
         self.phase_timeout = phase_timeout
         self.manual_target = manual_target
+        self.artifacts_dir = artifacts_dir
+        self.points_v2_url = points_v2_url
         self.allow_ips = normalize_allow_ips(allow_ips)
         self.metrics: dict[str, Any] = {}
         self.idle_forced = False
@@ -309,6 +484,14 @@ class Matrix:
         self.net.apply_profile(profile, allow_ips=self.allow_ips, wifi=wifi)
         self.network(profile, wifi, vpn=vpn)
 
+    @staticmethod
+    def _expected_tspu_sim_running(status: NetStatus, profile: str) -> bool:
+        if profile in _TSPU_SIM_PROFILES:
+            return True
+        if profile == "yota-rst":
+            return status.fallback == "tspu-sim"
+        return False
+
     def network(self, profile: str, wifi: str, *, vpn: bool = False) -> None:
         def ready() -> bool:
             status = self.net.status()
@@ -317,7 +500,7 @@ class Matrix:
                 status.profile == profile and status.cellular_connected and bool(status.cell_interface)
                 and status.wifi_enabled == (wifi == "on") and status.wifi_connected == (wifi == "on")
                 and status.vpn_active == vpn
-                and status.tspu_sim.running == (profile == "soft")
+                and status.tspu_sim.running == self._expected_tspu_sim_running(status, profile)
             )
 
         self.wait(ready, f"Не установилась топология {profile}, Wi-Fi {wifi}, VPN {vpn}", timeout=25)
@@ -683,6 +866,348 @@ class Matrix:
         self.adapter.launch(PACKAGE)
         self.require_landmarks(self.phase("SOFT", before, nudge=True, clear_cellular=True))
 
+    @staticmethod
+    def _normalize_policy(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        return _POLICY_CANONICAL.get(value.strip().lower())
+
+    @staticmethod
+    def _normalize_health(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        return _HEALTH_CANONICAL.get(value.strip().lower())
+
+    @classmethod
+    def _extract_protocol_pair(cls, source: dict[str, Any], proto: str) -> tuple[str | None, str | None]:
+        protocols = source.get("protocols")
+        if isinstance(protocols, dict) and isinstance(protocols.get(proto), dict):
+            entry = protocols[proto]
+            return cls._normalize_policy(entry.get("policy")), cls._normalize_health(entry.get("health"))
+        policy = cls._normalize_policy(source.get(f"{proto}_policy"))
+        health = cls._normalize_health(source.get(f"{proto}_health"))
+        if policy is not None or health is not None:
+            return policy, health
+        if proto == "tcp":
+            return cls._normalize_policy(source.get("policy")), cls._normalize_health(source.get("health"))
+        return None, None
+
+    @classmethod
+    def _extract_protocol_states(
+        cls, runtime: dict[str, Any], fields: dict[str, Any] | None,
+    ) -> dict[str, tuple[str | None, str | None]]:
+        result: dict[str, tuple[str | None, str | None]] = {}
+        for proto in ("tcp", "icmp"):
+            policy, health = cls._extract_protocol_pair(runtime, proto)
+            if (policy is None or health is None) and isinstance(fields, dict):
+                f_policy, f_health = cls._extract_protocol_pair(fields, proto)
+                policy = policy or f_policy
+                health = health or f_health
+            result[proto] = (policy, health)
+        return result
+
+    @staticmethod
+    def _validate_protocol_states(
+        profile: str, states: dict[str, tuple[str | None, str | None]],
+    ) -> str | None:
+        expectations = PROFILE_MATRIX_EXPECTATIONS[profile]
+        for proto in ("tcp", "icmp"):
+            policy, health = states[proto]
+            expected_policies, expected_healths = expectations[proto]
+            if policy is None or health is None:
+                return f"Профиль {profile}: отсутствует Policy/Health для {proto.upper()} ({states[proto]})"
+            if profile == "down" and policy == "Hard":
+                return f"Профиль {profile}: запрещён ложный Policy=Hard при Health=Down ({proto.upper()})"
+            if policy not in expected_policies:
+                allowed = ", ".join(sorted(expected_policies))
+                return f"Профиль {profile}: {proto.upper()} Policy={policy}, ожидалось {{{allowed}}}"
+            if health not in expected_healths:
+                allowed = ", ".join(sorted(expected_healths))
+                return f"Профиль {profile}: {proto.upper()} Health={health}, ожидалось {{{allowed}}}"
+        return None
+
+    @staticmethod
+    def _ui_texts(tree: str) -> list[str]:
+        values: list[str] = []
+        for raw in re.findall(r'\b(?:text|label)=("(?:[^"\\]|\\.)*")', tree):
+            try:
+                values.append(json.loads(raw))
+            except json.JSONDecodeError:
+                values.append(raw)
+        return values
+
+    def _verify_home_ui(self, profile: str, tcp_policy: str, channel_health: str) -> None:
+        self.debug.navigate("home")
+        tree = self.screen()
+        require(bool(tree.strip()), f"Профиль {profile}: главный экран вернул пустой UI dump")
+        texts = self._ui_texts(tree)
+        expected_labels = list(HOME_POLICY_LABELS.get(tcp_policy, ()))
+        if channel_health == "Down":
+            expected_labels.extend(HOME_POLICY_LABELS["Down"])
+        require(
+            any(label in val for val in texts for label in expected_labels),
+            f"Профиль {profile}: на главном экране отсутствует статус политики {tcp_policy}",
+        )
+        has_channel_marker = any(marker in val for val in texts for marker in CHANNEL_HEALTH_MARKERS)
+        if channel_health in ("Degraded", "Down"):
+            require(
+                has_channel_marker,
+                f"Профиль {profile}: при Health={channel_health} отсутствует пометка состояния канала",
+            )
+        elif channel_health == "Healthy":
+            require(
+                not has_channel_marker,
+                f"Профиль {profile}: при Health=Healthy отображается лишняя пометка состояния канала",
+            )
+
+    @classmethod
+    def _validate_points_v2_events(cls, profile: str, events: list[dict[str, Any]]) -> None:
+        require(bool(events), f"Профиль {profile}: отсутствуют события /points/v2")
+        expected_policies, expected_healths = PROFILE_MATRIX_EXPECTATIONS[profile]["tcp"]
+        allowed_healths = (
+            frozenset({"Healthy", "Degraded"}) if profile == "hard" else expected_healths
+        )
+        for event in events:
+            raw_reachability = event.get("reachability")
+            reachability = raw_reachability.strip().lower() if isinstance(raw_reachability, str) else ""
+            require(
+                reachability in VALID_POINTS_REACHABILITY,
+                f"Профиль {profile}: невалидный reachability в /points/v2: {raw_reachability!r}",
+            )
+            raw_failure_kind = event.get("failure_kind")
+            require(
+                isinstance(raw_failure_kind, str),
+                f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
+            )
+            failure_kind = raw_failure_kind.strip().lower()
+            require(
+                failure_kind in VALID_POINTS_FAILURE_KINDS,
+                f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
+            )
+            if reachability != "pass":
+                require(
+                    failure_kind not in ("", "none"),
+                    f"Профиль {profile}: при reachability={reachability} failure_kind не может быть {raw_failure_kind!r}",
+                )
+            frame_policy = cls._normalize_policy(event.get("frame_policy"))
+            frame_health = cls._normalize_health(event.get("frame_health"))
+            require(
+                frame_policy is not None,
+                f"Профиль {profile}: невалидный frame_policy в /points/v2: {event.get('frame_policy')!r}",
+            )
+            if profile == "down":
+                require(
+                    frame_policy != "Hard",
+                    f"Профиль {profile}: запрещён frame_policy=Hard в /points/v2 при Health=Down",
+                )
+            require(
+                frame_policy in expected_policies,
+                f"Профиль {profile}: frame_policy={frame_policy} не соответствует профилю",
+            )
+            require(
+                frame_health is not None,
+                f"Профиль {profile}: невалидный frame_health в /points/v2: {event.get('frame_health')!r}",
+            )
+            require(
+                frame_health in allowed_healths,
+                f"Профиль {profile}: frame_health={frame_health} не соответствует профилю",
+            )
+
+    def _setup_adb_reverse(self, port: int) -> bool:
+        try:
+            res = self.adapter.runner.run(
+                [self.adb, "-s", self.device, "reverse", f"tcp:{port}", f"tcp:{port}"],
+                timeout=self.config.adb_timeout_s,
+            )
+            if res.returncode == 0:
+                return True
+            self.metrics["adb_reverse_error"] = res.stderr_text.strip() or f"code={res.returncode}"
+        except Exception as exc:
+            self.metrics["adb_reverse_error"] = str(exc)
+        return False
+
+    def _teardown_adb_reverse(self, port: int) -> None:
+        try:
+            self.adapter.runner.run(
+                [self.adb, "-s", self.device, "reverse", "--remove", f"tcp:{port}"],
+                timeout=self.config.adb_timeout_s,
+            )
+        except Exception:
+            pass
+
+    def collect_failure_artifacts(self, scenario: str, *, step_label: str | None = None) -> dict[str, Any]:
+        try:
+            net_status: Any = self.net.status().to_dict()
+        except Exception as exc:
+            net_status = {"error": str(exc)}
+
+        ui_dump = self.screen() or str(self.metrics.get("last_ui") or "")
+
+        logcat_tail = ""
+        try:
+            log = self.adapter.collect_logs(package=PACKAGE)
+            raw_text = getattr(log, "raw_text", "") or ""
+            if raw_text.strip():
+                logcat_tail = "\n".join(raw_text.splitlines()[-200:])
+            else:
+                try:
+                    logcat_tail = self.shell("logcat", "-d", "-t", "200")
+                except Exception:
+                    logcat_tail = ""
+        except Exception as exc:
+            logcat_tail = f"error: {exc}"
+
+        screenshot: Any = None
+        if self.artifacts_dir is not None:
+            scenario_dir = Path(self.artifacts_dir) / scenario
+            stem = step_label or scenario
+            shot_path = scenario_dir / f"{stem}.png"
+            try:
+                scenario_dir.mkdir(parents=True, exist_ok=True)
+                record = self.adapter.screenshot(shot_path)
+                screenshot = record.to_dict() if hasattr(record, "to_dict") else {"path": str(shot_path)}
+            except Exception as exc:
+                screenshot = {"error": str(exc), "path": str(shot_path)}
+            try:
+                scenario_dir.mkdir(parents=True, exist_ok=True)
+                (scenario_dir / "net_status.json").write_text(
+                    json.dumps(net_status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                )
+                (scenario_dir / "ui_dump.txt").write_text(ui_dump, encoding="utf-8")
+                (scenario_dir / "logcat.txt").write_text(logcat_tail, encoding="utf-8")
+            except OSError:
+                pass
+
+        return {
+            "net_status": net_status,
+            "ui_dump": ui_dump,
+            "screenshot": screenshot,
+            "logcat": logcat_tail,
+        }
+
+    def profile_matrix(self) -> None:
+        self.clear_conflict()
+        steps: list[dict[str, Any]] = []
+        self.metrics["steps"] = steps
+        self.metrics["points_v2_events_total"] = 0
+        prev_prof: str | None = None
+        server: PointsV2MockServer | None = None
+        reverse_port: int | None = None
+        if self.points_v2_url is None:
+            server = PointsV2MockServer().start()
+            points_url = server.url
+            if self._setup_adb_reverse(server.port):
+                reverse_port = server.port
+            fetch_events: Callable[[], list[dict[str, Any]]] = server.events
+        else:
+            points_url = self.points_v2_url
+            fetch_events = lambda: _fetch_points_v2_events(points_url)  # noqa: E731
+        self.metrics["points_v2_url"] = points_url
+
+        try:
+            for step_idx, prof in enumerate(PROFILE_MATRIX_CHAIN):
+                try:
+                    step_start = time.monotonic()
+                    before = self.cursor()
+                    events_before = len(fetch_events())
+                    self.profile(prof, "off")
+                    if step_idx == 0 or prev_prof == "off":
+                        self.debug.navigate("check")
+                        if self.ui_element(self.screen(), RECHECK) is not None:
+                            self.recheck()
+
+                    last_mismatch: str | None = None
+
+                    def observed() -> dict[str, Any] | None:
+                        nonlocal last_mismatch
+                        runtime = self.diagnostics()
+                        if runtime.get("network_conflict") != "NONE":
+                            last_mismatch = f"Профиль {prof}: сетевой конфликт {runtime.get('network_conflict')}"
+                            return None
+                        if (
+                            prof != "off"
+                            and runtime.get("phase") == "OFF"
+                            and runtime.get("work_status") == "RUNNING"
+                            and self.nudge_recheck()
+                        ):
+                            runtime = self.diagnostics()
+                        fresh = [
+                            row for row in self.rounds()
+                            if row["ts"] not in before and not row.get("fields", {}).get("blocked_by")
+                        ]
+                        self.metrics["last_rounds"] = fresh[-3:]
+                        if not fresh:
+                            return None
+                        fields = fresh[-1].get("fields", {})
+                        states = self._extract_protocol_states(runtime, fields)
+                        mismatch = self._validate_protocol_states(prof, states)
+                        if mismatch is not None:
+                            last_mismatch = mismatch
+                            return None
+                        return {"runtime": runtime, "round": fresh[-1], "states": states}
+
+                    try:
+                        settled = self.wait(observed, f"Профиль {prof}: не стабилизировалось состояние TCP/ICMP")
+                    except StandError as exc:
+                        if last_mismatch:
+                            raise StandError(last_mismatch) from exc
+                        raise
+
+                    self.last_round_at = time.monotonic()
+                    self.debug.navigate("diaglog")
+                    self.screen()
+                    states = settled["states"]
+                    runtime = settled["runtime"]
+                    channel_health = self._normalize_health(runtime.get("health")) or (
+                        "Down" if "Down" in (states["tcp"][1], states["icmp"][1]) else states["tcp"][1]
+                    )
+                    self._verify_home_ui(prof, states["tcp"][0], channel_health)
+                    stability = self.collect_stability()
+                    if stability["status"] != "pass":
+                        raise StandError(
+                            f"Профиль {prof}: обнаружены crash/ANR "
+                            f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                        )
+
+                    def wait_new_events() -> list[dict[str, Any]] | None:
+                        current = fetch_events()
+                        if len(current) > events_before:
+                            return current[events_before:]
+                        return None
+
+                    new_events = self.wait(
+                        wait_new_events,
+                        f"Профиль {prof}: не доставлены события в /points/v2",
+                    )
+                    self._validate_points_v2_events(prof, new_events)
+                    self.metrics["points_v2_events_total"] += len(new_events)
+
+                    steps.append({
+                        "profile": prof,
+                        "tcp": {"policy": states["tcp"][0], "health": states["tcp"][1]},
+                        "icmp": {"policy": states["icmp"][0], "health": states["icmp"][1]},
+                        "channel_health": channel_health,
+                        "points_v2_events": len(new_events),
+                        "elapsed_s": round(time.monotonic() - step_start, 2),
+                    })
+                    prev_prof = prof
+                except MatrixInterrupted:
+                    raise
+                except Exception:
+                    self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                        "profile-matrix", step_label=f"{step_idx:02d}-{prof}",
+                    )
+                    raise
+        finally:
+            if reverse_port is not None:
+                self._teardown_adb_reverse(reverse_port)
+            if server is not None:
+                server.stop()
+            try:
+                self.net.reset()
+            except Exception as exc:
+                self.metrics["profile_matrix_reset_error"] = str(exc)
+
     def disconnect(self, client: str) -> dict:
         status = self.vpn.status(client)
         if status.installed:
@@ -759,9 +1284,11 @@ def run_bs_matrix(
     allow_ips: list[str] | None = None,
     phase_timeout: float = 90,
     manual_target: str = "ya.ru",
+    artifacts_dir: Path | None = None,
+    points_v2_url: str | None = None,
 ) -> dict:
-    selected = [name for name in SCENARIOS if not scenarios or name in scenarios]
-    if scenarios and set(scenarios) - set(SCENARIOS):
+    selected = [name for name in ALL_SCENARIOS if name in scenarios] if scenarios else list(SCENARIOS)
+    if scenarios and set(scenarios) - set(ALL_SCENARIOS):
         raise StandError("Неизвестный сценарий БС")
     require(apk.is_file(), f"APK не найден: {apk}")
     require(0 < phase_timeout < 720, "Таймаут фазы должен быть больше 0 и меньше 720 секунд")
@@ -770,6 +1297,7 @@ def run_bs_matrix(
     matrix = Matrix(
         adapter, subscription_url=subscription_url, allow_ips=allow_ips or [],
         phase_timeout=phase_timeout, manual_target=manual_target,
+        artifacts_dir=artifacts_dir, points_v2_url=points_v2_url,
     )
     results = {name: {"status": "skipped", "reason": "Сценарий не запущен"} for name in selected}
     report: dict[str, Any] = {
@@ -827,7 +1355,10 @@ def run_bs_matrix(
                 entry.update(status="fail", reason="Прерван сигналом")
                 raise
             except Exception as exc:
-                entry.update(status="fail", reason=str(exc))
+                artifacts = matrix.metrics.pop("failure_artifacts", None)
+                if artifacts is None:
+                    artifacts = matrix.collect_failure_artifacts(phase)
+                entry.update(status="fail", reason=str(exc), failure_artifacts=artifacts)
             finally:
                 entry.update(metrics=matrix.metrics, elapsed_s=round(time.monotonic() - start, 2))
             matrix.collect_stability()

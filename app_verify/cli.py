@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .android import ALLOWED_HDD_ROOT, AndroidKvmAdapter, AndroidStandConfig
-from .bs_matrix import SCENARIOS, run_bs_matrix
+from .bs_matrix import ALL_SCENARIOS, run_bs_matrix
 from .core import AdapterRegistry, PlatformAdapter, StandError
 from .debug_hooks import DEFAULT_DEBUG_PACKAGE, DebugHooksClient
 from .issues import (
@@ -121,10 +121,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_matrix.add_argument("--output", type=Path, help="Сохранить JSON-отчёт")
     p_matrix.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="as_json")
     p_matrix.add_argument("--subscription-url", help=f"Подписка VPN (или {SUBSCRIPTION_URL_ENV})")
-    p_matrix.add_argument("--scenario", action="append", choices=SCENARIOS, help="Сценарий, можно указать несколько раз")
+    p_matrix.add_argument("--scenario", action="append", choices=ALL_SCENARIOS, help="Сценарий, можно указать несколько раз")
     p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 или CIDR-префикс в белом списке")
     p_matrix.add_argument("--phase-timeout", type=float, default=90, help="Таймаут ожидания фазы в секундах")
     p_matrix.add_argument("--manual-target", default="ya.ru", help="IP, подсеть или домен для ручной проверки")
+    p_matrix.add_argument("--artifacts-dir", type=Path, default=None, help="Каталог для сохранения артефактов при падении шага")
+    p_matrix.add_argument("--points-v2-url", default=None, help="URL внешнего или тестового эндпоинта /points/v2")
 
     sub.add_parser("status", help="Показать статус стенда, туннеля и устройства")
 
@@ -614,6 +616,7 @@ def run_cli(
             report = run_bs_matrix(
                 adapter, apk=args.apk, scenarios=args.scenario, subscription_url=args.subscription_url,
                 allow_ips=args.allow_ip, phase_timeout=args.phase_timeout, manual_target=args.manual_target,
+                artifacts_dir=args.artifacts_dir, points_v2_url=args.points_v2_url,
             )
             if args.output:
                 try:
