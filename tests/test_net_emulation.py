@@ -994,10 +994,10 @@ class RuleGenerationTests(unittest.TestCase):
             self.assertNotIn(control, rendered_filter)
         self.assertIn(["-p", "udp", "--dport", "443", "-j", "DROP"], filter_rules)
         self.assertIn(["-j", "RUMAP_WL_HALF_BS"], filter_rules)
-        hard_cidr_rules = build_profile_rules("hard", ["198.51.100.7/24"])
+        hard_cidr_input_rules = build_input_rules("hard", ["198.51.100.7/24"])
         self.assertIn(
-            ["-p", "icmp", "--icmp-type", "echo-request", "-d", "198.51.100.0/24", "-j", "RETURN"],
-            hard_cidr_rules,
+            ["-s", "198.51.100.0/24", "-j", "RETURN"],
+            hard_cidr_input_rules,
         )
         self.assertIn(
             [
@@ -3934,15 +3934,15 @@ class TlsResetProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertNotIn(IN_CHAIN_NAME, fake.chains)
         self.assertEqual(fake.input_rules, [])
 
-        # Переключение tls-reset -> hard также снимает NAT/input и останавливает tspu-sim.
+        # Переключение tls-reset -> hard снимает NAT и останавливает tspu-sim, сохраняя INPUT-цепочку для ICMP echo-reply DROP.
         client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
         hard_status = client.apply_profile("hard", allow_ips=["1.2.3.4"])
         self.assertEqual(hard_status.profile, "hard")
         self.assertFalse(fake.tspu_sim_running)
         self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
         self.assertEqual(fake.nat_output_rules, [])
-        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
-        self.assertEqual(fake.input_rules, [])
+        self.assertIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
 
         # Полный reset() из tls-reset также останавливает tspu-sim и чистит все таблицы.
         client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
