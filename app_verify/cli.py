@@ -790,6 +790,14 @@ def _render_net_status_text(status: NetStatus) -> str:
         f"allowed_ips: {json.dumps(list(status.allowed_ips), ensure_ascii=False)}",
         f"tspu_sim: {sim_line}",
     ]
+    if status.fallback is not None:
+        lines.append(f"fallback: {status.fallback}")
+    if status.icmp_unreach_mode is not None:
+        lines.append(f"icmp_unreach_mode: {status.icmp_unreach_mode}")
+    if status.unreachable_routes:
+        lines.append(f"unreachable_routes: {len(status.unreachable_routes)}")
+        for route in status.unreachable_routes:
+            lines.append(f"  {route}")
     if status.rate_limits is not None:
         lines.extend(_render_rate_limits_lines(status.rate_limits))
     lines.append(f"filter_rules ({CHAIN_NAME}): {len(status.rules)}")

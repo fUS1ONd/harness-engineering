@@ -736,6 +736,8 @@ class CliTests(unittest.TestCase):
                 return CommandResult(
                     0, b"-P OUTPUT ACCEPT\n-A OUTPUT -o rmnet_data0 -p tcp -j RUMAP_WL_NAT\n"
                 )
+            if cmd == "ip route show table all":
+                return CommandResult(0, b"")
             if cmd == "dumpsys connectivity":
                 return CommandResult(
                     0,
