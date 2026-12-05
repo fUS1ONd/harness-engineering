@@ -113,7 +113,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_matrix.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="as_json")
     p_matrix.add_argument("--subscription-url", help=f"Подписка VPN (или {SUBSCRIPTION_URL_ENV})")
     p_matrix.add_argument("--scenario", action="append", choices=SCENARIOS, help="Сценарий, можно указать несколько раз")
-    p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 в белом списке")
+    p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 или CIDR-префикс в белом списке")
     p_matrix.add_argument("--phase-timeout", type=float, default=90, help="Таймаут ожидания фазы в секундах")
     p_matrix.add_argument("--manual-target", default="ya.ru", help="IP, подсеть или домен для ручной проверки")
 
@@ -213,10 +213,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_net = sub.add_parser(
         "net",
-        help=(
-            "Программная эмуляция БС (off/soft/tls-reset/hard/down) "
-            "и управление Wi-Fi/сотовой на стенде"
-        ),
+        help=f"Программная эмуляция БС ({'/'.join(PROFILES)}) и управление Wi-Fi/сотовой на стенде",
     )
     net_sub = p_net.add_subparsers(dest="net_command", required=True)
 
@@ -228,15 +225,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_net_profile.add_argument(
         "profile",
         choices=PROFILES,
-        help="Профиль: off, soft, tls-reset, hard или down",
+        help=f"Профиль: {', '.join(PROFILES)}",
     )
     p_net_profile.add_argument(
         "--allow-ip",
         action="append",
         default=[],
         dest="allow_ip",
-        metavar="IP",
-        help="Дополнительный IPv4 в белый список (можно повторить или перечислить через запятую)",
+        metavar="IP_OR_CIDR",
+        help="Дополнительный IPv4 или CIDR-префикс в белый список (можно повторить или перечислить через запятую)",
     )
     p_net_profile.add_argument(
         "--sni-policy",
@@ -244,7 +241,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="sni_policy",
         metavar="POLICY",
         help=(
-            f"Политика белых IP в фазах soft/tls-reset ({'|'.join(SNI_POLICIES)}; "
+            f"Политика белых IP в фазах soft/tls-reset/half-bs ({'|'.join(SNI_POLICIES)}; "
             f"по умолчанию: {DEFAULT_SNI_POLICY})"
         ),
     )
@@ -272,7 +269,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="rate_limit",
         metavar="PRESET",
         help=(
-            "Пресет оконных лимитов для профилей soft/tls-reset "
+            "Пресет оконных лимитов для профилей soft/tls-reset/half-bs "
             f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
         ),
     )

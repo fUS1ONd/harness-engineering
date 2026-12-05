@@ -42,6 +42,13 @@ DEFAULT_WHITELISTED_IPS: tuple[str, ...] = (
     "178.248.232.209",
 )
 
+DEFAULT_HALF_BS_PREFIXES: tuple[str, ...] = (
+    "77.88.0.0/18",
+    "87.240.128.0/18",
+    "185.71.64.0/22",
+    "178.248.232.0/21",
+)
+
 DEFAULT_CONTROL_IPS: tuple[str, ...] = (
     "1.1.1.1",
     "8.8.8.8",
@@ -49,8 +56,9 @@ DEFAULT_CONTROL_IPS: tuple[str, ...] = (
     "208.67.222.222",
 )
 
-PROFILES: tuple[str, ...] = ("off", "soft", "tls-reset", "hard", "down")
-_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset"})
+PROFILES: tuple[str, ...] = ("off", "soft", "tls-reset", "half-bs", "hard", "down")
+_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "half-bs"})
+_HALF_BS_COMMENT = "rumap-profile:half-bs"
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
 DEFAULT_SNI_POLICY = "ip-only"
@@ -254,8 +262,36 @@ def normalize_wifi_action(wifi: str | None) -> str | None:
     return normalized
 
 
+def _normalize_allow_ip_entry(candidate: str) -> str:
+    if "/" not in candidate:
+        try:
+            return str(ipaddress.IPv4Address(candidate))
+        except ipaddress.AddressValueError as exc:
+            raise StandError(f"Некорректный IPv4 в --allow-ip: {candidate!r}") from exc
+
+    _, prefix_part = candidate.split("/", 1)
+    if (
+        "/" in prefix_part
+        or not (prefix_part.isascii() and prefix_part.isdigit())
+        or (len(prefix_part) > 1 and prefix_part.startswith("0"))
+    ):
+        raise StandError(f"Некорректный CIDR-префикс в --allow-ip: {candidate!r}")
+    prefix_len = int(prefix_part)
+    if not 1 <= prefix_len <= 32:
+        raise StandError(
+            f"Длина CIDR-префикса в --allow-ip должна быть в диапазоне 1..32: {candidate!r}"
+        )
+    try:
+        network = ipaddress.IPv4Network(candidate, strict=False)
+    except ValueError as exc:
+        raise StandError(f"Некорректный IPv4 CIDR в --allow-ip: {candidate!r}") from exc
+    if network.prefixlen == 32:
+        return str(network.network_address)
+    return str(network)
+
+
 def normalize_allow_ips(allow_ips: Iterable[str] | None) -> tuple[str, ...]:
-    """Разбирает `--allow-ip`, поддерживая повторы и значения через запятую."""
+    """Разбирает `--allow-ip`, поддерживая IPv4, CIDR-префиксы, повторы и списки через запятую."""
     result: list[str] = []
     seen: set[str] = set()
     for raw in allow_ips or ():
@@ -263,22 +299,28 @@ def normalize_allow_ips(allow_ips: Iterable[str] | None) -> tuple[str, ...]:
             candidate = chunk.strip()
             if not candidate:
                 continue
-            try:
-                addr = ipaddress.IPv4Address(candidate)
-            except ipaddress.AddressValueError as exc:
-                raise StandError(f"Некорректный IPv4 в --allow-ip: {candidate!r}") from exc
-            text = str(addr)
+            text = _normalize_allow_ip_entry(candidate)
             if text not in seen:
                 seen.add(text)
                 result.append(text)
     return tuple(result)
 
 
-def allowed_ips(allow_ips: Iterable[str] | None = None) -> tuple[str, ...]:
-    """Белый список профиля: встроенные ориентиры + `--allow-ip` без дублей."""
+def allowed_ips(
+    allow_ips: Iterable[str] | None = None,
+    *,
+    profile: str = "soft",
+) -> tuple[str, ...]:
+    """Белый список профиля: встроенные ориентиры/префиксы + `--allow-ip` без дублей."""
+    normalized_profile = normalize_profile(profile)
+    base = (
+        DEFAULT_HALF_BS_PREFIXES
+        if normalized_profile == "half-bs"
+        else DEFAULT_WHITELISTED_IPS
+    )
     merged: list[str] = []
     seen: set[str] = set()
-    for ip in (*DEFAULT_WHITELISTED_IPS, *normalize_allow_ips(allow_ips)):
+    for ip in (*base, *normalize_allow_ips(allow_ips)):
         if ip not in seen:
             seen.add(ip)
             merged.append(ip)
@@ -821,13 +863,29 @@ def build_profile_rules(
     if not 0 <= nflog_group <= 65535:
         raise StandError(f"NFLOG-группа ICMP вне диапазона: {nflog_group}")
 
-    whitelist = allowed_ips(allow_ips)
+    whitelist = allowed_ips(allow_ips, profile=normalized)
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
 
     if normalized in _TSPU_SIM_PROFILES:
         for ip in whitelist:
             rules.append(["-d", ip, "-j", "RETURN"])
-        rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
+        if normalized == "half-bs":
+            rules.append(
+                [
+                    "-p",
+                    "udp",
+                    "--dport",
+                    "443",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    _HALF_BS_COMMENT,
+                    "-j",
+                    "DROP",
+                ]
+            )
+        else:
+            rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
         if nflog_group > 0:
             rules.append(
                 [
@@ -864,7 +922,7 @@ def build_input_rules(
     if normalized not in _TSPU_SIM_PROFILES:
         return []
 
-    whitelist = allowed_ips(allow_ips)
+    whitelist = allowed_ips(allow_ips, profile=normalized)
     rules: list[list[str]] = [list(rule) for rule in _INPUT_SAFETY_RULES]
     for ip in whitelist:
         rules.append(["-s", ip, "-j", "RETURN"])
@@ -1153,33 +1211,37 @@ def detect_profile(
             in_rules, extract_allowed_ips(rule_lines)
         ):
             return "custom"
+        is_half_bs = any(
+            _matches(tokens, proto="udp", dport="443", jump="DROP")
+            and _option_value(tokens, "--comment") == _HALF_BS_COMMENT
+            for tokens in rules
+        )
         normalized_action = (block_action or "").strip().lower()
         if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
-            return "soft"
-        if normalized_action == "rst":
+            return "half-bs" if is_half_bs else "soft"
+        if normalized_action == "rst" and not is_half_bs:
             return "tls-reset"
         return "custom"
     return "custom"
 
 
+_SAFETY_TARGETS: frozenset[str] = frozenset(
+    target
+    for rule in _SAFETY_RULES
+    if (target := _normalize_ipv4_rule_target(_option_value(rule, "-d"))) is not None
+)
+
+
 def extract_allowed_ips(rule_lines: Sequence[str]) -> tuple[str, ...]:
-    """Возвращает IP из `-j RETURN`-правил цепочки, исключая страховочные сети."""
+    """Возвращает IP и CIDR-префиксы из `-j RETURN`-правил цепочки, исключая страховочные сети."""
     result: list[str] = []
     for line in rule_lines:
         tokens = _rule_tokens(line)
         if _jump(tokens) != "RETURN":
             continue
         destination = _option_value(tokens, "-d") or _option_value(tokens, "--destination")
-        if not destination:
-            continue
-        # Реальный `iptables -S` выводит одиночные хосты с маской `/32`.
-        if destination.endswith("/32"):
-            destination = destination[:-3]
-        if "/" in destination:
-            continue
-        try:
-            normalized = str(ipaddress.IPv4Address(destination))
-        except ipaddress.AddressValueError:
+        normalized = _normalize_ipv4_rule_target(destination)
+        if normalized is None or normalized in _SAFETY_TARGETS:
             continue
         if normalized not in result:
             result.append(normalized)
@@ -2042,7 +2104,7 @@ class NetEmulationClient:
             mute_jumps = in_jumps[ICMP_MUTE_CHAIN] + jumps[ICMP_MUTE_CHAIN]
         else:
             mute_chain_exists = False
-            # В новом soft немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
+            # В soft/half-bs немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
             mute_jumps = jumps[ICMP_MUTE_CHAIN]
         if (
             staging_exists
@@ -2153,7 +2215,7 @@ class NetEmulationClient:
             input_touched = False
             try:
                 self._start_tspu_sim(
-                    allow_ips=allowed_ips(whitelist),
+                    allow_ips=allowed_ips(whitelist, profile=normalized),
                     cell_interface=cell_interface,
                     sni_policy=normalized_sni_policy,
                     allow_sni=normalized_allow_sni,
@@ -2240,7 +2302,7 @@ class NetEmulationClient:
                 except Exception:
                     pass
             raise StandError(
-                f"Процесс tspu-sim аварийно завершился после применения профиля '{normalized}': "
+                f"Процесс tspu-sim аварийно завершился после применения профиля {normalized!r}: "
                 f"{log_tail or 'нет вывода в логе'}"
             )
         if normalized == "off":

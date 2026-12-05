@@ -21,6 +21,7 @@ from app_verify.net_emulation import (
     CHAIN_NAME,
     DEFAULT_BLOCK_ACTION,
     DEFAULT_CONTROL_IPS,
+    DEFAULT_HALF_BS_PREFIXES,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
     ICMP_MUTE_CHAIN,
@@ -777,6 +778,55 @@ class RuleGenerationTests(unittest.TestCase):
     def test_off_builds_no_rules(self) -> None:
         self.assertEqual(build_profile_rules("off", ["1.2.3.4"]), [])
 
+    def test_half_bs_rules_include_default_prefixes_custom_cidrs_and_nat_redirect(self) -> None:
+        self.assertIn("half-bs", PROFILES)
+        self.assertEqual(normalize_profile(" HALF-BS "), "half-bs")
+
+        expected_allow = (*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4")
+        self.assertEqual(
+            allowed_ips(["198.51.100.7/24", "1.2.3.4"], profile="half-bs"),
+            expected_allow,
+        )
+
+        filter_rules = build_profile_rules("half-bs", ["198.51.100.7/24", "1.2.3.4"])
+        for target in expected_allow:
+            self.assertIn(["-d", target, "-j", "RETURN"], filter_rules)
+        rendered_filter = " ".join(" ".join(rule) for rule in filter_rules)
+        for control in DEFAULT_CONTROL_IPS:
+            self.assertNotIn(control, rendered_filter)
+        self.assertTrue(
+            any(
+                rule[:4] == ["-p", "udp", "--dport", "443"] and rule[-2:] == ["-j", "DROP"]
+                for rule in filter_rules
+            )
+        )
+        self.assertIn(
+            [
+                "-p",
+                "icmp",
+                "--icmp-type",
+                "echo-request",
+                "-j",
+                "NFLOG",
+                "--nflog-group",
+                str(TSPU_SIM_ICMP_NFLOG_GROUP),
+            ],
+            filter_rules,
+        )
+
+        input_rules = build_input_rules("half-bs", ["198.51.100.7/24", "1.2.3.4"])
+        self.assertEqual(
+            input_rules[:2],
+            [["-s", "127.0.0.0/8", "-j", "RETURN"], ["-s", "10.0.2.0/24", "-j", "RETURN"]],
+        )
+        for target in expected_allow:
+            self.assertIn(["-s", target, "-j", "RETURN"], input_rules)
+        self.assertEqual(
+            input_rules[-1], ["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"]
+        )
+
+        self.assertEqual(build_nat_rules("half-bs"), build_nat_rules("soft"))
+
     def test_allow_ip_dedupes_and_supports_comma_lists(self) -> None:
         self.assertEqual(
             normalize_allow_ips(["1.2.3.4, 5.6.7.8", "1.2.3.4", "  ", "5.6.7.8"]),
@@ -786,6 +836,20 @@ class RuleGenerationTests(unittest.TestCase):
         self.assertEqual(merged[: len(DEFAULT_WHITELISTED_IPS)], DEFAULT_WHITELISTED_IPS)
         self.assertEqual(merged[-1], "9.9.9.9")
         self.assertEqual(merged.count("77.88.55.242"), 1)
+
+    def test_allow_ip_accepts_and_canonicalizes_mixed_ip_and_cidr(self) -> None:
+        self.assertEqual(
+            normalize_allow_ips(
+                [
+                    "1.2.3.4, 192.168.1.5/24",
+                    "1.2.3.4/32",
+                    "192.168.1.0/24",
+                    "77.88.0.0/18",
+                    "10.20.30.40/8",
+                ]
+            ),
+            ("1.2.3.4", "192.168.1.0/24", "77.88.0.0/18", "10.0.0.0/8"),
+        )
 
     def test_sni_policy_and_allow_sni_normalization(self) -> None:
         self.assertEqual(normalize_sni_policy(None), "ip-only")
@@ -1111,7 +1175,22 @@ class RuleGenerationTests(unittest.TestCase):
         )
 
     def test_invalid_ipv4_and_profile_are_rejected(self) -> None:
-        for bad in ("300.1.1.1", "not-an-ip", "1.2.3"):
+        for bad in (
+            "300.1.1.1",
+            "not-an-ip",
+            "1.2.3",
+            "0.0.0.0/0",
+            "1.2.3.4/0",
+            "1.2.3.4/33",
+            "1.2.3.0/255.255.255.0",
+            "1.2.3.4/",
+            "1.2.3.4/abc",
+            "1.2.3.4/-1",
+            "1.2.3.4/24/1",
+            "1.2.3.4/024",
+            "::1",
+            "2001:db8::/32",
+        ):
             with self.subTest(bad=bad), self.assertRaises(StandError):
                 normalize_allow_ips([bad])
         with self.assertRaises(StandError):
@@ -1438,6 +1517,62 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         )
         self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("soft"))
         self.assertTrue(fake.tspu_sim_running)
+
+    def test_half_bs_applies_cidr_rules_starts_tspu_sim_and_cleans_up_on_off_and_reset(
+        self,
+    ) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+        status = client.apply_profile("half-bs", allow_ips=["198.51.100.7/24", "1.2.3.4"])
+
+        expected_allow = (*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4")
+        self.assertEqual(status.profile, "half-bs")
+        self.assertEqual(status.allowed_ips, expected_allow)
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("half-bs", ["198.51.100.0/24", "1.2.3.4"]),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("half-bs", ["198.51.100.0/24", "1.2.3.4"]),
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("half-bs"))
+        self.assertTrue(fake.tspu_sim_running)
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1], ",".join(expected_allow)
+        )
+
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertEqual(off_status.allowed_ips, ())
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.output_rules, [])
+        self.assertEqual(fake.input_rules, [])
+        self.assertEqual(fake.nat_output_rules, [])
+
+        client.apply_profile("half-bs", allow_ips=["203.0.113.0/24"])
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+
+    def test_soft_with_cidr_allow_ip_remains_soft_and_forwards_cidr_to_tspu_sim(self) -> None:
+        fake = _FakeAdb()
+        status = self._client(fake).apply_profile("soft", allow_ips=["198.51.100.7/24"])
+
+        self.assertEqual(status.profile, "soft")
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "198.51.100.0/24"))
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1],
+            ",".join((*DEFAULT_WHITELISTED_IPS, "198.51.100.0/24")),
+        )
 
     def test_jump_never_targets_loopback_wifi_or_adb(self) -> None:
         for profile in ("soft", "hard"):
@@ -1831,11 +1966,19 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                 build_nat_rules("soft"),
                 build_input_rules("soft"),
             ),
+            (
+                "half-bs",
+                build_profile_rules("half-bs"),
+                build_nat_rules("half-bs"),
+                build_input_rules("half-bs"),
+            ),
             ("hard", build_profile_rules("hard"), None, None),
             ("down", build_profile_rules("down"), None, None),
             ("custom", [["-p", "tcp", "--dport", "80", "-j", "DROP"]], None, None),
             ("custom", build_profile_rules("soft"), None, build_input_rules("soft")),
             ("custom", build_profile_rules("soft"), build_nat_rules("soft"), None),
+            ("custom", build_profile_rules("half-bs"), None, build_input_rules("half-bs")),
+            ("custom", build_profile_rules("half-bs"), build_nat_rules("half-bs"), None),
             ("custom", build_profile_rules("hard"), build_nat_rules("soft"), None),
             ("custom", build_profile_rules("hard"), None, build_input_rules("soft")),
         )
@@ -2035,6 +2178,13 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"),
         )
 
+    def test_extract_allowed_ips_preserves_cidr_and_ignores_safety_networks(self) -> None:
+        rules = build_profile_rules("soft", ["192.168.1.5/24", "1.2.3.4"])
+        self.assertEqual(
+            extract_allowed_ips(_rule_lines(rules)),
+            (*DEFAULT_WHITELISTED_IPS, "192.168.1.0/24", "1.2.3.4"),
+        )
+
     def test_parses_real_android_iptables_s_output_for_all_profiles(self) -> None:
         real_soft = [
             "-N RUMAP_WL",
@@ -2111,6 +2261,49 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(extract_allowed_ips(real_hard), ("77.88.55.242",))
         self.assertEqual(detect_profile(real_down, []), "down")
         self.assertEqual(extract_allowed_ips(real_down), ())
+
+    def test_parses_real_android_iptables_s_output_for_half_bs_with_cidr(self) -> None:
+        real_half_bs = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.0.0/18 -j RETURN",
+            "-A RUMAP_WL -d 198.51.100.0/24 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -m comment --comment rumap-profile:half-bs -j DROP",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
+        ]
+        real_half_bs_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.0.0/18 -j RETURN",
+            "-A RUMAP_WL_IN -s 198.51.100.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
+        ]
+        real_half_bs_nat = [
+            "-N RUMAP_WL_NAT",
+            "-A RUMAP_WL_NAT -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_NAT -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_NAT -m mark --mark 0x55 -j RETURN",
+            "-A RUMAP_WL_NAT -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 18443",
+            "-A RUMAP_WL_NAT -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 18443",
+        ]
+        self.assertEqual(detect_profile(real_half_bs), "half-bs")
+        self.assertEqual(
+            detect_profile(real_half_bs, real_half_bs_nat, in_rule_lines=real_half_bs_in),
+            "half-bs",
+        )
+        self.assertEqual(
+            extract_allowed_ips(real_half_bs),
+            ("77.88.0.0/18", "198.51.100.0/24", "1.2.3.4"),
+        )
+        missing_cidr_in = [line for line in real_half_bs_in if "198.51.100.0/24" not in line]
+        self.assertEqual(
+            detect_profile(real_half_bs, real_half_bs_nat, in_rule_lines=missing_cidr_in),
+            "custom",
+        )
 
     def test_status_includes_rate_limits_from_control_endpoint(self) -> None:
         control_status = {
@@ -2970,16 +3163,50 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(fake.svc_calls, ["enable"])
 
     def test_invalid_allow_ip_returns_json_error(self) -> None:
+        for bad in ("300.1.1.1", "0.0.0.0/0", "1.2.3.0/255.255.255.0"):
+            with self.subTest(bad=bad):
+                fake = _FakeAdb()
+                rc, out, _err = self._run(
+                    fake, ["--json", "net", "profile", "soft", "--allow-ip", bad]
+                )
+
+                self.assertEqual(rc, 1)
+                payload = json.loads(out)
+                self.assertFalse(payload["ok"])
+                self.assertIn(bad, payload["error"])
+                self.assertEqual(fake.calls, [])
+
+    def test_profile_half_bs_with_cidr_and_status_text_and_json(self) -> None:
         fake = _FakeAdb()
-        rc, out, _err = self._run(
-            fake, ["--json", "net", "profile", "soft", "--allow-ip", "300.1.1.1"]
+        rc, out, err = self._run(
+            fake,
+            [
+                "--json",
+                "net",
+                "profile",
+                "half-bs",
+                "--allow-ip",
+                "198.51.100.7/24,1.2.3.4",
+            ],
         )
 
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
         payload = json.loads(out)
-        self.assertFalse(payload["ok"])
-        self.assertIn("300.1.1.1", payload["error"])
-        self.assertEqual(fake.calls, [])
+        expected_allow = [*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4"]
+        self.assertEqual(payload["profile"], "half-bs")
+        self.assertEqual(payload["allowed_ips"], expected_allow)
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1], ",".join(expected_allow)
+        )
+
+        rc_status, status_text, status_err = self._run(fake, ["net", "status"])
+        self.assertEqual(rc_status, 0)
+        self.assertEqual(status_err, "")
+        self.assertIn("profile: half-bs", status_text)
+        self.assertIn("198.51.100.0/24", status_text)
+        self.assertIn("77.88.0.0/18", status_text)
 
     def test_non_android_platform_is_rejected(self) -> None:
         fake = _FakeAdb()
