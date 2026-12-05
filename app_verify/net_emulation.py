@@ -58,7 +58,7 @@ DEFAULT_CONTROL_IPS: tuple[str, ...] = (
 
 PROFILES: tuple[str, ...] = ("off", "soft", "tls-reset", "half-bs", "hard", "down")
 _TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "half-bs"})
-_HALF_BS_COMMENT = "rumap-profile:half-bs"
+HALF_BS_MARKER_CHAIN = "RUMAP_WL_HALF_BS"
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
 DEFAULT_SNI_POLICY = "ip-only"
@@ -869,23 +869,9 @@ def build_profile_rules(
     if normalized in _TSPU_SIM_PROFILES:
         for ip in whitelist:
             rules.append(["-d", ip, "-j", "RETURN"])
+        rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
         if normalized == "half-bs":
-            rules.append(
-                [
-                    "-p",
-                    "udp",
-                    "--dport",
-                    "443",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    _HALF_BS_COMMENT,
-                    "-j",
-                    "DROP",
-                ]
-            )
-        else:
-            rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
+            rules.append(["-j", HALF_BS_MARKER_CHAIN])
         if nflog_group > 0:
             rules.append(
                 [
@@ -1211,11 +1197,7 @@ def detect_profile(
             in_rules, extract_allowed_ips(rule_lines)
         ):
             return "custom"
-        is_half_bs = any(
-            _matches(tokens, proto="udp", dport="443", jump="DROP")
-            and _option_value(tokens, "--comment") == _HALF_BS_COMMENT
-            for tokens in rules
-        )
+        is_half_bs = any(_jump(tokens) == HALF_BS_MARKER_CHAIN for tokens in rules)
         normalized_action = (block_action or "").strip().lower()
         if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
             return "half-bs" if is_half_bs else "soft"
@@ -1826,6 +1808,11 @@ class NetEmulationClient:
             staging_chain=STAGING_CHAIN,
             table=None,
         )
+        self._cleanup_half_bs_marker_chain()
+
+    def _cleanup_half_bs_marker_chain(self) -> None:
+        self._iptables("-F", HALF_BS_MARKER_CHAIN, check=False)
+        self._iptables("-X", HALF_BS_MARKER_CHAIN, check=False)
 
     def _cleanup_input_chain(self) -> None:
         self._cleanup_table_chains(
@@ -2159,7 +2146,7 @@ class NetEmulationClient:
                 elif tspu_sim.running and tspu_sim.port != self.tspu_sim_port:
                     profile = "custom"
         if mute_chain_exists or mute_jumps:
-            # Вне soft динамическая ICMP-немота — чужой артефакт: DROP пережил tspu-sim.
+            # Вне soft/half-bs динамическая ICMP-немота — чужой артефакт: DROP пережил tspu-sim.
             profile = "custom"
 
         return NetStatus(
@@ -2233,6 +2220,8 @@ class NetEmulationClient:
                     cell_interface,
                 )
                 filter_touched = True
+                if normalized == "half-bs":
+                    self._fill_chain(HALF_BS_MARKER_CHAIN, ())
                 self._replace_chain(
                     build_profile_rules(
                         normalized,
@@ -2241,6 +2230,8 @@ class NetEmulationClient:
                     ),
                     cell_interface,
                 )
+                if normalized != "half-bs":
+                    self._cleanup_half_bs_marker_chain()
                 input_touched = True
                 self._replace_input_chain(
                     build_input_rules(normalized, whitelist),
@@ -2288,6 +2279,7 @@ class NetEmulationClient:
         else:
             assert cell_interface is not None
             self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
+            self._cleanup_half_bs_marker_chain()
             self._cleanup_nat_chain()
             self._cleanup_input_chain()
             self._stop_tspu_sim()

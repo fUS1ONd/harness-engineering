@@ -794,11 +794,12 @@ class RuleGenerationTests(unittest.TestCase):
         rendered_filter = " ".join(" ".join(rule) for rule in filter_rules)
         for control in DEFAULT_CONTROL_IPS:
             self.assertNotIn(control, rendered_filter)
-        self.assertTrue(
-            any(
-                rule[:4] == ["-p", "udp", "--dport", "443"] and rule[-2:] == ["-j", "DROP"]
-                for rule in filter_rules
-            )
+        self.assertIn(["-p", "udp", "--dport", "443", "-j", "DROP"], filter_rules)
+        self.assertIn(["-j", "RUMAP_WL_HALF_BS"], filter_rules)
+        hard_cidr_rules = build_profile_rules("hard", ["198.51.100.7/24"])
+        self.assertIn(
+            ["-p", "icmp", "--icmp-type", "echo-request", "-d", "198.51.100.0/24", "-j", "RETURN"],
+            hard_cidr_rules,
         )
         self.assertIn(
             [
@@ -1575,7 +1576,7 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         )
 
     def test_jump_never_targets_loopback_wifi_or_adb(self) -> None:
-        for profile in ("soft", "hard"):
+        for profile in ("soft", "half-bs", "hard"):
             with self.subTest(profile=profile):
                 fake = _FakeAdb()
                 self._client(fake).apply_profile(profile)
@@ -1587,7 +1588,7 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
                 self.assertEqual(interface, "rmnet_data0")
                 for forbidden in ("lo", "wlan0", "tun0"):
                     self.assertNotIn(forbidden, jumps[0])
-                if profile == "soft":
+                if profile in ("soft", "half-bs"):
                     nat_jumps = fake.jumps_to_nat_chain()
                     self.assertEqual(len(nat_jumps), 1)
                     self.assertEqual(
@@ -2270,7 +2271,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             "-A RUMAP_WL -d 77.88.0.0/18 -j RETURN",
             "-A RUMAP_WL -d 198.51.100.0/24 -j RETURN",
             "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
-            "-A RUMAP_WL -p udp -m udp --dport 443 -m comment --comment rumap-profile:half-bs -j DROP",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            "-A RUMAP_WL -j RUMAP_WL_HALF_BS",
             "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
         ]
         real_half_bs_in = [
