@@ -18,8 +18,18 @@ from app_verify.cli import run_cli
 from app_verify.core import StandError
 from app_verify.net_emulation import (
     BLOCK_ACTIONS,
+    CGNAT_CAP_MARKER_CHAIN,
+    CGNAT_OVER_ACTIONS,
     CHAIN_NAME,
+    CgnatCapOptions,
     DEFAULT_BLOCK_ACTION,
+    DEFAULT_CGNAT_COOLDOWN,
+    DEFAULT_CGNAT_MAX_TUPLES,
+    DEFAULT_CGNAT_OVER_ACTION,
+    DEFAULT_CGNAT_OVER_DELAY,
+    DEFAULT_CGNAT_SHAPE_DELAY,
+    DEFAULT_CGNAT_SHAPE_JITTER,
+    DEFAULT_CGNAT_SHAPE_RATE_BPS,
     DEFAULT_CONTROL_IPS,
     DEFAULT_HALF_BS_PREFIXES,
     DEFAULT_RATE_LIMIT_PRESET,
@@ -58,6 +68,8 @@ from app_verify.net_emulation import (
     normalize_allow_ips,
     normalize_allow_sni,
     normalize_block_action,
+    normalize_cgnat_cap_options,
+    normalize_cgnat_over_action,
     normalize_profile,
     normalize_rate_limit_options,
     normalize_rate_limit_preset,
@@ -65,6 +77,7 @@ from app_verify.net_emulation import (
     parse_cell_routing_table,
     parse_connectivity,
     parse_tspu_sim_block_action,
+    parse_tspu_sim_cgnat_cap,
     parse_tspu_sim_cmdline,
     parse_tspu_sim_control_listen,
     parse_unreachable_routes,
@@ -3782,6 +3795,94 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(payload_fb["fallback"], "tspu-sim")
         self.assertEqual(payload_fb["tspu_sim"]["block_action"], "rst")
 
+    def test_cli_cgnat_cap_profile_overrides_validation_and_status(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(
+            fake,
+            [
+                "--json",
+                "net",
+                "profile",
+                "cgnat-cap",
+                "--allow-ip",
+                "1.2.3.4",
+                "--shape-rate-bps",
+                "50000",
+                "--shape-delay",
+                "25ms",
+                "--shape-jitter",
+                "5ms",
+                "--cgnat-max-tuples",
+                "6",
+                "--cgnat-cooldown",
+                "10s",
+                "--cgnat-over-action",
+                "delay",
+                "--cgnat-over-delay",
+                "1s",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["profile"], "cgnat-cap")
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(launched[launched.index("--shape-rate-bps") + 1], "50000")
+        self.assertEqual(launched[launched.index("--shape-delay") + 1], "25ms")
+        self.assertEqual(launched[launched.index("--shape-jitter") + 1], "5ms")
+        self.assertEqual(launched[launched.index("--cgnat-max-tuples") + 1], "6")
+        self.assertEqual(launched[launched.index("--cgnat-cooldown") + 1], "10s")
+        self.assertEqual(launched[launched.index("--cgnat-over-action") + 1], "delay")
+        self.assertEqual(launched[launched.index("--cgnat-over-delay") + 1], "1s")
+
+        # Невалидный флаг отклоняется до вызовов adb.
+        bad_fake = _FakeAdb()
+        rc_bad, out_bad, _ = self._run(
+            bad_fake,
+            ["--json", "net", "profile", "cgnat-cap", "--cgnat-over-action", "invalid"],
+        )
+        self.assertEqual(rc_bad, 1)
+        bad_payload = json.loads(out_bad)
+        self.assertFalse(bad_payload["ok"])
+        self.assertIn("CGNAT", bad_payload["error"])
+        self.assertEqual(bad_fake.calls, [])
+
+        # Текстовый вывод net status отображает cgnat-cap, шейпер и метрики CGNAT.
+        fake.control_status = {
+            "preset": "mts",
+            "block_action": "blackhole",
+            "reset_count": 0,
+            "tcp": {},
+            "icmp": {},
+            "shaper": {
+                "enabled": True,
+                "config": {"rate_bps": 50000, "delay_sec": 0.025, "jitter_sec": 0.005},
+            },
+            "cgnat": {
+                "enabled": True,
+                "active_tuples": 2,
+                "cooldown_tuples": 1,
+                "occupied_tuples": 3,
+                "max_tuples": 6,
+                "drops": 4,
+                "config": {
+                    "max_tuples": 6,
+                    "cooldown_sec": 10.0,
+                    "over_action": "delay",
+                    "over_delay_sec": 1.0,
+                },
+            },
+        }
+        rc_st, out_st, err_st = self._run(fake, ["net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        self.assertIn("profile: cgnat-cap", out_st)
+        self.assertIn("tspu_sim.shaper: enabled=true rate_bps=50000", out_st)
+        self.assertIn(
+            "tspu_sim.cgnat: enabled=true occupied=3/6 active=2 cooldown=1 drops=4 over_action=delay",
+            out_st,
+        )
+
 
 class TlsResetProfileTests(_ClientTestMixin, unittest.TestCase):
     def test_tls_reset_rules_and_block_action_args(self) -> None:
@@ -4332,6 +4433,256 @@ class YotaRstProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake_fail.chains)
         self.assertNotIn(CHAIN_NAME, fake_fail.chains)
         self.assertNotIn(NAT_CHAIN_NAME, fake_fail.nat_chains)
+
+
+class CgnatCapProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_cgnat_cap_options_defaults_overrides_validation_and_rules(self) -> None:
+        self.assertIn("cgnat-cap", PROFILES)
+        self.assertEqual(normalize_profile(" CGNAT-CAP "), "cgnat-cap")
+        self.assertEqual(CGNAT_OVER_ACTIONS, ("blackhole", "rst", "fin", "delay"))
+        self.assertEqual(normalize_cgnat_over_action(None), DEFAULT_CGNAT_OVER_ACTION)
+        self.assertEqual(normalize_cgnat_over_action(" DELAY "), "delay")
+        with self.assertRaises(StandError):
+            normalize_cgnat_over_action("drop")
+
+        defaults = normalize_cgnat_cap_options(apply_defaults=True)
+        self.assertEqual(defaults.shape_rate_bps, DEFAULT_CGNAT_SHAPE_RATE_BPS)
+        self.assertEqual(defaults.shape_delay, DEFAULT_CGNAT_SHAPE_DELAY)
+        self.assertEqual(defaults.shape_jitter, DEFAULT_CGNAT_SHAPE_JITTER)
+        self.assertEqual(defaults.cgnat_max_tuples, DEFAULT_CGNAT_MAX_TUPLES)
+        self.assertEqual(defaults.cgnat_cooldown, DEFAULT_CGNAT_COOLDOWN)
+        self.assertEqual(defaults.cgnat_over_action, DEFAULT_CGNAT_OVER_ACTION)
+        self.assertEqual(defaults.cgnat_over_delay, DEFAULT_CGNAT_OVER_DELAY)
+
+        argv = build_tspu_sim_args(
+            allow_ips=("77.88.55.242",),
+            cell_interface="rmnet_data0",
+            cgnat_cap=CgnatCapOptions(
+                shape_rate_bps=65536,
+                shape_delay="50ms",
+                shape_jitter=0.01,
+                cgnat_max_tuples=8,
+                cgnat_cooldown=10,
+                cgnat_over_action="delay",
+                cgnat_over_delay="1500ms",
+            ),
+        )
+        self.assertEqual(argv[argv.index("--shape-rate-bps") + 1], "65536")
+        self.assertEqual(argv[argv.index("--shape-delay") + 1], "50ms")
+        self.assertEqual(argv[argv.index("--shape-jitter") + 1], "0.01s")
+        self.assertEqual(argv[argv.index("--cgnat-max-tuples") + 1], "8")
+        self.assertEqual(argv[argv.index("--cgnat-cooldown") + 1], "10s")
+        self.assertEqual(argv[argv.index("--cgnat-over-action") + 1], "delay")
+        self.assertEqual(argv[argv.index("--cgnat-over-delay") + 1], "1500ms")
+        self.assertEqual(parse_tspu_sim_cmdline(argv), (TSPU_SIM_PORT, "ip-only", ()))
+
+        shaper_cfg, cgnat_cfg = parse_tspu_sim_cgnat_cap(argv)
+        self.assertEqual(
+            shaper_cfg,
+            {
+                "enabled": True,
+                "config": {"rate_bps": 65536, "delay_sec": 0.05, "jitter_sec": 0.01},
+            },
+        )
+        self.assertEqual(
+            cgnat_cfg,
+            {
+                "enabled": True,
+                "max_tuples": 8,
+                "config": {
+                    "max_tuples": 8,
+                    "cooldown_sec": 10.0,
+                    "over_action": "delay",
+                    "over_delay_sec": 1.5,
+                },
+            },
+        )
+        self.assertEqual(parse_tspu_sim_cgnat_cap([TSPU_SIM_REMOTE_BIN, "--listen", ":18443"]), (None, None))
+
+        for bad in (
+            CgnatCapOptions(shape_rate_bps=-1),
+            CgnatCapOptions(shape_rate_bps=True),  # type: ignore[arg-type]
+            CgnatCapOptions(shape_delay="-5ms"),
+            CgnatCapOptions(shape_jitter=-0.1),
+            CgnatCapOptions(cgnat_max_tuples=-1),
+            CgnatCapOptions(cgnat_cooldown="bogus"),
+            CgnatCapOptions(cgnat_over_action="reject"),
+            CgnatCapOptions(cgnat_over_action="delay", cgnat_over_delay="0s"),
+            CgnatCapOptions(cgnat_max_tuples=4, cgnat_over_action="delay", cgnat_over_delay=0),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(StandError):
+                    normalize_cgnat_cap_options(bad)
+
+        # cgnat_max_tuples=0 отключает лимит, поэтому zero over_delay допустим.
+        disabled = normalize_cgnat_cap_options(
+            CgnatCapOptions(cgnat_max_tuples=0, cgnat_over_action="delay", cgnat_over_delay=0)
+        )
+        self.assertEqual(disabled.cgnat_max_tuples, 0)
+
+        self.assertEqual(build_nat_rules("cgnat-cap"), build_nat_rules("soft"))
+        self.assertEqual(
+            build_input_rules("cgnat-cap", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+        cgnat_rules = build_profile_rules("cgnat-cap", ["1.2.3.4"])
+        self.assertIn(["-j", CGNAT_CAP_MARKER_CHAIN], cgnat_rules)
+
+    def test_detect_profile_and_status_for_cgnat_cap_with_and_without_control_api(self) -> None:
+        cgnat_rules = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_profile_rules("cgnat-cap")]
+        cgnat_in = [f"-A {IN_CHAIN_NAME} {' '.join(r)}" for r in build_input_rules("cgnat-cap")]
+        cgnat_nat = [f"-A {NAT_CHAIN_NAME} {' '.join(r)}" for r in build_nat_rules("cgnat-cap")]
+
+        self.assertEqual(
+            detect_profile(cgnat_rules, cgnat_nat, in_rule_lines=cgnat_in),
+            "cgnat-cap",
+        )
+        self.assertEqual(
+            detect_profile(cgnat_rules, cgnat_nat, in_rule_lines=cgnat_in, block_action="rst"),
+            "custom",
+        )
+
+        # Статус с live-метриками из control API /status.
+        cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            cgnat_cap=CgnatCapOptions(),
+        )
+        live_shaper = {
+            "enabled": True,
+            "config": {"rate_bps": 131072, "delay_sec": 0.04, "jitter_sec": 0.01},
+        }
+        live_cgnat = {
+            "enabled": True,
+            "active_tuples": 4,
+            "cooldown_tuples": 12,
+            "occupied_tuples": 16,
+            "max_tuples": 16,
+            "drops": 5,
+            "config": {
+                "max_tuples": 16,
+                "cooldown_sec": 15.0,
+                "over_action": "blackhole",
+                "over_delay_sec": 2.0,
+            },
+        }
+        fake_live = _FakeAdb(
+            chain_rules=build_profile_rules("cgnat-cap"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("cgnat-cap"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("cgnat-cap"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=7070,
+            tspu_sim_cmdline=cmdline,
+            control_status={
+                "preset": "mts",
+                "block_action": "blackhole",
+                "reset_count": 0,
+                "tcp": {},
+                "icmp": {},
+                "shaper": live_shaper,
+                "cgnat": live_cgnat,
+            },
+        )
+        st = self._client(fake_live).status()
+        self.assertEqual(st.profile, "cgnat-cap")
+        self.assertEqual(st.tspu_sim.shaper, live_shaper)
+        self.assertEqual(st.tspu_sim.cgnat, live_cgnat)
+        payload = st.to_dict()
+        self.assertEqual(payload["tspu_sim"]["shaper"], live_shaper)
+        self.assertEqual(payload["tspu_sim"]["cgnat"], live_cgnat)
+
+        # Если control API отключён (--control-listen ""), профиль и конфиг восстанавливаются по cmdline.
+        no_ctrl_cmdline = [
+            TSPU_SIM_REMOTE_BIN,
+            "--listen",
+            f":{TSPU_SIM_PORT}",
+            "--control-listen",
+            "",
+            "--shape-rate-bps",
+            "64000",
+            "--cgnat-max-tuples",
+            "6",
+            "--cgnat-over-action=rst",
+        ]
+        fake_no_ctrl = _FakeAdb(
+            chain_rules=build_profile_rules("cgnat-cap"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("cgnat-cap"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("cgnat-cap"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=7171,
+            tspu_sim_cmdline=no_ctrl_cmdline,
+        )
+        st_no_ctrl = self._client(fake_no_ctrl).status()
+        self.assertEqual(st_no_ctrl.profile, "cgnat-cap")
+        self.assertEqual(st_no_ctrl.tspu_sim.shaper["config"]["rate_bps"], 64000)
+        self.assertEqual(st_no_ctrl.tspu_sim.cgnat["max_tuples"], 6)
+        self.assertEqual(st_no_ctrl.tspu_sim.cgnat["config"]["over_action"], "rst")
+
+    def test_apply_switch_and_idempotent_reset_cgnat_cap(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+
+        status = client.apply_profile("cgnat-cap", allow_ips=["1.2.3.4"])
+        self.assertEqual(status.profile, "cgnat-cap")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("cgnat-cap"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME], build_profile_rules("cgnat-cap", ["1.2.3.4"])
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("cgnat-cap", ["1.2.3.4"])
+        )
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--sni-policy") + 1], "ip-only")
+        self.assertIn("77.88.55.242", launched[launched.index("--allow-ips") + 1])
+        self.assertIn("1.2.3.4", launched[launched.index("--allow-ips") + 1])
+        self.assertEqual(
+            launched[launched.index("--shape-rate-bps") + 1],
+            str(DEFAULT_CGNAT_SHAPE_RATE_BPS),
+        )
+        self.assertEqual(
+            launched[launched.index("--cgnat-max-tuples") + 1],
+            str(DEFAULT_CGNAT_MAX_TUPLES),
+        )
+
+        # Переключение cgnat-cap -> soft убирает маркерную цепочку и флаги cgnat/shaper.
+        soft_status = client.apply_profile("soft", allow_ips=["1.2.3.4"])
+        self.assertEqual(soft_status.profile, "soft")
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn("--cgnat-max-tuples", fake.tspu_sim_launches[1])
+        self.assertNotIn("--shape-rate-bps", fake.tspu_sim_launches[1])
+
+        # Повторное включение cgnat-cap -> сброс в off полностью удаляет цепочки и останавливает tspu-sim.
+        client.apply_profile(
+            "cgnat-cap",
+            cgnat_cap=CgnatCapOptions(cgnat_max_tuples=4, cgnat_over_action="rst"),
+        )
+        self.assertIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        # Повторный сброс в off идемпотентен.
+        off_again = client.apply_profile("off")
+        self.assertEqual(off_again.profile, "off")
+
+        # reset() после cgnat-cap также всё вычищает.
+        client.apply_profile("cgnat-cap")
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
 
 
 if __name__ == "__main__":

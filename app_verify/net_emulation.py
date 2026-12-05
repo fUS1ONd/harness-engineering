@@ -62,20 +62,34 @@ PROFILES: tuple[str, ...] = (
     "soft",
     "yota-rst",
     "tls-reset",
+    "cgnat-cap",
     "half-bs",
     "hard",
     "down",
     "icmp-unreach",
 )
-_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "half-bs"})
+_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "cgnat-cap", "half-bs"})
 HALF_BS_MARKER_CHAIN = "RUMAP_WL_HALF_BS"
 YOTA_RST_MARKER_CHAIN = "RUMAP_WL_YOTA_RST"
-_MARKER_CHAINS: tuple[str, ...] = (HALF_BS_MARKER_CHAIN, YOTA_RST_MARKER_CHAIN)
+CGNAT_CAP_MARKER_CHAIN = "RUMAP_WL_CGNAT_CAP"
+_MARKER_CHAINS: tuple[str, ...] = (
+    HALF_BS_MARKER_CHAIN,
+    YOTA_RST_MARKER_CHAIN,
+    CGNAT_CAP_MARKER_CHAIN,
+)
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
 DEFAULT_SNI_POLICY = "ip-only"
 BLOCK_ACTIONS: tuple[str, ...] = ("blackhole", "rst", "fin")
 DEFAULT_BLOCK_ACTION = "blackhole"
+CGNAT_OVER_ACTIONS: tuple[str, ...] = ("blackhole", "rst", "fin", "delay")
+DEFAULT_CGNAT_SHAPE_RATE_BPS = 131072
+DEFAULT_CGNAT_SHAPE_DELAY = "40ms"
+DEFAULT_CGNAT_SHAPE_JITTER = "10ms"
+DEFAULT_CGNAT_MAX_TUPLES = 16
+DEFAULT_CGNAT_COOLDOWN = "15s"
+DEFAULT_CGNAT_OVER_ACTION = "blackhole"
+DEFAULT_CGNAT_OVER_DELAY = "2s"
 
 TSPU_SIM_PORT = 18443
 TSPU_SIM_SO_MARK = 0x55
@@ -201,6 +215,8 @@ class TspuSimStatus:
     control_listen: str | None = None
     block_action: str | None = None
     reset_count: int | None = None
+    shaper: dict[str, Any] | None = None
+    cgnat: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -215,6 +231,10 @@ class TspuSimStatus:
             payload["block_action"] = self.block_action
         if self.reset_count is not None:
             payload["reset_count"] = self.reset_count
+        if self.shaper is not None:
+            payload["shaper"] = self.shaper
+        if self.cgnat is not None:
+            payload["cgnat"] = self.cgnat
         return payload
 
 
@@ -382,6 +402,18 @@ def normalize_block_action(block_action: str | None) -> str:
         allowed = ", ".join(BLOCK_ACTIONS)
         raise StandError(
             f"Неизвестное действие блокировки: {block_action!r}. Допустимые: {allowed}"
+        )
+    return normalized
+
+
+def normalize_cgnat_over_action(over_action: str | None) -> str:
+    if over_action is None:
+        return DEFAULT_CGNAT_OVER_ACTION
+    normalized = over_action.strip().lower()
+    if normalized not in CGNAT_OVER_ACTIONS:
+        allowed = ", ".join(CGNAT_OVER_ACTIONS)
+        raise StandError(
+            f"Неизвестное действие при переполнении CGNAT: {over_action!r}. Допустимые: {allowed}"
         )
     return normalized
 
@@ -599,6 +631,103 @@ def rate_limit_args(options: RateLimitOptions | None = None) -> list[str]:
     return (options or RateLimitOptions()).to_args()
 
 
+@dataclass(frozen=True)
+class CgnatCapOptions:
+    """Параметры Go-шейпера и лимита 4-tuple для профиля `cgnat-cap`."""
+
+    shape_rate_bps: int | None = None
+    shape_delay: float | int | str | None = None
+    shape_jitter: float | int | str | None = None
+    cgnat_max_tuples: int | None = None
+    cgnat_cooldown: float | int | str | None = None
+    cgnat_over_action: str | None = None
+    cgnat_over_delay: float | int | str | None = None
+
+    def to_args(self) -> list[str]:
+        resolved = normalize_cgnat_cap_options(self, apply_defaults=True)
+        return [
+            "--shape-rate-bps",
+            str(resolved.shape_rate_bps),
+            "--shape-delay",
+            str(resolved.shape_delay),
+            "--shape-jitter",
+            str(resolved.shape_jitter),
+            "--cgnat-max-tuples",
+            str(resolved.cgnat_max_tuples),
+            "--cgnat-cooldown",
+            str(resolved.cgnat_cooldown),
+            "--cgnat-over-action",
+            str(resolved.cgnat_over_action),
+            "--cgnat-over-delay",
+            str(resolved.cgnat_over_delay),
+        ]
+
+
+def normalize_cgnat_cap_options(
+    options: CgnatCapOptions | None = None,
+    *,
+    apply_defaults: bool = False,
+) -> CgnatCapOptions:
+    """Проверяет параметры `cgnat-cap` и при `apply_defaults=True` подставляет дефолты стенда."""
+    raw = options or CgnatCapOptions()
+    shape_rate_bps = _validate_rate_cap(raw.shape_rate_bps, flag="--shape-rate-bps")
+    shape_delay = _format_rate_duration(raw.shape_delay, flag="--shape-delay")
+    shape_jitter = _format_rate_duration(raw.shape_jitter, flag="--shape-jitter")
+    cgnat_max_tuples = _validate_rate_cap(raw.cgnat_max_tuples, flag="--cgnat-max-tuples")
+    cgnat_cooldown = _format_rate_duration(raw.cgnat_cooldown, flag="--cgnat-cooldown")
+    cgnat_over_action = (
+        normalize_cgnat_over_action(raw.cgnat_over_action)
+        if raw.cgnat_over_action is not None
+        else None
+    )
+    cgnat_over_delay = _format_rate_duration(raw.cgnat_over_delay, flag="--cgnat-over-delay")
+
+    if apply_defaults:
+        if shape_rate_bps is None:
+            shape_rate_bps = DEFAULT_CGNAT_SHAPE_RATE_BPS
+        if shape_delay is None:
+            shape_delay = DEFAULT_CGNAT_SHAPE_DELAY
+        if shape_jitter is None:
+            shape_jitter = DEFAULT_CGNAT_SHAPE_JITTER
+        if cgnat_max_tuples is None:
+            cgnat_max_tuples = DEFAULT_CGNAT_MAX_TUPLES
+        if cgnat_cooldown is None:
+            cgnat_cooldown = DEFAULT_CGNAT_COOLDOWN
+        if cgnat_over_action is None:
+            cgnat_over_action = DEFAULT_CGNAT_OVER_ACTION
+        if cgnat_over_delay is None:
+            cgnat_over_delay = DEFAULT_CGNAT_OVER_DELAY
+
+    effective_max_tuples = (
+        DEFAULT_CGNAT_MAX_TUPLES if cgnat_max_tuples is None else cgnat_max_tuples
+    )
+    effective_over_action = (
+        DEFAULT_CGNAT_OVER_ACTION if cgnat_over_action is None else cgnat_over_action
+    )
+    effective_over_delay = (
+        DEFAULT_CGNAT_OVER_DELAY if cgnat_over_delay is None else str(cgnat_over_delay)
+    )
+    if (
+        effective_max_tuples > 0
+        and effective_over_action == "delay"
+        and _parse_rate_duration_seconds(effective_over_delay) <= 0
+    ):
+        raise StandError(
+            "--cgnat-over-delay должен быть > 0 при --cgnat-over-action=delay "
+            f"(получено {effective_over_delay})"
+        )
+
+    return CgnatCapOptions(
+        shape_rate_bps=shape_rate_bps,
+        shape_delay=shape_delay,
+        shape_jitter=shape_jitter,
+        cgnat_max_tuples=cgnat_max_tuples,
+        cgnat_cooldown=cgnat_cooldown,
+        cgnat_over_action=cgnat_over_action,
+        cgnat_over_delay=cgnat_over_delay,
+    )
+
+
 def map_android_arch_to_goarch(raw: str | None) -> str | None:
     """Преобразует вывод `uname -m` или `ro.product.cpu.abi` в `GOARCH`."""
     token = (raw or "").strip().lower()
@@ -688,6 +817,7 @@ def build_tspu_sim_args(
     icmp_nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
     icmp_mute_chain: str = ICMP_MUTE_CHAIN,
     block_action: str | None = None,
+    cgnat_cap: CgnatCapOptions | None = None,
 ) -> list[str]:
     """Собирает CLI-аргументы запуска `tspu-sim` на Android-эмуляторе."""
     normalized_policy = normalize_sni_policy(sni_policy)
@@ -724,6 +854,8 @@ def build_tspu_sim_args(
     ]
     if normalized_block_action is not None:
         args.extend(["--block-action", normalized_block_action])
+    if cgnat_cap is not None:
+        args.extend(cgnat_cap.to_args())
     return args
 
 
@@ -751,6 +883,13 @@ _TSPU_SIM_VALUE_FLAGS: frozenset[str] = frozenset(
         "icmp-mute-drop-rate",
         "icmp-nflog-group",
         "icmp-mute-chain",
+        "shape-rate-bps",
+        "shape-delay",
+        "shape-jitter",
+        "cgnat-max-tuples",
+        "cgnat-cooldown",
+        "cgnat-over-action",
+        "cgnat-over-delay",
     }
 )
 
@@ -877,9 +1016,107 @@ def _marker_chain_for_profile(profile: str, *, fallback: bool = False) -> str | 
         return HALF_BS_MARKER_CHAIN
     if profile == "yota-rst" and fallback:
         return YOTA_RST_MARKER_CHAIN
+    if profile == "cgnat-cap":
+        return CGNAT_CAP_MARKER_CHAIN
     return None
 
 
+def _parse_go_duration_seconds_optional(raw: str) -> float | None:
+    text = raw.strip().lower()
+    if not text:
+        return None
+    if text == "0":
+        return 0.0
+    if _RATE_DURATION_RE.fullmatch(text):
+        return float(_parse_rate_duration_seconds(text))
+    return None
+
+
+def parse_tspu_sim_cgnat_cap(
+    cmdline: bytes | Sequence[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Извлекает конфигурацию шейпера и CGNAT-лимита из аргументов `tspu-sim`."""
+    shaper_seen = False
+    rate_bps = 0
+    delay_sec = 0.0
+    jitter_sec = 0.0
+
+    cgnat_seen = False
+    max_tuples = 0
+    cooldown_sec = 0.0
+    over_action = DEFAULT_CGNAT_OVER_ACTION
+    over_delay_sec = float(_parse_rate_duration_seconds(DEFAULT_CGNAT_OVER_DELAY))
+
+    for flag_name, value in _iter_tspu_sim_flags(cmdline):
+        if flag_name == "shape-rate-bps":
+            try:
+                parsed = int(value.strip())
+            except ValueError:
+                continue
+            if parsed >= 0:
+                rate_bps = parsed
+                shaper_seen = True
+        elif flag_name == "shape-delay":
+            parsed_sec = _parse_go_duration_seconds_optional(value)
+            if parsed_sec is not None:
+                delay_sec = parsed_sec
+                shaper_seen = True
+        elif flag_name == "shape-jitter":
+            parsed_sec = _parse_go_duration_seconds_optional(value)
+            if parsed_sec is not None:
+                jitter_sec = parsed_sec
+                shaper_seen = True
+        elif flag_name == "cgnat-max-tuples":
+            try:
+                parsed = int(value.strip())
+            except ValueError:
+                continue
+            if parsed >= 0:
+                max_tuples = parsed
+                cgnat_seen = True
+        elif flag_name == "cgnat-cooldown":
+            parsed_sec = _parse_go_duration_seconds_optional(value)
+            if parsed_sec is not None:
+                cooldown_sec = parsed_sec
+                cgnat_seen = True
+        elif flag_name == "cgnat-over-action":
+            candidate = value.strip().lower()
+            if candidate in CGNAT_OVER_ACTIONS:
+                over_action = candidate
+                cgnat_seen = True
+        elif flag_name == "cgnat-over-delay":
+            parsed_sec = _parse_go_duration_seconds_optional(value)
+            if parsed_sec is not None:
+                over_delay_sec = parsed_sec
+                cgnat_seen = True
+
+    shaper_info = (
+        {
+            "enabled": rate_bps > 0 or delay_sec > 0 or jitter_sec > 0,
+            "config": {
+                "rate_bps": rate_bps,
+                "delay_sec": delay_sec,
+                "jitter_sec": jitter_sec,
+            },
+        }
+        if shaper_seen
+        else None
+    )
+    cgnat_info = (
+        {
+            "enabled": max_tuples > 0,
+            "max_tuples": max_tuples,
+            "config": {
+                "max_tuples": max_tuples,
+                "cooldown_sec": cooldown_sec,
+                "over_action": over_action,
+                "over_delay_sec": over_delay_sec,
+            },
+        }
+        if cgnat_seen
+        else None
+    )
+    return shaper_info, cgnat_info
 def build_profile_rules(
     profile: str,
     allow_ips: Iterable[str] | None = None,
@@ -1401,6 +1638,7 @@ def detect_profile(
     ]
     is_half_bs = any(_jump(tokens) == HALF_BS_MARKER_CHAIN for tokens in rules)
     is_yota_rst_marker = any(_jump(tokens) == YOTA_RST_MARKER_CHAIN for tokens in rules)
+    is_cgnat_cap = any(_jump(tokens) == CGNAT_CAP_MARKER_CHAIN for tokens in rules)
 
     if (
         reject_indices
@@ -1411,6 +1649,7 @@ def detect_profile(
         and not icmp_drop
         and not is_half_bs
         and not is_yota_rst_marker
+        and not is_cgnat_cap
     ):
         if nat_rules or in_rules:
             return "custom"
@@ -1427,6 +1666,7 @@ def detect_profile(
         and not icmp_drop
         and not is_half_bs
         and not is_yota_rst_marker
+        and not is_cgnat_cap
     ):
         if nat_rules:
             return "custom"
@@ -1447,6 +1687,7 @@ def detect_profile(
         and not tcp_reject_indices
         and not is_half_bs
         and not is_yota_rst_marker
+        and not is_cgnat_cap
     ):
         if nat_rules or not in_rules:
             return "custom"
@@ -1462,7 +1703,7 @@ def detect_profile(
         and not reject_indices
         and not tcp_reject_indices
     ):
-        if is_half_bs and is_yota_rst_marker:
+        if sum((is_half_bs, is_yota_rst_marker, is_cgnat_cap)) > 1:
             return "custom"
         if nat_rules is not None and not _has_soft_nat_rules(
             nat_rules,
@@ -1480,8 +1721,10 @@ def detect_profile(
                 return "yota-rst"
             return "custom"
         if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
+            if is_cgnat_cap:
+                return "cgnat-cap"
             return "half-bs" if is_half_bs else "soft"
-        if normalized_action == "rst" and not is_half_bs:
+        if normalized_action == "rst" and not is_half_bs and not is_cgnat_cap:
             return "tls-reset"
         return "custom"
     return "custom"
@@ -1887,6 +2130,7 @@ class NetEmulationClient:
         allow_sni: Sequence[str],
         rate_limit: RateLimitOptions | None = None,
         block_action: str | None = None,
+        cgnat_cap: CgnatCapOptions | None = None,
     ) -> int:
         self._stop_tspu_sim()
         cmd = build_tspu_sim_args(
@@ -1900,6 +2144,7 @@ class NetEmulationClient:
             control_port=self.tspu_sim_control_port,
             icmp_nflog_group=self.tspu_sim_icmp_nflog_group,
             block_action=block_action,
+            cgnat_cap=cgnat_cap,
         )
         launch_script = (
             f"nohup {shlex.join(cmd)} </dev/null >{shlex.quote(TSPU_SIM_REMOTE_LOG)} 2>&1 & "
@@ -2411,6 +2656,7 @@ class NetEmulationClient:
             )
             control_listen = parse_tspu_sim_control_listen(cmdline.stdout)
             block_action = parse_tspu_sim_block_action(cmdline.stdout)
+            shaper_info, cgnat_info = parse_tspu_sim_cgnat_cap(cmdline.stdout)
             return TspuSimStatus(
                 running=True,
                 pid=pid,
@@ -2419,6 +2665,8 @@ class NetEmulationClient:
                 allow_sni=allow_sni,
                 control_listen=control_listen,
                 block_action=block_action,
+                shaper=shaper_info,
+                cgnat=cgnat_info,
             )
         return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
 
@@ -2492,14 +2740,32 @@ class NetEmulationClient:
                 if isinstance(raw_reset_count, int) and not isinstance(raw_reset_count, bool)
                 else tspu_sim.reset_count
             )
+            raw_shaper = rate_limits.get("shaper")
+            resolved_shaper = (
+                raw_shaper
+                if isinstance(raw_shaper, dict)
+                and (bool(raw_shaper.get("enabled")) or tspu_sim.shaper is not None)
+                else tspu_sim.shaper
+            )
+            raw_cgnat = rate_limits.get("cgnat")
+            resolved_cgnat = (
+                raw_cgnat
+                if isinstance(raw_cgnat, dict)
+                and (bool(raw_cgnat.get("enabled")) or tspu_sim.cgnat is not None)
+                else tspu_sim.cgnat
+            )
             if (
                 resolved_block_action != tspu_sim.block_action
                 or resolved_reset_count != tspu_sim.reset_count
+                or resolved_shaper != tspu_sim.shaper
+                or resolved_cgnat != tspu_sim.cgnat
             ):
                 tspu_sim = replace(
                     tspu_sim,
                     block_action=resolved_block_action,
                     reset_count=resolved_reset_count,
+                    shaper=resolved_shaper,
+                    cgnat=resolved_cgnat,
                 )
 
         profile = detect_profile(
@@ -2511,6 +2777,13 @@ class NetEmulationClient:
             expected_so_mark=self.tspu_sim_so_mark,
             block_action=tspu_sim.block_action if tspu_sim.running else None,
         )
+        if profile == "cgnat-cap" and tspu_sim.running and isinstance(rate_limits, dict):
+            raw_shaper = rate_limits.get("shaper")
+            raw_cgnat = rate_limits.get("cgnat")
+            fallback_shaper = raw_shaper if isinstance(raw_shaper, dict) and tspu_sim.shaper is None else tspu_sim.shaper
+            fallback_cgnat = raw_cgnat if isinstance(raw_cgnat, dict) and tspu_sim.cgnat is None else tspu_sim.cgnat
+            if fallback_shaper != tspu_sim.shaper or fallback_cgnat != tspu_sim.cgnat:
+                tspu_sim = replace(tspu_sim, shaper=fallback_shaper, cgnat=fallback_cgnat)
         is_yota_rst_fallback = profile == "yota-rst" and any(
             _jump(_rule_tokens(line)) == YOTA_RST_MARKER_CHAIN for line in rules
         )
@@ -2645,6 +2918,7 @@ class NetEmulationClient:
         sni_policy: str = DEFAULT_SNI_POLICY,
         allow_sni: Iterable[str] | None = None,
         rate_limit: RateLimitOptions | None = None,
+        cgnat_cap: CgnatCapOptions | None = None,
     ) -> NetStatus:
         normalized = normalize_profile(profile)
         whitelist = normalize_allow_ips(allow_ips)
@@ -2652,6 +2926,15 @@ class NetEmulationClient:
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
         normalized_rate_options = normalize_rate_limit_options(rate_limit)
+        if normalized == "cgnat-cap":
+            cgnat_options: CgnatCapOptions | None = normalize_cgnat_cap_options(
+                cgnat_cap, apply_defaults=True
+            )
+        elif cgnat_cap is not None:
+            normalize_cgnat_cap_options(cgnat_cap, apply_defaults=False)
+            cgnat_options = None
+        else:
+            cgnat_options = None
 
         self._ensure_root()
         cell_interface: str | None = None
@@ -2681,6 +2964,7 @@ class NetEmulationClient:
                     allow_sni=normalized_allow_sni,
                     rate_limit=rate_options,
                     block_action=block_action,
+                    cgnat_cap=cgnat_options,
                 )
                 # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
                 nat_touched = True
