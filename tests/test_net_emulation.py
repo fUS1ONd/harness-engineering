@@ -17,7 +17,9 @@ from app_verify.android import CommandResult
 from app_verify.cli import run_cli
 from app_verify.core import StandError
 from app_verify.net_emulation import (
+    BLOCK_ACTIONS,
     CHAIN_NAME,
+    DEFAULT_BLOCK_ACTION,
     DEFAULT_CONTROL_IPS,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
@@ -26,6 +28,7 @@ from app_verify.net_emulation import (
     IN_STAGING_CHAIN,
     NAT_CHAIN_NAME,
     NAT_STAGING_CHAIN,
+    PROFILES,
     NetEmulationClient,
     RATE_LIMIT_PRESETS,
     STAGING_CHAIN,
@@ -48,10 +51,13 @@ from app_verify.net_emulation import (
     map_android_arch_to_goarch,
     normalize_allow_ips,
     normalize_allow_sni,
+    normalize_block_action,
+    normalize_profile,
     normalize_rate_limit_options,
     normalize_rate_limit_preset,
     normalize_sni_policy,
     parse_connectivity,
+    parse_tspu_sim_block_action,
     parse_tspu_sim_cmdline,
     parse_tspu_sim_control_listen,
     query_tspu_sim_status,
@@ -2983,8 +2989,262 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
 
         self.assertEqual(rc, 1)
         payload = json.loads(out)
-        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["ok"], False)
         self.assertIn("android", payload["error"])
+
+    def test_cli_tls_reset_profile_set_and_status_rendering(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(
+            fake,
+            ["net", "profile", "tls-reset", "--allow-ip", "1.2.3.4", "--json"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["profile"], "tls-reset")
+        self.assertEqual(payload["tspu_sim"]["block_action"], "rst")
+
+        fake_set = _FakeAdb()
+        rc_set, out_set, err_set = self._run(
+            fake_set,
+            ["net", "set", "tls-reset"],
+        )
+        self.assertEqual(rc_set, 0)
+        self.assertEqual(err_set, "")
+        self.assertIn("profile: tls-reset", out_set)
+        self.assertIn("block_action=rst", out_set)
+
+        fake_status = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=6060,
+            tspu_sim_cmdline=build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                block_action="rst",
+            ),
+            control_status={
+                "preset": "mts",
+                "block_action": "rst",
+                "reset_count": 4,
+                "tcp": {},
+                "icmp": {},
+            },
+        )
+        rc_st, out_st, err_st = self._run(fake_status, ["net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        self.assertIn("profile: tls-reset", out_st)
+        self.assertIn("block_action=rst", out_st)
+        self.assertIn("reset_count=4", out_st)
+
+
+class TlsResetProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_tls_reset_rules_and_block_action_args(self) -> None:
+        self.assertIn("tls-reset", PROFILES)
+        self.assertEqual(normalize_profile(" TLS-RESET "), "tls-reset")
+        self.assertEqual(DEFAULT_BLOCK_ACTION, "blackhole")
+        self.assertEqual(BLOCK_ACTIONS, ("blackhole", "rst", "fin"))
+        self.assertEqual(normalize_block_action(None), "blackhole")
+        self.assertEqual(normalize_block_action(" RST "), "rst")
+        self.assertEqual(normalize_block_action("fin"), "fin")
+        with self.assertRaises(StandError):
+            normalize_block_action("drop")
+
+        self.assertEqual(build_nat_rules("tls-reset"), build_nat_rules("soft"))
+        self.assertEqual(
+            build_profile_rules("tls-reset", ["1.2.3.4"]),
+            build_profile_rules("soft", ["1.2.3.4"]),
+        )
+        self.assertEqual(
+            build_input_rules("tls-reset", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+
+        argv = build_tspu_sim_args(
+            allow_ips=("77.88.55.242",),
+            cell_interface="rmnet_data0",
+            block_action="rst",
+        )
+        self.assertEqual(argv[argv.index("--block-action") + 1], "rst")
+        self.assertEqual(parse_tspu_sim_cmdline(argv), (TSPU_SIM_PORT, "ip-only", ()))
+        self.assertEqual(parse_tspu_sim_block_action(argv), "rst")
+        self.assertIsNone(
+            parse_tspu_sim_block_action([TSPU_SIM_REMOTE_BIN, "--listen", ":18443"])
+        )
+        self.assertEqual(
+            parse_tspu_sim_block_action(
+                [
+                    TSPU_SIM_REMOTE_BIN,
+                    "--block-action",
+                    "fin",
+                    "--block-action=rst",
+                ]
+            ),
+            "rst",
+        )
+
+    def test_detect_profile_and_status_distinguish_tls_reset_from_soft(self) -> None:
+        soft_rules = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_profile_rules("soft")]
+        soft_in = [f"-A {IN_CHAIN_NAME} {' '.join(r)}" for r in build_input_rules("soft")]
+        soft_nat = [f"-A {NAT_CHAIN_NAME} {' '.join(r)}" for r in build_nat_rules("soft")]
+
+        self.assertEqual(
+            detect_profile(soft_rules, soft_nat, in_rule_lines=soft_in),
+            "soft",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="blackhole",
+            ),
+            "soft",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="rst",
+            ),
+            "tls-reset",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="fin",
+            ),
+            "custom",
+        )
+
+        # Статус по --block-action rst в cmdline и control API с reset_count.
+        tls_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            block_action="rst",
+        )
+        fake_tls = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5151,
+            tspu_sim_cmdline=tls_cmdline,
+            control_status={
+                "preset": "mts",
+                "block_action": "rst",
+                "reset_count": 7,
+                "tcp": {},
+                "icmp": {},
+            },
+        )
+        fake_tls.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake_tls.input_rules.append(["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN])
+
+        st = self._client(fake_tls).status()
+        self.assertEqual(st.profile, "tls-reset")
+        self.assertEqual(st.tspu_sim.block_action, "rst")
+        self.assertEqual(st.tspu_sim.reset_count, 7)
+        payload = st.to_dict()
+        self.assertEqual(payload["tspu_sim"]["block_action"], "rst")
+        self.assertEqual(payload["tspu_sim"]["reset_count"], 7)
+
+        # Даже если control API отключён (--control-listen ""), tls-reset определяется по cmdline.
+        tls_no_ctrl_cmdline = [
+            TSPU_SIM_REMOTE_BIN,
+            "--listen",
+            f":{TSPU_SIM_PORT}",
+            "--control-listen",
+            "",
+            "--block-action",
+            "rst",
+        ]
+        fake_no_ctrl = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5252,
+            tspu_sim_cmdline=tls_no_ctrl_cmdline,
+        )
+        st_no_ctrl = self._client(fake_no_ctrl).status()
+        self.assertEqual(st_no_ctrl.profile, "tls-reset")
+        self.assertEqual(st_no_ctrl.tspu_sim.block_action, "rst")
+        self.assertIsNone(st_no_ctrl.tspu_sim.reset_count)
+        self.assertNotIn("reset_count", st_no_ctrl.to_dict()["tspu_sim"])
+
+    def test_apply_switch_and_cleanup_tls_reset_profile(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+
+        status = client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        self.assertEqual(status.profile, "tls-reset")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertEqual(status.tspu_sim.block_action, "rst")
+        self.assertEqual(len(fake.tspu_sim_launches), 1)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--block-action") + 1], "rst")
+        self.assertEqual(
+            fake.jumps_to_nat_chain(),
+            [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("tls-reset"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME], build_profile_rules("tls-reset", ["1.2.3.4"])
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("tls-reset", ["1.2.3.4"])
+        )
+
+        # Переключение tls-reset -> soft снимает --block-action rst.
+        soft_status = client.apply_profile("soft", allow_ips=["1.2.3.4"])
+        self.assertEqual(soft_status.profile, "soft")
+        self.assertIsNone(soft_status.tspu_sim.block_action)
+        self.assertNotIn("--block-action", fake.tspu_sim_launches[1])
+
+        # Повторный tls-reset -> сброс в off полностью чистит NAT, filter, input и останавливает tspu-sim.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertFalse(off_status.tspu_sim.running)
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.output_rules, [])
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [])
+
+        # Переключение tls-reset -> hard также снимает NAT/input и останавливает tspu-sim.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        hard_status = client.apply_profile("hard", allow_ips=["1.2.3.4"])
+        self.assertEqual(hard_status.profile, "hard")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [])
+
+        # Полный reset() из tls-reset также останавливает tspu-sim и чистит все таблицы.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
 
 
 if __name__ == "__main__":

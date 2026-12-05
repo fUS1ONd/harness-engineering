@@ -213,7 +213,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_net = sub.add_parser(
         "net",
-        help="Программная эмуляция БС (off/soft/hard/down) и управление Wi-Fi/сотовой на стенде",
+        help=(
+            "Программная эмуляция БС (off/soft/tls-reset/hard/down) "
+            "и управление Wi-Fi/сотовой на стенде"
+        ),
     )
     net_sub = p_net.add_subparsers(dest="net_command", required=True)
 
@@ -222,7 +225,11 @@ def _build_parser() -> argparse.ArgumentParser:
         aliases=["set"],
         help="Применить профиль БС к сотовому интерфейсу",
     )
-    p_net_profile.add_argument("profile", choices=PROFILES, help="Профиль: off, soft, hard или down")
+    p_net_profile.add_argument(
+        "profile",
+        choices=PROFILES,
+        help="Профиль: off, soft, tls-reset, hard или down",
+    )
     p_net_profile.add_argument(
         "--allow-ip",
         action="append",
@@ -237,7 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="sni_policy",
         metavar="POLICY",
         help=(
-            f"Политика белых IP в фазе soft ({'|'.join(SNI_POLICIES)}; "
+            f"Политика белых IP в фазах soft/tls-reset ({'|'.join(SNI_POLICIES)}; "
             f"по умолчанию: {DEFAULT_SNI_POLICY})"
         ),
     )
@@ -265,7 +272,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="rate_limit",
         metavar="PRESET",
         help=(
-            "Пресет оконных лимитов для профиля soft "
+            "Пресет оконных лимитов для профилей soft/tls-reset "
             f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
         ),
     )
@@ -760,10 +767,17 @@ def _render_net_status_text(status: NetStatus) -> str:
     sim = status.tspu_sim
     if sim.running:
         allow_sni_text = ",".join(sim.allow_sni) if sim.allow_sni else "-"
-        sim_line = (
-            f"running (pid={sim.pid}, port={sim.port}, "
-            f"sni_policy={sim.sni_policy or '-'}, allow_sni={allow_sni_text})"
-        )
+        sim_parts = [
+            f"pid={sim.pid}",
+            f"port={sim.port}",
+            f"sni_policy={sim.sni_policy or '-'}",
+            f"allow_sni={allow_sni_text}",
+        ]
+        if sim.block_action is not None:
+            sim_parts.append(f"block_action={sim.block_action}")
+        if sim.reset_count is not None:
+            sim_parts.append(f"reset_count={sim.reset_count}")
+        sim_line = f"running ({', '.join(sim_parts)})"
     else:
         sim_line = f"stopped (port={sim.port})"
 

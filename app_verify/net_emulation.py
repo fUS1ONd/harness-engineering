@@ -20,7 +20,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -49,10 +49,13 @@ DEFAULT_CONTROL_IPS: tuple[str, ...] = (
     "208.67.222.222",
 )
 
-PROFILES: tuple[str, ...] = ("off", "soft", "hard", "down")
+PROFILES: tuple[str, ...] = ("off", "soft", "tls-reset", "hard", "down")
+_TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset"})
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
 DEFAULT_SNI_POLICY = "ip-only"
+BLOCK_ACTIONS: tuple[str, ...] = ("blackhole", "rst", "fin")
+DEFAULT_BLOCK_ACTION = "blackhole"
 
 TSPU_SIM_PORT = 18443
 TSPU_SIM_SO_MARK = 0x55
@@ -173,9 +176,11 @@ class TspuSimStatus:
     sni_policy: str | None = None
     allow_sni: tuple[str, ...] = ()
     control_listen: str | None = None
+    block_action: str | None = None
+    reset_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "running": self.running,
             "pid": self.pid,
             "port": self.port,
@@ -183,6 +188,11 @@ class TspuSimStatus:
             "allow_sni": list(self.allow_sni),
             "control_listen": self.control_listen,
         }
+        if self.block_action is not None:
+            payload["block_action"] = self.block_action
+        if self.reset_count is not None:
+            payload["reset_count"] = self.reset_count
+        return payload
 
 
 @dataclass(frozen=True)
@@ -298,6 +308,18 @@ def normalize_sni_policy(sni_policy: str | None) -> str:
     if normalized not in SNI_POLICIES:
         allowed = ", ".join(SNI_POLICIES)
         raise StandError(f"Неизвестная политика SNI: {sni_policy!r}. Допустимые: {allowed}")
+    return normalized
+
+
+def normalize_block_action(block_action: str | None) -> str:
+    if block_action is None:
+        return DEFAULT_BLOCK_ACTION
+    normalized = block_action.strip().lower()
+    if normalized not in BLOCK_ACTIONS:
+        allowed = ", ".join(BLOCK_ACTIONS)
+        raise StandError(
+            f"Неизвестное действие блокировки: {block_action!r}. Допустимые: {allowed}"
+        )
     return normalized
 
 
@@ -579,7 +601,7 @@ def build_nat_rules(
 ) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL_NAT` в таблице `nat` (без `-A RUMAP_WL_NAT`)."""
     normalized = normalize_profile(profile)
-    if normalized != "soft":
+    if normalized not in _TSPU_SIM_PROFILES:
         return []
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
     rules.append(["-m", "mark", "--mark", f"0x{so_mark:x}", "-j", "RETURN"])
@@ -601,16 +623,20 @@ def build_tspu_sim_args(
     control_port: int = TSPU_SIM_CONTROL_PORT,
     icmp_nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
     icmp_mute_chain: str = ICMP_MUTE_CHAIN,
+    block_action: str | None = None,
 ) -> list[str]:
     """Собирает CLI-аргументы запуска `tspu-sim` на Android-эмуляторе."""
     normalized_policy = normalize_sni_policy(sni_policy)
     normalized_sni = normalize_allow_sni(allow_sni)
+    normalized_block_action = (
+        normalize_block_action(block_action) if block_action is not None else None
+    )
     _validate_port(port, flag="--listen")
     _validate_port(control_port, flag="Порт контрольного интерфейса tspu-sim")
     _validate_nflog_group(icmp_nflog_group, flag="NFLOG-группа ICMP tspu-sim")
     if not _CHAIN_NAME_RE.match(icmp_mute_chain):
         raise StandError(f"Некорректное имя цепочки ICMP-немоты: {icmp_mute_chain!r}")
-    return [
+    args = [
         remote_bin,
         "--listen",
         f":{port}",
@@ -632,6 +658,9 @@ def build_tspu_sim_args(
         icmp_mute_chain,
         *rate_limit_args(rate_limit),
     ]
+    if normalized_block_action is not None:
+        args.extend(["--block-action", normalized_block_action])
+    return args
 
 
 _TSPU_SIM_VALUE_FLAGS: frozenset[str] = frozenset(
@@ -640,6 +669,7 @@ _TSPU_SIM_VALUE_FLAGS: frozenset[str] = frozenset(
         "sni-policy",
         "allow-sni",
         "allow-ips",
+        "block-action",
         "so-mark",
         "iface",
         "blackhole-timeout",
@@ -767,6 +797,17 @@ def parse_tspu_sim_control_listen(
     return listen
 
 
+def parse_tspu_sim_block_action(cmdline: bytes | Sequence[str]) -> str | None:
+    """Извлекает `--block-action` из аргументов процесса `tspu-sim`, если флаг задан."""
+    block_action: str | None = None
+    for flag_name, value in _iter_tspu_sim_flags(cmdline):
+        if flag_name == "block-action":
+            candidate = value.strip().lower()
+            if candidate:
+                block_action = candidate
+    return block_action
+
+
 def build_profile_rules(
     profile: str,
     allow_ips: Iterable[str] | None = None,
@@ -783,7 +824,7 @@ def build_profile_rules(
     whitelist = allowed_ips(allow_ips)
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
 
-    if normalized == "soft":
+    if normalized in _TSPU_SIM_PROFILES:
         for ip in whitelist:
             rules.append(["-d", ip, "-j", "RETURN"])
         rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
@@ -820,7 +861,7 @@ def build_input_rules(
 ) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL_IN` в `filter`/`INPUT` (без `-A RUMAP_WL_IN`)."""
     normalized = normalize_profile(profile)
-    if normalized != "soft":
+    if normalized not in _TSPU_SIM_PROFILES:
         return []
 
     whitelist = allowed_ips(allow_ips)
@@ -1051,6 +1092,7 @@ def detect_profile(
     in_rule_lines: Sequence[str] | None = None,
     expected_port: int = TSPU_SIM_PORT,
     expected_so_mark: int = TSPU_SIM_SO_MARK,
+    block_action: str | None = None,
 ) -> str:
     """Определяет профиль по фактическим правилам `RUMAP_WL`, `RUMAP_WL_IN` и `RUMAP_WL_NAT`."""
     rules = [
@@ -1111,7 +1153,12 @@ def detect_profile(
             in_rules, extract_allowed_ips(rule_lines)
         ):
             return "custom"
-        return "soft"
+        normalized_action = (block_action or "").strip().lower()
+        if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
+            return "soft"
+        if normalized_action == "rst":
+            return "tls-reset"
+        return "custom"
     return "custom"
 
 
@@ -1510,6 +1557,7 @@ class NetEmulationClient:
         sni_policy: str,
         allow_sni: Sequence[str],
         rate_limit: RateLimitOptions | None = None,
+        block_action: str | None = None,
     ) -> int:
         self._stop_tspu_sim()
         cmd = build_tspu_sim_args(
@@ -1522,6 +1570,7 @@ class NetEmulationClient:
             rate_limit=rate_limit,
             control_port=self.tspu_sim_control_port,
             icmp_nflog_group=self.tspu_sim_icmp_nflog_group,
+            block_action=block_action,
         )
         launch_script = (
             f"nohup {shlex.join(cmd)} </dev/null >{shlex.quote(TSPU_SIM_REMOTE_LOG)} 2>&1 & "
@@ -1891,6 +1940,7 @@ class NetEmulationClient:
                 cmdline.stdout, default_port=self.tspu_sim_port
             )
             control_listen = parse_tspu_sim_control_listen(cmdline.stdout)
+            block_action = parse_tspu_sim_block_action(cmdline.stdout)
             return TspuSimStatus(
                 running=True,
                 pid=pid,
@@ -1898,6 +1948,7 @@ class NetEmulationClient:
                 sni_policy=sni_policy,
                 allow_sni=allow_sni,
                 control_listen=control_listen,
+                block_action=block_action,
             )
         return TspuSimStatus(running=False, pid=None, port=self.tspu_sim_port)
 
@@ -1955,6 +2006,28 @@ class NetEmulationClient:
         rate_limits = (
             self.query_rate_limits(tspu_sim.control_listen) if tspu_sim.running else None
         )
+        if tspu_sim.running and isinstance(rate_limits, dict):
+            raw_block_action = rate_limits.get("block_action")
+            resolved_block_action = (
+                raw_block_action.strip().lower()
+                if isinstance(raw_block_action, str) and raw_block_action.strip()
+                else tspu_sim.block_action
+            )
+            raw_reset_count = rate_limits.get("reset_count")
+            resolved_reset_count = (
+                raw_reset_count
+                if isinstance(raw_reset_count, int) and not isinstance(raw_reset_count, bool)
+                else tspu_sim.reset_count
+            )
+            if (
+                resolved_block_action != tspu_sim.block_action
+                or resolved_reset_count != tspu_sim.reset_count
+            ):
+                tspu_sim = replace(
+                    tspu_sim,
+                    block_action=resolved_block_action,
+                    reset_count=resolved_reset_count,
+                )
 
         profile = detect_profile(
             rules,
@@ -1962,8 +2035,9 @@ class NetEmulationClient:
             in_rule_lines=in_rules,
             expected_port=self.tspu_sim_port,
             expected_so_mark=self.tspu_sim_so_mark,
+            block_action=tspu_sim.block_action if tspu_sim.running else None,
         )
-        if profile != "soft":
+        if profile not in _TSPU_SIM_PROFILES:
             mute_chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
             mute_jumps = in_jumps[ICMP_MUTE_CHAIN] + jumps[ICMP_MUTE_CHAIN]
         else:
@@ -2005,7 +2079,7 @@ class NetEmulationClient:
             )
             if not has_filter_jump:
                 profile = "custom"
-            elif profile == "soft":
+            elif profile in _TSPU_SIM_PROFILES:
                 has_in_jump = cell_if is not None and any(
                     _jump_matches(
                         rule, cell_interface=cell_if, target=IN_CHAIN_NAME, hook="INPUT"
@@ -2059,7 +2133,8 @@ class NetEmulationClient:
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
         normalized_rate_options = normalize_rate_limit_options(rate_limit)
-        rate_options = normalized_rate_options if normalized == "soft" else None
+        rate_options = normalized_rate_options if normalized in _TSPU_SIM_PROFILES else None
+        block_action = "rst" if normalized == "tls-reset" else None
 
         self._ensure_root()
         cell_interface: str | None = None
@@ -2068,7 +2143,7 @@ class NetEmulationClient:
 
         if normalized == "off":
             self._teardown_soft_state()
-        elif normalized == "soft":
+        elif normalized in _TSPU_SIM_PROFILES:
             assert cell_interface is not None
             goarch = self._detect_goarch()
             local_bin, local_sha256 = self._ensure_local_tspu_sim_binary(goarch)
@@ -2083,6 +2158,7 @@ class NetEmulationClient:
                     sni_policy=normalized_sni_policy,
                     allow_sni=normalized_allow_sni,
                     rate_limit=rate_options,
+                    block_action=block_action,
                 )
                 # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
                 nat_touched = True
@@ -2156,7 +2232,7 @@ class NetEmulationClient:
 
         self._apply_wifi(wifi_action)
         status = self._collect_status()
-        if normalized == "soft" and not status.tspu_sim.running:
+        if normalized in _TSPU_SIM_PROFILES and not status.tspu_sim.running:
             log_tail = self._read_tspu_sim_log()
             for cleanup in (self._teardown_soft_state,):
                 try:
@@ -2164,7 +2240,7 @@ class NetEmulationClient:
                 except Exception:
                     pass
             raise StandError(
-                "Процесс tspu-sim аварийно завершился после применения профиля 'soft': "
+                f"Процесс tspu-sim аварийно завершился после применения профиля '{normalized}': "
                 f"{log_tail or 'нет вывода в логе'}"
             )
         if normalized == "off":
