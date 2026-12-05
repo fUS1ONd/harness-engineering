@@ -24,6 +24,7 @@ from app_verify.net_emulation import (
     DEFAULT_HALF_BS_PREFIXES,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
+    HALF_BS_MARKER_CHAIN,
     ICMP_MUTE_CHAIN,
     IN_CHAIN_NAME,
     IN_STAGING_CHAIN,
@@ -42,6 +43,7 @@ from app_verify.net_emulation import (
     TSPU_SIM_REMOTE_LOG,
     TSPU_SIM_REMOTE_PID,
     TSPU_SIM_SO_MARK,
+    YOTA_RST_MARKER_CHAIN,
     RateLimitOptions,
     TspuSimStatus,
     allowed_ips,
@@ -3749,6 +3751,37 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
             [f"unreachable {cidr} table 1004" for cidr in build_unreachable_cidrs(["1.2.3.4"])],
         )
 
+    def test_yota_rst_cli_text_and_json_both_modes(self) -> None:
+        fake_primary = _FakeAdb(xt_reject_supported=True)
+        rc, out, err = self._run(
+            fake_primary,
+            ["net", "profile", "yota-rst", "--allow-ip", "1.2.3.4", "--json"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload_primary = json.loads(out)
+        self.assertEqual(payload_primary["profile"], "yota-rst")
+        self.assertIsNone(payload_primary["fallback"])
+        self.assertFalse(payload_primary["tspu_sim"]["running"])
+
+        fake_fb = _FakeAdb(xt_reject_supported=False)
+        rc_fb, out_fb, err_fb = self._run(
+            fake_fb, ["net", "set", "yota-rst", "--allow-ip", "1.2.3.4"]
+        )
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual(err_fb, "")
+        self.assertIn("profile: yota-rst", out_fb)
+        self.assertIn("fallback: tspu-sim", out_fb)
+        self.assertIn("block_action=rst", out_fb)
+
+        rc_st, out_st, err_st = self._run(fake_fb, ["--json", "net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        payload_fb = json.loads(out_st)
+        self.assertEqual(payload_fb["profile"], "yota-rst")
+        self.assertEqual(payload_fb["fallback"], "tspu-sim")
+        self.assertEqual(payload_fb["tspu_sim"]["block_action"], "rst")
+
 
 class TlsResetProfileTests(_ClientTestMixin, unittest.TestCase):
     def test_tls_reset_rules_and_block_action_args(self) -> None:
@@ -4006,6 +4039,299 @@ class IcmpUnreachSafetyFixTests(unittest.TestCase):
         with self.assertRaises(StandError):
             client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4", "5.6.7.8"])
         self.assertEqual(fake.unreachable_routes, [])
+
+
+class YotaRstProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_yota_rst_rules_and_nat_order(self) -> None:
+        self.assertIn("yota-rst", PROFILES)
+        self.assertEqual(normalize_profile(" YOTA-RST "), "yota-rst")
+        self.assertEqual(YOTA_RST_MARKER_CHAIN, "RUMAP_WL_YOTA_RST")
+
+        self.assertEqual(build_nat_rules("yota-rst"), [])
+        self.assertEqual(build_nat_rules("yota-rst", fallback=True), build_nat_rules("soft"))
+
+        primary_rules = build_profile_rules("yota-rst", ["1.2.3.4"])
+        self.assertEqual(
+            primary_rules,
+            [
+                ["-d", "127.0.0.0/8", "-j", "RETURN"],
+                ["-d", "10.0.2.0/24", "-j", "RETURN"],
+                *[ ["-d", ip, "-j", "RETURN"] for ip in DEFAULT_WHITELISTED_IPS ],
+                ["-d", "1.2.3.4", "-j", "RETURN"],
+                ["-p", "udp", "--dport", "443", "-j", "DROP"],
+                ["-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"],
+            ],
+        )
+
+        fallback_rules = build_profile_rules("yota-rst", ["1.2.3.4"], fallback=True)
+        self.assertIn(["-j", YOTA_RST_MARKER_CHAIN], fallback_rules)
+        self.assertEqual(
+            fallback_rules,
+            [
+                ["-d", "127.0.0.0/8", "-j", "RETURN"],
+                ["-d", "10.0.2.0/24", "-j", "RETURN"],
+                *[ ["-d", ip, "-j", "RETURN"] for ip in DEFAULT_WHITELISTED_IPS ],
+                ["-d", "1.2.3.4", "-j", "RETURN"],
+                ["-p", "udp", "--dport", "443", "-j", "DROP"],
+                ["-j", YOTA_RST_MARKER_CHAIN],
+                [
+                    "-p",
+                    "icmp",
+                    "--icmp-type",
+                    "echo-request",
+                    "-j",
+                    "NFLOG",
+                    "--nflog-group",
+                    str(TSPU_SIM_ICMP_NFLOG_GROUP),
+                ],
+            ],
+        )
+
+        self.assertEqual(
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+
+    def test_detect_profile_yota_rst_primary_and_fallback(self) -> None:
+        real_yota_primary = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            "-A RUMAP_WL -p tcp -m tcp -j REJECT --reject-with tcp-reset",
+        ]
+        real_yota_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL_IN -s 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
+        ]
+        real_nat = _rule_lines(build_nat_rules("soft"), NAT_CHAIN_NAME)
+
+        self.assertEqual(detect_profile(real_yota_primary), "yota-rst")
+        self.assertEqual(
+            detect_profile(real_yota_primary, [], in_rule_lines=real_yota_in),
+            "yota-rst",
+        )
+        self.assertEqual(extract_allowed_ips(real_yota_primary), ("77.88.55.242", "1.2.3.4"))
+        # Если в primary-пути одновременно висит NAT REDIRECT -> custom (нарушен порядок L4 SYN->RST).
+        self.assertEqual(
+            detect_profile(real_yota_primary, real_nat, in_rule_lines=real_yota_in),
+            "custom",
+        )
+        # Если отсутствует INPUT-цепочка или safety-правила или udp DROP -> custom.
+        self.assertEqual(detect_profile(real_yota_primary, [], in_rule_lines=[]), "custom")
+        self.assertEqual(
+            detect_profile(
+                [line for line in real_yota_primary if "127.0.0.0/8" not in line],
+                [],
+                in_rule_lines=real_yota_in,
+            ),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile(
+                [line for line in real_yota_primary if "--dport 443" not in line],
+                [],
+                in_rule_lines=real_yota_in,
+            ),
+            "custom",
+        )
+
+        # Fallback-режим yota-rst (через tspu-sim --block-action rst + RUMAP_WL_YOTA_RST)
+        # однозначно отличается от tls-reset, soft и half-bs.
+        real_yota_fallback = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            f"-A RUMAP_WL -j {YOTA_RST_MARKER_CHAIN}",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
+        ]
+        self.assertEqual(
+            detect_profile(
+                real_yota_fallback,
+                real_nat,
+                in_rule_lines=real_yota_in,
+                block_action="rst",
+            ),
+            "yota-rst",
+        )
+        self.assertEqual(
+            detect_profile(real_yota_fallback, real_nat, in_rule_lines=real_yota_in),
+            "yota-rst",
+        )
+        self.assertEqual(
+            detect_profile(
+                real_yota_fallback,
+                real_nat,
+                in_rule_lines=real_yota_in,
+                block_action="blackhole",
+            ),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile(real_yota_fallback, [], in_rule_lines=real_yota_in, block_action="rst"),
+            "custom",
+        )
+
+        # tls-reset без маркерной цепочки не путается с yota-rst.
+        real_tls_reset = _rule_lines(build_profile_rules("tls-reset", ["1.2.3.4"]), CHAIN_NAME)
+        real_tls_in = _rule_lines(build_input_rules("tls-reset", ["1.2.3.4"]), IN_CHAIN_NAME)
+        self.assertEqual(
+            detect_profile(real_tls_reset, real_nat, in_rule_lines=real_tls_in, block_action="rst"),
+            "tls-reset",
+        )
+
+    def test_yota_rst_uses_xt_reject_before_redirect_when_supported(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=True,
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[
+                ["-i", "rmnet_data0", "-j", IN_CHAIN_NAME],
+                ["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN],
+            ],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5151,
+            tspu_sim_cmdline=build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                block_action="rst",
+            ),
+        )
+        fake.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake.chains[HALF_BS_MARKER_CHAIN] = []
+        client = self._client(fake)
+
+        status = client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "yota-rst")
+        self.assertIsNone(status.fallback)
+        self.assertFalse(status.tspu_sim.running)
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(fake.jumps_to_chain(), [["-o", "rmnet_data0", "-j", CHAIN_NAME]])
+        self.assertEqual(fake.jumps_to_in_chain(), [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+        self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(HALF_BS_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(ICMP_MUTE_CHAIN, fake.chains)
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertIn(
+            ["-w", "5", "-A", PROBE_CHAIN, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"],
+            fake.iptables_calls,
+        )
+        self.assertTrue(fake.effective_history)
+        self.assertTrue(all(snapshot for snapshot in fake.effective_history))
+
+        # Наличие NAT или ICMP_MUTE_CHAIN при primary yota-rst делает статус custom.
+        fake.nat_chains[NAT_CHAIN_NAME] = build_nat_rules("soft")
+        self.assertEqual(client.status().profile, "custom")
+
+    def test_yota_rst_falls_back_to_tspu_sim_rst_when_xt_reject_missing(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=False)
+        client = self._client(fake)
+
+        status = client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "yota-rst")
+        self.assertEqual(status.fallback, "tspu-sim")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertEqual(status.tspu_sim.block_action, "rst")
+        self.assertEqual(len(fake.tspu_sim_launches), 1)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--block-action") + 1], "rst")
+        self.assertIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("yota-rst", ["1.2.3.4"], fallback=True),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("yota-rst", fallback=True))
+        self.assertEqual(
+            fake.jumps_to_nat_chain(),
+            [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+
+        # Динамическая ICMP-немота в fallback-режиме допустима на INPUT и не ломает статус yota-rst.
+        fake.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake.input_rules.append(["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN])
+        st_with_mute = client.status()
+        self.assertEqual(st_with_mute.profile, "yota-rst")
+        self.assertEqual(st_with_mute.fallback, "tspu-sim")
+
+        # Несовпадение порта tspu-sim или отсутствие NAT-прыжка -> custom.
+        fake.nat_output_rules.clear()
+        self.assertEqual(client.status().profile, "custom")
+
+    def test_yota_rst_switch_cleanup_and_rollback(self) -> None:
+        for xt_supported in (True, False):
+            for target in ("off", "soft", "tls-reset", "hard"):
+                with self.subTest(xt_supported=xt_supported, target=target):
+                    fake = _FakeAdb(xt_reject_supported=xt_supported)
+                    client = self._client(fake)
+                    client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+                    next_status = client.apply_profile(target, allow_ips=["1.2.3.4"])
+                    self.assertEqual(next_status.profile, target)
+                    self.assertIsNone(next_status.fallback)
+                    self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+                    if target == "off":
+                        self.assertFalse(fake.tspu_sim_running)
+                        self.assertNotIn(CHAIN_NAME, fake.chains)
+                        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+                        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+                        self.assertEqual(fake.output_rules, [])
+                        self.assertEqual(fake.input_rules, [])
+                        self.assertEqual(fake.nat_output_rules, [])
+
+            with self.subTest(case="reset", xt_supported=xt_supported):
+                fake = _FakeAdb(xt_reject_supported=xt_supported)
+                client = self._client(fake)
+                client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+                reset_status = client.reset()
+                self.assertEqual(reset_status.profile, "off")
+                self.assertIsNone(reset_status.fallback)
+                self.assertFalse(fake.tspu_sim_running)
+                self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+                self.assertNotIn(CHAIN_NAME, fake.chains)
+                self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+                self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+
+        # При падении в fallback-режиме (например, не прошёл _replace_input_chain) всё откатывается.
+        fake_fail = _FakeAdb(xt_reject_supported=False)
+        client_fail = self._client(fake_fail)
+        with mock.patch.object(
+            client_fail, "_replace_input_chain", side_effect=StandError("input failed")
+        ):
+            with self.assertRaisesRegex(StandError, "input failed"):
+                client_fail.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+        self.assertFalse(fake_fail.tspu_sim_running)
+        self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake_fail.chains)
+        self.assertNotIn(CHAIN_NAME, fake_fail.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake_fail.nat_chains)
 
 
 if __name__ == "__main__":

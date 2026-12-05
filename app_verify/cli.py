@@ -241,7 +241,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="sni_policy",
         metavar="POLICY",
         help=(
-            f"Политика белых IP в фазах soft/tls-reset/half-bs ({'|'.join(SNI_POLICIES)}; "
+            f"Политика белых IP в фазах soft/yota-rst(fallback)/tls-reset/half-bs ({'|'.join(SNI_POLICIES)}; "
             f"по умолчанию: {DEFAULT_SNI_POLICY})"
         ),
     )
@@ -269,7 +269,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="rate_limit",
         metavar="PRESET",
         help=(
-            "Пресет оконных лимитов для профилей soft/tls-reset/half-bs "
+            "Пресет оконных лимитов для профилей soft/yota-rst(fallback)/tls-reset/half-bs "
             f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
         ),
     )

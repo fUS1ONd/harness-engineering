@@ -57,9 +57,20 @@ DEFAULT_CONTROL_IPS: tuple[str, ...] = (
     "208.67.222.222",
 )
 
-PROFILES: tuple[str, ...] = ("off", "soft", "tls-reset", "half-bs", "hard", "down", "icmp-unreach")
+PROFILES: tuple[str, ...] = (
+    "off",
+    "soft",
+    "yota-rst",
+    "tls-reset",
+    "half-bs",
+    "hard",
+    "down",
+    "icmp-unreach",
+)
 _TSPU_SIM_PROFILES: frozenset[str] = frozenset({"soft", "tls-reset", "half-bs"})
 HALF_BS_MARKER_CHAIN = "RUMAP_WL_HALF_BS"
+YOTA_RST_MARKER_CHAIN = "RUMAP_WL_YOTA_RST"
+_MARKER_CHAINS: tuple[str, ...] = (HALF_BS_MARKER_CHAIN, YOTA_RST_MARKER_CHAIN)
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
 DEFAULT_SNI_POLICY = "ip-only"
@@ -157,6 +168,7 @@ _FORBIDDEN_PREFIXES = ("tun", "wlan")
 _ICMP_ECHO_REQUEST_TYPES = frozenset({"echo-request", "8", "8/0"})
 _ICMP_ECHO_REPLY_TYPES = frozenset({"echo-reply", "0", "0/0"})
 _ICMP_NET_UNREACHABLE_REASONS = frozenset({"icmp-net-unreachable", "net-unreach"})
+_TCP_RESET_REASONS = frozenset({"tcp-reset"})
 _NETWORK_BLOCK_RE = re.compile(r"NetworkAgentInfo\s*\{")
 _TRANSPORTS_RE = re.compile(r"Transports:\s*([^\n\]]*)", re.IGNORECASE)
 _INTERFACE_RE_LINE = re.compile(r"InterfaceName:\s*([^\s,}\]]+)")
@@ -649,10 +661,11 @@ def build_nat_rules(
     *,
     port: int = TSPU_SIM_PORT,
     so_mark: int = TSPU_SIM_SO_MARK,
+    fallback: bool = False,
 ) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL_NAT` в таблице `nat` (без `-A RUMAP_WL_NAT`)."""
     normalized = normalize_profile(profile)
-    if normalized not in _TSPU_SIM_PROFILES:
+    if normalized not in _TSPU_SIM_PROFILES and not (normalized == "yota-rst" and fallback):
         return []
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
     rules.append(["-m", "mark", "--mark", f"0x{so_mark:x}", "-j", "RETURN"])
@@ -859,11 +872,20 @@ def parse_tspu_sim_block_action(cmdline: bytes | Sequence[str]) -> str | None:
     return block_action
 
 
+def _marker_chain_for_profile(profile: str, *, fallback: bool = False) -> str | None:
+    if profile == "half-bs":
+        return HALF_BS_MARKER_CHAIN
+    if profile == "yota-rst" and fallback:
+        return YOTA_RST_MARKER_CHAIN
+    return None
+
+
 def build_profile_rules(
     profile: str,
     allow_ips: Iterable[str] | None = None,
     *,
     nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
+    fallback: bool = False,
 ) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL` в таблице `filter` (без `-A RUMAP_WL`)."""
     normalized = normalize_profile(profile)
@@ -875,12 +897,13 @@ def build_profile_rules(
     whitelist = allowed_ips(allow_ips, profile=normalized)
     rules: list[list[str]] = [list(rule) for rule in _SAFETY_RULES]
 
-    if normalized in _TSPU_SIM_PROFILES:
+    if normalized in _TSPU_SIM_PROFILES or (normalized == "yota-rst" and fallback):
         for ip in whitelist:
             rules.append(["-d", ip, "-j", "RETURN"])
         rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
-        if normalized == "half-bs":
-            rules.append(["-j", HALF_BS_MARKER_CHAIN])
+        marker_chain = _marker_chain_for_profile(normalized, fallback=fallback)
+        if marker_chain is not None:
+            rules.append(["-j", marker_chain])
         if nflog_group > 0:
             rules.append(
                 [
@@ -894,6 +917,13 @@ def build_profile_rules(
                     str(nflog_group),
                 ]
             )
+        return rules
+
+    if normalized == "yota-rst":
+        for ip in whitelist:
+            rules.append(["-d", ip, "-j", "RETURN"])
+        rules.append(["-p", "udp", "--dport", "443", "-j", "DROP"])
+        rules.append(["-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
         return rules
 
     if normalized == "icmp-unreach":
@@ -912,11 +942,11 @@ def build_input_rules(
 ) -> list[list[str]]:
     """Генерирует правила цепочки `RUMAP_WL_IN` в `filter`/`INPUT` (без `-A RUMAP_WL_IN`)."""
     normalized = normalize_profile(profile)
-    if normalized not in (*_TSPU_SIM_PROFILES, "hard", "down"):
+    if normalized not in (*_TSPU_SIM_PROFILES, "yota-rst", "hard", "down"):
         return []
 
     rules: list[list[str]] = [list(rule) for rule in _INPUT_SAFETY_RULES]
-    if normalized in (*_TSPU_SIM_PROFILES, "hard"):
+    if normalized in (*_TSPU_SIM_PROFILES, "yota-rst", "hard"):
         for ip in allowed_ips(allow_ips, profile=normalized):
             rules.append(["-s", ip, "-j", "RETURN"])
     # Фильтруем входящие echo-reply в INPUT, а не echo-request в OUTPUT:
@@ -1363,22 +1393,77 @@ def detect_profile(
         if _matches(tokens, jump="REJECT")
         and _option_value(tokens, "--reject-with") in _ICMP_NET_UNREACHABLE_REASONS
     ]
+    tcp_reject_indices = [
+        idx
+        for idx, tokens in enumerate(rules)
+        if _matches(tokens, proto="tcp", jump="REJECT")
+        and _option_value(tokens, "--reject-with") in _TCP_RESET_REASONS
+    ]
+    is_half_bs = any(_jump(tokens) == HALF_BS_MARKER_CHAIN for tokens in rules)
+    is_yota_rst_marker = any(_jump(tokens) == YOTA_RST_MARKER_CHAIN for tokens in rules)
 
-    if reject_indices and not tcp_drop and not tcp_return and not udp_drop and not icmp_drop:
+    if (
+        reject_indices
+        and not tcp_reject_indices
+        and not tcp_drop
+        and not tcp_return
+        and not udp_drop
+        and not icmp_drop
+        and not is_half_bs
+        and not is_yota_rst_marker
+    ):
         if nat_rules or in_rules:
             return "custom"
         if not _has_output_safety_rules_before(rules, reject_indices[0]):
             return "custom"
         return "icmp-unreach"
 
-    if tcp_drop and not icmp_drop and not tcp_return and not udp_drop and not reject_indices:
+    if (
+        tcp_reject_indices
+        and udp_drop
+        and not reject_indices
+        and not tcp_drop
+        and not tcp_return
+        and not icmp_drop
+        and not is_half_bs
+        and not is_yota_rst_marker
+    ):
+        if nat_rules:
+            return "custom"
+        if not _has_output_safety_rules_before(rules, tcp_reject_indices[0]):
+            return "custom"
+        if in_rules is not None and not _has_soft_input_rules(
+            in_rules, extract_allowed_ips(rule_lines)
+        ):
+            return "custom"
+        return "yota-rst"
+
+    if (
+        tcp_drop
+        and not icmp_drop
+        and not tcp_return
+        and not udp_drop
+        and not reject_indices
+        and not tcp_reject_indices
+        and not is_half_bs
+        and not is_yota_rst_marker
+    ):
         if nat_rules or not in_rules:
             return "custom"
         in_sources = _parse_input_allow_sources(in_rules)
         if in_sources is None:
             return "custom"
         return "hard" if in_sources else "down"
-    if udp_drop and not tcp_drop and not tcp_return and not icmp_drop and not reject_indices:
+    if (
+        udp_drop
+        and not tcp_drop
+        and not tcp_return
+        and not icmp_drop
+        and not reject_indices
+        and not tcp_reject_indices
+    ):
+        if is_half_bs and is_yota_rst_marker:
+            return "custom"
         if nat_rules is not None and not _has_soft_nat_rules(
             nat_rules,
             expected_port=expected_port,
@@ -1389,8 +1474,11 @@ def detect_profile(
             in_rules, extract_allowed_ips(rule_lines)
         ):
             return "custom"
-        is_half_bs = any(_jump(tokens) == HALF_BS_MARKER_CHAIN for tokens in rules)
         normalized_action = (block_action or "").strip().lower()
+        if is_yota_rst_marker:
+            if not normalized_action or normalized_action == "rst":
+                return "yota-rst"
+            return "custom"
         if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
             return "half-bs" if is_half_bs else "soft"
         if normalized_action == "rst" and not is_half_bs:
@@ -2006,14 +2094,22 @@ class NetEmulationClient:
             staging_chain=STAGING_CHAIN,
             table=None,
         )
-        self._cleanup_half_bs_marker_chain()
+        self._cleanup_marker_chains()
 
-    def _cleanup_half_bs_marker_chain(self) -> None:
-        self._iptables("-F", HALF_BS_MARKER_CHAIN, check=False)
-        self._iptables("-X", HALF_BS_MARKER_CHAIN, check=False)
+    def _cleanup_marker_chains(self, *, keep: str | None = None) -> None:
+        for chain in _MARKER_CHAINS:
+            if chain == keep:
+                continue
+            self._iptables("-F", chain, check=False)
+            self._iptables("-X", chain, check=False)
 
-    def _supports_icmp_net_unreachable(self) -> bool:
-        """Проверяет поддержку `xt_REJECT` (`--reject-with icmp-net-unreachable`) во временной цепочке."""
+    def _supports_xt_reject(
+        self,
+        *,
+        reject_with: str,
+        proto: str | None = None,
+    ) -> bool:
+        """Проверяет поддержку `xt_REJECT` с заданным `--reject-with` во временной цепочке."""
         self._iptables("-F", PROBE_CHAIN, check=False)
         self._iptables("-X", PROBE_CHAIN, check=False)
         created = self._iptables("-N", PROBE_CHAIN, check=False)
@@ -2027,15 +2123,11 @@ class NetEmulationClient:
                 f"Не удалось создать временную цепочку {PROBE_CHAIN} для проверки xt_REJECT: {details}"
             )
         try:
-            probe = self._iptables(
-                "-A",
-                PROBE_CHAIN,
-                "-j",
-                "REJECT",
-                "--reject-with",
-                "icmp-net-unreachable",
-                check=False,
-            )
+            probe_args = ["-A", PROBE_CHAIN]
+            if proto is not None:
+                probe_args.extend(["-p", proto])
+            probe_args.extend(["-j", "REJECT", "--reject-with", reject_with])
+            probe = self._iptables(*probe_args, check=False)
             if probe.returncode == 0:
                 return True
             if probe.returncode == 4:
@@ -2047,6 +2139,14 @@ class NetEmulationClient:
         finally:
             self._iptables("-F", PROBE_CHAIN, check=False)
             self._iptables("-X", PROBE_CHAIN, check=False)
+
+    def _supports_icmp_net_unreachable(self) -> bool:
+        """Проверяет поддержку `xt_REJECT` (`--reject-with icmp-net-unreachable`) во временной цепочке."""
+        return self._supports_xt_reject(reject_with="icmp-net-unreachable")
+
+    def _supports_tcp_reset(self) -> bool:
+        """Проверяет поддержку `xt_REJECT` (`-p tcp --reject-with tcp-reset`) во временной цепочке."""
+        return self._supports_xt_reject(reject_with="tcp-reset", proto="tcp")
 
     def _cleanup_input_chain(self) -> None:
         self._cleanup_table_chains(
@@ -2411,12 +2511,16 @@ class NetEmulationClient:
             expected_so_mark=self.tspu_sim_so_mark,
             block_action=tspu_sim.block_action if tspu_sim.running else None,
         )
-        if profile not in _TSPU_SIM_PROFILES:
+        is_yota_rst_fallback = profile == "yota-rst" and any(
+            _jump(_rule_tokens(line)) == YOTA_RST_MARKER_CHAIN for line in rules
+        )
+        uses_tspu_sim = profile in _TSPU_SIM_PROFILES or is_yota_rst_fallback
+        if not uses_tspu_sim:
             mute_chain_exists, _ = self._read_chain_state(ICMP_MUTE_CHAIN)
             mute_jumps = in_jumps[ICMP_MUTE_CHAIN] + jumps[ICMP_MUTE_CHAIN]
         else:
             mute_chain_exists = False
-            # В soft/half-bs немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
+            # В tspu-sim профилях немота вешается только на INPUT; прыжок в OUTPUT — артефакт.
             mute_jumps = jumps[ICMP_MUTE_CHAIN]
         if (
             staging_exists
@@ -2438,10 +2542,10 @@ class NetEmulationClient:
             or nat_jumps[NAT_CHAIN_NAME]
         ):
             profile = "custom"
-        elif profile in ("hard", "down") and (
-            nat_exists
-            or nat_jumps[NAT_CHAIN_NAME]
-        ):
+        elif (
+            profile in ("hard", "down")
+            or (profile == "yota-rst" and not is_yota_rst_fallback)
+        ) and (nat_exists or nat_jumps[NAT_CHAIN_NAME]):
             profile = "custom"
         elif profile == "icmp-unreach" and (
             in_exists
@@ -2479,9 +2583,12 @@ class NetEmulationClient:
                             profile = "custom"
             elif not has_filter_jump:
                 profile = "custom"
-            elif profile in ("hard", "down") and not has_in_jump:
+            elif (
+                profile in ("hard", "down")
+                or (profile == "yota-rst" and not is_yota_rst_fallback)
+            ) and not has_in_jump:
                 profile = "custom"
-            elif profile in _TSPU_SIM_PROFILES:
+            elif uses_tspu_sim:
                 has_nat_jump = cell_if is not None and any(
                     _jump_matches(
                         rule, cell_interface=cell_if, target=NAT_CHAIN_NAME, proto="tcp"
@@ -2493,7 +2600,7 @@ class NetEmulationClient:
                 elif tspu_sim.running and tspu_sim.port != self.tspu_sim_port:
                     profile = "custom"
         if mute_chain_exists or mute_jumps:
-            # Вне soft/half-bs динамическая ICMP-немота — чужой артефакт: DROP пережил tspu-sim.
+            # Вне tspu-sim профилей динамическая ICMP-немота — чужой артефакт: DROP пережил tspu-sim.
             profile = "custom"
 
         if profile == "icmp-unreach":
@@ -2503,6 +2610,9 @@ class NetEmulationClient:
             else:
                 icmp_unreach_mode = "xt-reject"
                 fallback = None
+        elif profile == "yota-rst" and is_yota_rst_fallback:
+            icmp_unreach_mode = None
+            fallback = "tspu-sim"
         else:
             icmp_unreach_mode = None
             fallback = None
@@ -2542,17 +2652,20 @@ class NetEmulationClient:
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
         normalized_rate_options = normalize_rate_limit_options(rate_limit)
-        rate_options = normalized_rate_options if normalized in _TSPU_SIM_PROFILES else None
-        block_action = "rst" if normalized == "tls-reset" else None
 
         self._ensure_root()
         cell_interface: str | None = None
         if normalized != "off":
             cell_interface = self._require_cell_interface()
 
+        is_yota_rst_fallback = normalized == "yota-rst" and not self._supports_tcp_reset()
+        uses_tspu_sim = normalized in _TSPU_SIM_PROFILES or is_yota_rst_fallback
+        rate_options = normalized_rate_options if uses_tspu_sim else None
+        block_action = "rst" if normalized == "tls-reset" or is_yota_rst_fallback else None
+
         if normalized == "off":
             self._teardown_soft_state()
-        elif normalized in _TSPU_SIM_PROFILES:
+        elif uses_tspu_sim:
             assert cell_interface is not None
             goarch = self._detect_goarch()
             local_bin, local_sha256 = self._ensure_local_tspu_sim_binary(goarch)
@@ -2576,22 +2689,26 @@ class NetEmulationClient:
                         normalized,
                         port=self.tspu_sim_port,
                         so_mark=self.tspu_sim_so_mark,
+                        fallback=is_yota_rst_fallback,
                     ),
                     cell_interface,
                 )
                 filter_touched = True
-                if normalized == "half-bs":
-                    self._fill_chain(HALF_BS_MARKER_CHAIN, ())
+                marker_chain = _marker_chain_for_profile(
+                    normalized, fallback=is_yota_rst_fallback
+                )
+                if marker_chain is not None:
+                    self._fill_chain(marker_chain, ())
                 self._replace_chain(
                     build_profile_rules(
                         normalized,
                         whitelist,
                         nflog_group=self.tspu_sim_icmp_nflog_group,
+                        fallback=is_yota_rst_fallback,
                     ),
                     cell_interface,
                 )
-                if normalized != "half-bs":
-                    self._cleanup_half_bs_marker_chain()
+                self._cleanup_marker_chains(keep=marker_chain)
                 input_touched = True
                 self._replace_input_chain(
                     build_input_rules(normalized, whitelist),
@@ -2640,12 +2757,13 @@ class NetEmulationClient:
         elif normalized == "icmp-unreach":
             assert cell_interface is not None
             if self._supports_icmp_net_unreachable():
+                self._cleanup_nat_chain()
+                self._stop_tspu_sim()
                 self._replace_chain(
                     build_profile_rules(normalized, whitelist), cell_interface
                 )
-                self._cleanup_nat_chain()
+                self._cleanup_marker_chains()
                 self._cleanup_input_chain()
-                self._stop_tspu_sim()
                 self._cleanup_unreachable_routes()
             else:
                 table = self._resolve_cell_routing_table(cell_interface)
@@ -2658,16 +2776,18 @@ class NetEmulationClient:
                 self._stop_tspu_sim()
         else:
             assert cell_interface is not None
-            self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
-            self._cleanup_half_bs_marker_chain()
-            self._replace_input_chain(build_input_rules(normalized, whitelist), cell_interface)
+            # Снимаем NAT REDIRECT и tspu-sim до/вместе с filter-цепочкой, чтобы
+            # yota-rst (xt_REJECT) не перехватывался REDIRECT на уровне nat OUTPUT.
             self._cleanup_nat_chain()
             self._stop_tspu_sim()
+            self._replace_chain(build_profile_rules(normalized, whitelist), cell_interface)
+            self._cleanup_marker_chains()
+            self._replace_input_chain(build_input_rules(normalized, whitelist), cell_interface)
             self._cleanup_unreachable_routes()
 
         self._apply_wifi(wifi_action)
         status = self._collect_status()
-        if normalized in _TSPU_SIM_PROFILES and not status.tspu_sim.running:
+        if uses_tspu_sim and not status.tspu_sim.running:
             log_tail = self._read_tspu_sim_log()
             for cleanup in (self._teardown_soft_state,):
                 try:
