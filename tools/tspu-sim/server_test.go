@@ -1063,3 +1063,228 @@ func TestBlockActionFINClosesCleanly(t *testing.T) {
 		t.Fatalf("ResetConns() = %d, want 0 for FIN", got)
 	}
 }
+
+func startEchoUpstream(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func startTestProxyWithOptions(t *testing.T, cfg ServerConfig, upstreamAddr string) (string, *Server) {
+	t.Helper()
+	cfg.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, upstreamAddr)
+	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 3 * time.Second
+	}
+	if cfg.BlackholeTimeout <= 0 {
+		cfg.BlackholeTimeout = 5 * time.Second
+	}
+	srv := NewServer(cfg)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		<-done
+	})
+	return ln.Addr().String(), srv
+}
+
+func TestServerShaperAppliesDelayAndRateLimit(t *testing.T) {
+	upstream := startEchoUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, nil)
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	shaper, err := NewShaper(ShaperConfig{
+		RateBps: 50_000,
+		Delay:   40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	proxyAddr, _ := startTestProxyWithOptions(t, ServerConfig{
+		Policy:   policy,
+		Resolver: staticResolver{dst: netip.MustParseAddrPort("87.250.250.242:443")},
+		Shaper:   shaper,
+	}, upstream)
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	payload := bytes.Repeat([]byte("Z"), 8000)
+	start := time.Now()
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	elapsed := time.Since(start)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if elapsed < 180*time.Millisecond {
+		t.Fatalf("shaped echo finished too fast: %s (want >= 180ms)", elapsed)
+	}
+}
+
+func TestServerCGNATCapDegradesWhiteIPAndRecoversAfterCooldown(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, nil)
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	clock := newFakeClock()
+	cgnat, err := NewCGNATTable(CGNATConfig{
+		MaxTuples:  1,
+		Cooldown:   5 * time.Second,
+		OverAction: CGNATOverRST,
+	}, clock)
+	if err != nil {
+		t.Fatalf("NewCGNATTable: %v", err)
+	}
+	proxyAddr, srv := startTestProxyWithOptions(t, ServerConfig{
+		Policy:   policy,
+		Resolver: staticResolver{dst: netip.MustParseAddrPort("87.250.250.242:443")},
+		CGNAT:    cgnat,
+	}, upstream)
+
+	// 1-е соединение к белому IP проходит и после закрытия оставляет 4-tuple в cooldown.
+	tlsConn1, err := tls.Dial("tcp", proxyAddr, &tls.Config{InsecureSkipVerify: true, ServerName: "ya.ru"})
+	if err != nil {
+		t.Fatalf("1st white TLS dial: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := tlsConn1.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("1st white TLS read: %v", err)
+	}
+	if string(buf[:n]) != "OK-TLS" {
+		t.Fatalf("1st white TLS body = %q, want OK-TLS", buf[:n])
+	}
+	_ = tlsConn1.Close()
+
+	// Ждём завершения handleConn, чтобы 4-tuple точно перешёл из active в cooldown.
+	deadline := time.Now().Add(time.Second)
+	for srv.ActiveConns() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2-е соединение к белому IP во время cooldown должно получить RST.
+	conn2, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial 2nd conn: %v", err)
+	}
+	defer conn2.Close()
+	_, werr := conn2.Write(buildClientHelloRecord(t, "ya.ru"))
+	if werr == nil {
+		assertConnReset(t, conn2)
+	} else if !errors.Is(werr, syscall.ECONNRESET) && !errors.Is(werr, syscall.EPIPE) {
+		t.Fatalf("2nd conn write error = %v, want ECONNRESET/EPIPE", werr)
+	}
+	if got := cgnat.Snapshot().Drops; got != 1 {
+		t.Fatalf("cgnat drops = %d, want 1", got)
+	}
+
+	// После истечения cooldown белая канарейка снова проходит.
+	clock.Advance(5 * time.Second)
+	tlsConn3, err := tls.Dial("tcp", proxyAddr, &tls.Config{InsecureSkipVerify: true, ServerName: "ya.ru"})
+	if err != nil {
+		t.Fatalf("3rd white TLS dial after cooldown: %v", err)
+	}
+	defer tlsConn3.Close()
+	n, err = tlsConn3.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("3rd white TLS read: %v", err)
+	}
+	if string(buf[:n]) != "OK-TLS" {
+		t.Fatalf("3rd white TLS body = %q, want OK-TLS", buf[:n])
+	}
+}
+
+func TestServerCGNATOverActionDelayDegradesWhiteIP(t *testing.T) {
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicy(allowIPs, SNIPolicyIPOnly, nil)
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	clock := newFakeClock()
+	cgnat, err := NewCGNATTable(CGNATConfig{
+		MaxTuples:  1,
+		Cooldown:   5 * time.Second,
+		OverAction: CGNATOverDelay,
+		OverDelay:  120 * time.Millisecond,
+	}, clock)
+	if err != nil {
+		t.Fatalf("NewCGNATTable: %v", err)
+	}
+	proxyAddr, _ := startTestProxyWithOptions(t, ServerConfig{
+		Policy:   policy,
+		Resolver: staticResolver{dst: netip.MustParseAddrPort("87.250.250.242:443")},
+		CGNAT:    cgnat,
+	}, upstream)
+
+	// Занимаем 1 слот через Table напрямую? Нет — открываем реальное соединение и держим его.
+	held, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial held conn: %v", err)
+	}
+	defer held.Close()
+	// Ждём пока сервер примет held и захватит слот.
+	deadline := time.Now().Add(time.Second)
+	for cgnat.Snapshot().ActiveTuples < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	start := time.Now()
+	tlsConn, err := tls.Dial("tcp", proxyAddr, &tls.Config{InsecureSkipVerify: true, ServerName: "ya.ru"})
+	if err != nil {
+		t.Fatalf("delayed white TLS dial: %v", err)
+	}
+	defer tlsConn.Close()
+	elapsed := time.Since(start)
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("expected CGNATOverDelay >= 100ms, got %s", elapsed)
+	}
+	if cgnat.Snapshot().Drops != 1 {
+		t.Fatalf("cgnat drops = %d, want 1", cgnat.Snapshot().Drops)
+	}
+}

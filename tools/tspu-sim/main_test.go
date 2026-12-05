@@ -64,6 +64,34 @@ func TestRunFlagValidationReturnsExitCode2(t *testing.T) {
 			name: "invalid block-action",
 			args: []string{"--block-action", "drop"},
 		},
+		{
+			name: "invalid negative shape-rate-bps",
+			args: []string{"--shape-rate-bps", "-1"},
+		},
+		{
+			name: "invalid negative shape-delay",
+			args: []string{"--shape-delay", "-10ms"},
+		},
+		{
+			name: "invalid negative shape-jitter",
+			args: []string{"--shape-jitter", "-5ms"},
+		},
+		{
+			name: "invalid negative cgnat-max-tuples",
+			args: []string{"--cgnat-max-tuples", "-1"},
+		},
+		{
+			name: "invalid negative cgnat-cooldown",
+			args: []string{"--cgnat-cooldown", "-1s"},
+		},
+		{
+			name: "invalid cgnat-over-action",
+			args: []string{"--cgnat-over-action", "bogus"},
+		},
+		{
+			name: "invalid cgnat-over-delay zero with delay action",
+			args: []string{"--cgnat-max-tuples", "4", "--cgnat-over-action", "delay", "--cgnat-over-delay", "0"},
+		},
 	}
 
 	for _, tc := range cases {

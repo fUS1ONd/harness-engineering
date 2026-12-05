@@ -79,6 +79,13 @@ func run(args []string, deps runDeps) error {
 	dialTimeout := fs.Duration("dial-timeout", defaultDialTimeout, "upstream dial timeout")
 	controlListen := fs.String("control-listen", defaultControlListen, "loopback listen address for the control HTTP API (empty disables it)")
 	controlCmd := fs.String("control-cmd", "", "run a control client command against --control-listen: status or reset")
+	shapeRateBps := fs.Int64("shape-rate-bps", 0, "optional proxy throughput limit in bytes/sec (0 = unlimited)")
+	shapeDelay := fs.Duration("shape-delay", 0, "optional base proxy latency (0 = disabled)")
+	shapeJitter := fs.Duration("shape-jitter", 0, "optional proxy latency jitter (0 = disabled)")
+	cgnatMaxTuples := fs.Int("cgnat-max-tuples", 0, "optional maximum active+cooldown 4-tuples (0 = disabled)")
+	cgnatCooldown := fs.Duration("cgnat-cooldown", 0, "cooldown duration for closed 4-tuples in CGNAT table")
+	cgnatOverActionFlag := fs.String("cgnat-over-action", string(CGNATOverBlackhole), "action when CGNAT 4-tuple limit is exceeded: blackhole, rst, fin or delay")
+	cgnatOverDelay := fs.Duration("cgnat-over-delay", defaultCGNATOverDelay, "degradation delay applied when --cgnat-over-action=delay")
 	rateLimit := registerRateLimitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -145,6 +152,29 @@ func run(args []string, deps runDeps) error {
 	})
 	if err != nil {
 		return &exitCodeError{code: 2, err: fmt.Errorf("policy error: %w", err)}
+	}
+	shaperCfg := ShaperConfig{
+		RateBps: *shapeRateBps,
+		Delay:   *shapeDelay,
+		Jitter:  *shapeJitter,
+	}
+	shaper, err := NewShaper(shaperCfg)
+	if err != nil {
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid shaper configuration: %w", err)}
+	}
+	cgnatOverAction, err := ParseCGNATOverAction(*cgnatOverActionFlag)
+	if err != nil {
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid --cgnat-over-action: %w", err)}
+	}
+	cgnatCfg := CGNATConfig{
+		MaxTuples:  *cgnatMaxTuples,
+		Cooldown:   *cgnatCooldown,
+		OverAction: cgnatOverAction,
+		OverDelay:  *cgnatOverDelay,
+	}
+	cgnatTable, err := NewCGNATTable(cgnatCfg, nil)
+	if err != nil {
+		return &exitCodeError{code: 2, err: fmt.Errorf("invalid cgnat configuration: %w", err)}
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -239,14 +269,18 @@ func run(args []string, deps runDeps) error {
 		DialTimeout:      *dialTimeout,
 		BlackholeTimeout: *blackholeTimeout,
 		RateLimiter:      rateLimiter,
+		Shaper:           shaper,
+		CGNAT:            cgnatTable,
 	})
 
-	log.Printf("tspu-sim listening on %s (sni-policy=%s, block-action=%s, pass-round1-with-sni=%t, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s)",
+	log.Printf("tspu-sim listening on %s (sni-policy=%s, block-action=%s, pass-round1-with-sni=%t, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s, shaper: rate-bps=%d delay=%s jitter=%s, cgnat: max-tuples=%d cooldown=%s over-action=%s)",
 		ln.Addr(), sniPolicy, blockAction, *passRound1WithSNI, len(allowIPs), *soMark, *iface,
 		rateLimitConfig.Preset, rateLimitConfig.TCP.Cap, rateLimitConfig.TCP.ReactionLag,
 		rateLimitConfig.TCP.Block, rateLimitConfig.TCP.Window,
 		rateLimitConfig.ICMP.Cap, rateLimitConfig.ICMP.Window, rateLimitConfig.ICMP.QuietRecovery,
-		rateLimitConfig.ICMP.MuteDropRate, icmpRuntime.NFLogGroup, icmpRuntime.MuteChain)
+		rateLimitConfig.ICMP.MuteDropRate, icmpRuntime.NFLogGroup, icmpRuntime.MuteChain,
+		shaperCfg.RateBps, shaperCfg.Delay, shaperCfg.Jitter,
+		cgnatCfg.MaxTuples, cgnatCfg.Cooldown, cgnatCfg.OverAction)
 
 	if *controlListen != "" {
 		controlLn, err := net.Listen("tcp", *controlListen)
@@ -255,12 +289,15 @@ func run(args []string, deps runDeps) error {
 		}
 		controlSrv := &http.Server{
 			Handler: newControlHandlerWithOptions(controlHandlerOptions{
-				Preset:      rateLimitConfig.Preset,
-				BlockAction: blockAction,
-				Server:      srv,
-				TCP:         rateLimiter,
-				ICMP:        icmpWindow,
-				ICMPConfig:  rateLimitConfig.ICMP,
+				Preset:       rateLimitConfig.Preset,
+				BlockAction:  blockAction,
+				Server:       srv,
+				TCP:          rateLimiter,
+				ICMP:         icmpWindow,
+				ICMPConfig:   rateLimitConfig.ICMP,
+				ShaperConfig: shaperCfg,
+				CGNAT:        cgnatTable,
+				CGNATConfig:  cgnatTable.Config(),
 			}),
 			ReadHeaderTimeout: controlReadHeaderTimeout,
 			ReadTimeout:       controlReadTimeout,

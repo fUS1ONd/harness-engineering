@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -27,6 +26,8 @@ type ServerConfig struct {
 	DialTimeout      time.Duration
 	BlackholeTimeout time.Duration
 	RateLimiter      *TCPPenaltyBox
+	Shaper           *Shaper
+	CGNAT            *CGNATTable
 }
 
 type Server struct {
@@ -36,6 +37,8 @@ type Server struct {
 	dialTimeout      time.Duration
 	blackholeTimeout time.Duration
 	rateLimiter      *TCPPenaltyBox
+	shaper           *Shaper
+	cgnat            *CGNATTable
 
 	activeConns atomic.Int64
 	resetConns  atomic.Int64
@@ -67,6 +70,8 @@ func NewServer(cfg ServerConfig) *Server {
 		dialTimeout:      dialTimeout,
 		blackholeTimeout: blackholeTimeout,
 		rateLimiter:      cfg.RateLimiter,
+		shaper:           cfg.Shaper,
+		cgnat:            cfg.CGNAT,
 	}
 }
 
@@ -127,6 +132,28 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 
+	if s.cgnat != nil && s.cgnat.Enabled() {
+		tuple := connectionTuple(client, dst)
+		if !s.cgnat.Acquire(tuple) {
+			switch s.cgnat.OverAction() {
+			case CGNATOverRST:
+				s.resetConn(client)
+				return
+			case CGNATOverFIN:
+				return
+			case CGNATOverDelay:
+				if err := sleepContext(ctx, s.cgnat.OverDelay()); err != nil {
+					return
+				}
+			default:
+				s.holdBlackhole(ctx, client)
+				return
+			}
+		} else {
+			defer s.cgnat.Release(tuple)
+		}
+	}
+
 	_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
 	stopInit := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
@@ -182,11 +209,20 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 	})
 	defer stop()
 
-	if _, err := upstream.Write(initial); err != nil {
+	if s.shaper != nil && s.shaper.Enabled() {
+		if err := s.shaper.WaitLatency(ctx); err != nil {
+			return
+		}
+	}
+
+	c2uPacer := s.shaper.NewDirectionPacer()
+	u2cPacer := s.shaper.NewDirectionPacer()
+
+	if _, err := c2uPacer.Write(ctx, upstream, initial); err != nil {
 		return
 	}
 	if len(trailing) > 0 {
-		if _, err := upstream.Write(trailing); err != nil {
+		if _, err := c2uPacer.Write(ctx, upstream, trailing); err != nil {
 			return
 		}
 	}
@@ -195,14 +231,14 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		_, _ = c2uPacer.Copy(ctx, upstream, client)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
+		_, _ = u2cPacer.Copy(ctx, client, upstream)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

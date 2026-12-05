@@ -362,6 +362,71 @@ func TestControlStatusReportsBlockActionAndResetCount(t *testing.T) {
 	}
 }
 
+func TestControlStatusReportsShaperAndCGNATAndReset(t *testing.T) {
+	clock := newFakeClock()
+	cgnat, err := NewCGNATTable(CGNATConfig{
+		MaxTuples:  1,
+		Cooldown:   5 * time.Second,
+		OverAction: CGNATOverBlackhole,
+	}, clock)
+	if err != nil {
+		t.Fatalf("NewCGNATTable: %v", err)
+	}
+	shaperCfg := ShaperConfig{
+		RateBps: 131072,
+		Delay:   40 * time.Millisecond,
+		Jitter:  10 * time.Millisecond,
+	}
+
+	t1 := CGNATTuple{
+		SrcIP:   netip.MustParseAddr("10.0.0.2"),
+		SrcPort: 50001,
+		DstIP:   netip.MustParseAddr("77.88.55.242"),
+		DstPort: 443,
+	}
+	t2 := CGNATTuple{
+		SrcIP:   netip.MustParseAddr("10.0.0.2"),
+		SrcPort: 50002,
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		DstPort: 443,
+	}
+	if !cgnat.Acquire(t1) {
+		t.Fatal("Acquire(t1) failed")
+	}
+	if cgnat.Acquire(t2) {
+		t.Fatal("Acquire(t2) expected false")
+	}
+	cgnat.Release(t1)
+
+	server := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:       RateLimitPresetOff,
+		ShaperConfig: shaperCfg,
+		CGNAT:        cgnat,
+		CGNATConfig:  cgnat.Config(),
+	}))
+	defer server.Close()
+
+	st := readControlStatus(t, mustGet(t, server.URL+"/status"))
+	if !st.Shaper.Enabled || st.Shaper.Config.RateBps != 131072 || st.Shaper.Config.DelaySec != 0.04 || st.Shaper.Config.JitterSec != 0.01 {
+		t.Fatalf("unexpected shaper status: %+v", st.Shaper)
+	}
+	if !st.CGNAT.Enabled || st.CGNAT.ActiveTuples != 0 || st.CGNAT.CooldownTuples != 1 || st.CGNAT.OccupiedTuples != 1 || st.CGNAT.MaxTuples != 1 || st.CGNAT.Drops != 1 {
+		t.Fatalf("unexpected cgnat status: %+v", st.CGNAT)
+	}
+	if st.CGNAT.Config.MaxTuples != 1 || st.CGNAT.Config.CooldownSec != 5 || st.CGNAT.Config.OverAction != string(CGNATOverBlackhole) {
+		t.Fatalf("unexpected cgnat config: %+v", st.CGNAT.Config)
+	}
+
+	resp, err := http.Post(server.URL+"/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /reset: %v", err)
+	}
+	resetSt := readControlStatus(t, resp)
+	if resetSt.CGNAT.CooldownTuples != 0 || resetSt.CGNAT.OccupiedTuples != 0 || resetSt.CGNAT.Drops != 0 {
+		t.Fatalf("expected cgnat cooldown & drops cleared after reset, got %+v", resetSt.CGNAT)
+	}
+}
+
 func mustGet(t *testing.T, url string) *http.Response {
 	t.Helper()
 	response, err := http.Get(url)
