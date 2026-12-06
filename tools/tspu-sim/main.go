@@ -73,6 +73,7 @@ func run(args []string, deps runDeps) error {
 	allowSNIFlag := fs.String("allow-sni", "", "comma-separated allowlisted domains for strict-sni")
 	blockActionFlag := fs.String("block-action", string(BlockActionBlackhole), "action on blocked TCP connections: blackhole, rst or fin")
 	passRound1WithSNI := fs.Bool("pass-round1-with-sni", false, "allow round 1 TLS ClientHello even when SNI is present before applying block-action on round 2")
+	instantReset := fs.Bool("instant-reset", false, "immediately reset non-white TCP connections after resolving destination without waiting for payload")
 	soMark := fs.Int("so-mark", 0x55, "SO_MARK for upstream connections to bypass iptables REDIRECT")
 	iface := fs.String("iface", "", "optional network interface for SO_BINDTODEVICE on upstream connections")
 	blackholeTimeout := fs.Duration("blackhole-timeout", defaultBlackholeTimeout, "maximum duration to hold blackholed client sockets")
@@ -149,6 +150,7 @@ func run(args []string, deps runDeps) error {
 	policy, err := NewPolicyWithOptions(allowIPs, sniPolicy, ParseAllowSNI(*allowSNIFlag), PolicyOptions{
 		BlockAction:       blockAction,
 		PassRound1WithSNI: *passRound1WithSNI,
+		InstantReset:      *instantReset,
 	})
 	if err != nil {
 		return &exitCodeError{code: 2, err: fmt.Errorf("policy error: %w", err)}
@@ -273,8 +275,8 @@ func run(args []string, deps runDeps) error {
 		CGNAT:            cgnatTable,
 	})
 
-	log.Printf("tspu-sim listening on %s (sni-policy=%s, block-action=%s, pass-round1-with-sni=%t, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s, shaper: rate-bps=%d delay=%s jitter=%s, cgnat: max-tuples=%d cooldown=%s over-action=%s)",
-		ln.Addr(), sniPolicy, blockAction, *passRound1WithSNI, len(allowIPs), *soMark, *iface,
+	log.Printf("tspu-sim listening on %s (sni-policy=%s, block-action=%s, pass-round1-with-sni=%t, instant-reset=%t, allow-ips=%d, so-mark=0x%x, iface=%q, rate-limit=%s: cap=%d lag=%s block=%s window=%s, icmp: cap=%d window=%s quiet=%s drop=%.2f nflog-group=%d mute-chain=%s, shaper: rate-bps=%d delay=%s jitter=%s, cgnat: max-tuples=%d cooldown=%s over-action=%s)",
+		ln.Addr(), sniPolicy, blockAction, *passRound1WithSNI, *instantReset, len(allowIPs), *soMark, *iface,
 		rateLimitConfig.Preset, rateLimitConfig.TCP.Cap, rateLimitConfig.TCP.ReactionLag,
 		rateLimitConfig.TCP.Block, rateLimitConfig.TCP.Window,
 		rateLimitConfig.ICMP.Cap, rateLimitConfig.ICMP.Window, rateLimitConfig.ICMP.QuietRecovery,
@@ -291,6 +293,7 @@ func run(args []string, deps runDeps) error {
 			Handler: newControlHandlerWithOptions(controlHandlerOptions{
 				Preset:       rateLimitConfig.Preset,
 				BlockAction:  blockAction,
+				InstantReset: *instantReset,
 				Server:       srv,
 				TCP:          rateLimiter,
 				ICMP:         icmpWindow,

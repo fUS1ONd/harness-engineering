@@ -416,6 +416,20 @@ func TestControlStatusReportsShaperAndCGNATAndReset(t *testing.T) {
 	if st.CGNAT.Config.MaxTuples != 1 || st.CGNAT.Config.CooldownSec != 5 || st.CGNAT.Config.OverAction != string(CGNATOverBlackhole) {
 		t.Fatalf("unexpected cgnat config: %+v", st.CGNAT.Config)
 	}
+	if st.InstantReset {
+		t.Fatalf("expected instant_reset=false by default")
+	}
+
+	instantSrv := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:       RateLimitPresetOff,
+		BlockAction:  BlockActionRST,
+		InstantReset: true,
+	}))
+	defer instantSrv.Close()
+	instantSt := readControlStatus(t, mustGet(t, instantSrv.URL+"/status"))
+	if !instantSt.InstantReset || instantSt.BlockAction != string(BlockActionRST) {
+		t.Fatalf("unexpected instant_reset status: %+v", instantSt)
+	}
 
 	resp, err := http.Post(server.URL+"/reset", "application/json", nil)
 	if err != nil {

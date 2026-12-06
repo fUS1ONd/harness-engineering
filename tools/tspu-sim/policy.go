@@ -94,6 +94,7 @@ func (d Decision) String() string {
 type PolicyOptions struct {
 	BlockAction       BlockAction
 	PassRound1WithSNI bool
+	InstantReset      bool
 }
 
 type Policy struct {
@@ -102,6 +103,7 @@ type Policy struct {
 	allowSNI          []string
 	blockAction       BlockAction
 	passRound1WithSNI bool
+	instantReset      bool
 }
 
 func NewPolicy(allowIPs []netip.Prefix, sniPolicy SNIPolicy, allowSNI []string) (*Policy, error) {
@@ -133,6 +135,7 @@ func NewPolicyWithOptions(allowIPs []netip.Prefix, sniPolicy SNIPolicy, allowSNI
 		allowSNI:          normalizedSNI,
 		blockAction:       parsedAction,
 		passRound1WithSNI: opts.PassRound1WithSNI,
+		instantReset:      opts.InstantReset,
 	}, nil
 }
 
@@ -141,6 +144,10 @@ func (p *Policy) BlockAction() BlockAction {
 		return BlockActionBlackhole
 	}
 	return p.blockAction
+}
+
+func (p *Policy) InstantReset() bool {
+	return p != nil && p.instantReset
 }
 
 func ParseAllowIPs(csv string) ([]netip.Prefix, error) {
@@ -250,6 +257,10 @@ func (p *Policy) Decide(dstIP netip.Addr, info InspectResult) Decision {
 			}
 		}
 		return p.blockDecision()
+	}
+
+	if p.instantReset {
+		return DecisionReset
 	}
 
 	if info.Kind == TrafficTLSClientHello && (!info.HasSNI || p.passRound1WithSNI) {

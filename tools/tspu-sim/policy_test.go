@@ -261,6 +261,12 @@ func TestPolicyDecideBlockActionsAndPassRound1WithSNI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPolicyWithOptions pass-round1-with-sni: %v", err)
 	}
+	instantResetPolicy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, allowSNI, PolicyOptions{
+		InstantReset: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions instant-reset: %v", err)
+	}
 
 	cases := []struct {
 		name   string
@@ -332,6 +338,34 @@ func TestPolicyDecideBlockActionsAndPassRound1WithSNI(t *testing.T) {
 			info:   InspectResult{Kind: TrafficHTTP, Host: "a.invalid"},
 			want:   DecisionReset,
 		},
+		{
+			name:   "instant-reset resets non-white ClientHello without SNI immediately",
+			policy: instantResetPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: false},
+			want:   DecisionReset,
+		},
+		{
+			name:   "instant-reset resets non-white unknown traffic immediately",
+			policy: instantResetPolicy,
+			dst:    nonWhite,
+			info:   InspectResult{Kind: TrafficUnknown},
+			want:   DecisionReset,
+		},
+		{
+			name:   "instant-reset still allows white IP",
+			policy: instantResetPolicy,
+			dst:    white,
+			info:   InspectResult{Kind: TrafficTLSClientHello, HasSNI: false},
+			want:   DecisionAllow,
+		},
+	}
+
+	if !instantResetPolicy.InstantReset() {
+		t.Fatalf("InstantReset() = false, want true")
+	}
+	if rstPolicy.InstantReset() {
+		t.Fatalf("rstPolicy.InstantReset() = true, want false")
 	}
 
 	for _, tc := range cases {

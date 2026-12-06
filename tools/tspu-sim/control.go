@@ -125,13 +125,14 @@ type controlCGNATStatus struct {
 }
 
 type controlStatus struct {
-	Preset      string              `json:"preset"`
-	BlockAction string              `json:"block_action"`
-	ResetCount  int64               `json:"reset_count"`
-	TCP         controlTCPStatus    `json:"tcp"`
-	ICMP        controlICMPStatus   `json:"icmp"`
-	Shaper      controlShaperStatus `json:"shaper"`
-	CGNAT       controlCGNATStatus  `json:"cgnat"`
+	Preset       string              `json:"preset"`
+	BlockAction  string              `json:"block_action"`
+	InstantReset bool                `json:"instant_reset"`
+	ResetCount   int64               `json:"reset_count"`
+	TCP          controlTCPStatus    `json:"tcp"`
+	ICMP         controlICMPStatus   `json:"icmp"`
+	Shaper       controlShaperStatus `json:"shaper"`
+	CGNAT        controlCGNATStatus  `json:"cgnat"`
 }
 
 func timePointer(value time.Time) *time.Time {
@@ -144,6 +145,7 @@ func timePointer(value time.Time) *time.Time {
 type controlHandlerOptions struct {
 	Preset       RateLimitPreset
 	BlockAction  BlockAction
+	InstantReset bool
 	Server       *Server
 	TCP          *TCPPenaltyBox
 	ICMP         *ICMPWindow
@@ -156,6 +158,7 @@ type controlHandlerOptions struct {
 type controlHandler struct {
 	preset       string
 	blockAction  string
+	instantReset bool
 	server       *Server
 	tcp          *TCPPenaltyBox
 	icmp         *ICMPWindow
@@ -186,6 +189,7 @@ func newControlHandlerWithOptions(opts controlHandlerOptions) http.Handler {
 	return &controlHandler{
 		preset:       string(opts.Preset),
 		blockAction:  string(blockAction),
+		instantReset: opts.InstantReset,
 		server:       opts.Server,
 		tcp:          opts.TCP,
 		icmp:         opts.ICMP,
@@ -240,9 +244,10 @@ func (h *controlHandler) snapshot() controlStatus {
 		resetCount = h.server.ResetConns()
 	}
 	status := controlStatus{
-		Preset:      h.preset,
-		BlockAction: h.blockAction,
-		ResetCount:  resetCount,
+		Preset:       h.preset,
+		BlockAction:  h.blockAction,
+		InstantReset: h.instantReset,
+		ResetCount:   resetCount,
 		TCP: controlTCPStatus{
 			Config: controlTCPConfig{},
 		},
