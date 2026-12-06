@@ -101,7 +101,7 @@ TSPU_SIM_REMOTE_PID = "/data/local/tmp/tspu-sim.pid"
 TSPU_SIM_REMOTE_LOG = "/data/local/tmp/tspu-sim.log"
 TSPU_SIM_CONTROL_PORT = 18444
 TSPU_SIM_ICMP_NFLOG_GROUP = 42
-UNREACHABLE_ROUTE_PROTO = "42"
+UNREACHABLE_ROUTE_PROTO = "242"
 TSPU_SIM_READY_TIMEOUT_S = 3.0
 TSPU_SIM_READY_POLL_INTERVAL_S = 0.05
 ICMP_MUTE_CHAIN = "RUMAP_WL_ICMP_MUTE"
@@ -1431,7 +1431,7 @@ def parse_cell_routing_table(
 def parse_unreachable_routes(
     text: str, *, table: str | None = None
 ) -> tuple[tuple[str, str | None], ...]:
-    """Извлекает IPv4 `unreachable`-маршруты `(cidr, table)` стенда (`proto 42`) из `ip route show table all`."""
+    """Извлекает IPv4 `unreachable`-маршруты `(cidr, table)` стенда (`proto 242`) из `ip route show table all`."""
     entries: list[tuple[str, str | None]] = []
     seen: set[tuple[str, str | None]] = set()
     for line in (text or "").splitlines():

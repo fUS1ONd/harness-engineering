@@ -117,7 +117,7 @@
 
 | Профиль | Что делает |
 | --- | --- |
-| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT` и `INPUT -> RUMAP_WL_IN` / `RUMAP_WL_ICMP_MUTE`, удаляет `unreachable`-маршруты стенда (`proto 42`), очищает и удаляет цепочки и останавливает `tspu-sim` (идемпотентно). |
+| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT` и `INPUT -> RUMAP_WL_IN` / `RUMAP_WL_ICMP_MUTE`, удаляет `unreachable`-маршруты стенда (`proto 242`), очищает и удаляет цепочки и останавливает `tspu-sim` (идемпотентно). |
 | `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (DPI + оконные лимиты `--rate-limit mts`, по умолчанию), `UDP:443` режется и `ICMP echo-request` логируется в `NFLOG` в `RUMAP_WL`, а входящие `ICMP echo-reply` от не-белых IP режутся в `RUMAP_WL_IN`. |
 | `yota-rst` | L4-сброс по не-белым IP: primary через `xt_REJECT` (`-p tcp -j REJECT --reject-with tcp-reset`, без `tspu-sim`), fallback при отсутствии `xt_REJECT` — через `tspu-sim --block-action rst --instant-reset` (`--rate-limit off` по умолчанию) и маркерную цепочку `RUMAP_WL_YOTA_RST`. `UDP:443` и входящие `ICMP echo-reply` от не-белых IP режутся. |
 | `tls-reset` | Активный TLS-RST: `tspu-sim --block-action rst` (`--rate-limit off` по умолчанию) + маркерная цепочка `RUMAP_WL_TLS_RESET`; `TCP SYN-ACK` проходит, на первом/втором payload-пакете к не-белому IP возвращается `TCP RST`. |
@@ -125,7 +125,7 @@
 | `half-bs` | «Половинный» белый список: `tspu-sim` (`--rate-limit off` по умолчанию) + маркерная цепочка `RUMAP_WL_HALF_BS`; в белый список вместо одиночных IP подставляются широкие `/18`..`/22` префиксы `DEFAULT_HALF_BS_PREFIXES`. |
 | `hard` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443` в `RUMAP_WL`; в `INPUT` (`RUMAP_WL_IN`) `ICMP echo-reply` разрешён только от белого списка + `--allow-ip`, остальной `echo-reply` отбрасывается (`DROP`). |
 | `down` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443` в `RUMAP_WL` и весь входящий `ICMP echo-reply` в `RUMAP_WL_IN` (`DROP`). |
-| `icmp-unreach` | Отказ сети с `ICMP net-unreachable`: primary через `xt_REJECT` (`-j REJECT --reject-with icmp-net-unreachable` в `RUMAP_WL`), fallback при отсутствии `xt_REJECT` — через `ip route replace unreachable <cidr> proto 42` в таблице маршрутизации сотового интерфейса (`netd`). |
+| `icmp-unreach` | Отказ сети с `ICMP net-unreachable`: primary через `xt_REJECT` (`-j REJECT --reject-with icmp-net-unreachable` в `RUMAP_WL`), fallback при отсутствии `xt_REJECT` — через `ip route replace unreachable <cidr> proto 242` в таблице маршрутизации сотового интерфейса (`netd`). |
 
 ```bash
 # Применить профиль soft с пресетом mts по умолчанию (net set — алиас net profile)

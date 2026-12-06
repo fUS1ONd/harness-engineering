@@ -4850,7 +4850,7 @@ class WhitelistModelV2StandFixesTests(_ClientTestMixin, unittest.TestCase):
         )
         client = self._client(fake)
 
-        # Чужие unreachable-маршруты без proto 42 не видны как маршруты стенда.
+        # Чужие unreachable-маршруты без proto 242 не видны как маршруты стенда.
         initial = client.status()
         self.assertEqual(initial.profile, "off")
         self.assertEqual(initial.unreachable_routes, ())
@@ -4868,7 +4868,7 @@ class WhitelistModelV2StandFixesTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(reread.profile, "icmp-unreach")
         self.assertEqual(set(reread.allowed_ips), set(expected_allowed))
 
-        # Все del/replace вызовы должны нести proto 42 и не пытаться удалить чужие CIDR.
+        # Все del/replace вызовы должны нести proto 242 и не пытаться удалить чужие CIDR.
         route_targets = [call[2] for call in fake.ip_route_calls if call[:2] in (["del", "unreachable"], ["replace", "unreachable"])]
         self.assertNotIn("10.99.0.0/16", route_targets)
         self.assertNotIn("172.16.0.0/12", route_targets)
