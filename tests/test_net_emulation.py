@@ -17,18 +17,36 @@ from app_verify.android import CommandResult
 from app_verify.cli import run_cli
 from app_verify.core import StandError
 from app_verify.net_emulation import (
+    BLOCK_ACTIONS,
+    CGNAT_CAP_MARKER_CHAIN,
+    CGNAT_OVER_ACTIONS,
     CHAIN_NAME,
+    CgnatCapOptions,
+    DEFAULT_BLOCK_ACTION,
+    DEFAULT_CGNAT_COOLDOWN,
+    DEFAULT_CGNAT_MAX_TUPLES,
+    DEFAULT_CGNAT_OVER_ACTION,
+    DEFAULT_CGNAT_OVER_DELAY,
+    DEFAULT_CGNAT_SHAPE_DELAY,
+    DEFAULT_CGNAT_SHAPE_JITTER,
+    DEFAULT_CGNAT_SHAPE_RATE_BPS,
     DEFAULT_CONTROL_IPS,
+    DEFAULT_HALF_BS_PREFIXES,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_WHITELISTED_IPS,
+    HALF_BS_MARKER_CHAIN,
     ICMP_MUTE_CHAIN,
     IN_CHAIN_NAME,
     IN_STAGING_CHAIN,
     NAT_CHAIN_NAME,
     NAT_STAGING_CHAIN,
+    PROFILES,
     NetEmulationClient,
+    PROBE_CHAIN,
+    PROFILES,
     RATE_LIMIT_PRESETS,
     STAGING_CHAIN,
+    TLS_RESET_MARKER_CHAIN,
     TSPU_SIM_CONTROL_PORT,
     TSPU_SIM_ICMP_NFLOG_GROUP,
     TSPU_SIM_PORT,
@@ -36,6 +54,8 @@ from app_verify.net_emulation import (
     TSPU_SIM_REMOTE_LOG,
     TSPU_SIM_REMOTE_PID,
     TSPU_SIM_SO_MARK,
+    UNREACHABLE_ROUTE_PROTO,
+    YOTA_RST_MARKER_CHAIN,
     RateLimitOptions,
     TspuSimStatus,
     allowed_ips,
@@ -43,17 +63,29 @@ from app_verify.net_emulation import (
     build_nat_rules,
     build_profile_rules,
     build_tspu_sim_args,
+    build_unreachable_cidrs,
+    default_rate_limit_preset_for_profile,
     detect_profile,
     extract_allowed_ips,
+    extract_allowed_ips_from_unreachable_routes,
     map_android_arch_to_goarch,
     normalize_allow_ips,
     normalize_allow_sni,
+    normalize_block_action,
+    normalize_cgnat_cap_options,
+    normalize_cgnat_over_action,
+    normalize_profile,
     normalize_rate_limit_options,
     normalize_rate_limit_preset,
     normalize_sni_policy,
+    parse_cell_routing_table,
     parse_connectivity,
+    parse_tspu_sim_block_action,
+    parse_tspu_sim_cgnat_cap,
     parse_tspu_sim_cmdline,
     parse_tspu_sim_control_listen,
+    parse_tspu_sim_instant_reset,
+    parse_unreachable_routes,
     query_tspu_sim_status,
     reset_buckets,
     validate_cell_interface,
@@ -140,6 +172,12 @@ class _FakeAdb:
         connectivity: str = CELL_ONLY,
         wifi_on: bool = True,
         uid: str = "0",
+        xt_reject_supported: bool = True,
+        ip_rule_output: str | None = None,
+        ip_route_output: str | None = None,
+        unreachable_routes: list[tuple[str, str | None]] | None = None,
+        fail_ip_route_add_at: int | None = None,
+        stubborn_unreachable_routes: bool = False,
         chain_rules: list[list[str]] | None = None,
         output_rules: list[list[str]] | None = None,
         in_chain_rules: list[list[str]] | None = None,
@@ -165,6 +203,16 @@ class _FakeAdb:
         self.connectivity = connectivity
         self.wifi_on = wifi_on
         self.uid = uid
+        self.xt_reject_supported = xt_reject_supported
+        self.ip_rule_output = ip_rule_output
+        self.ip_route_output = ip_route_output
+        self.unreachable_routes: list[tuple[str, str | None]] = list(
+            unreachable_routes or []
+        )
+        self.fail_ip_route_add_at = fail_ip_route_add_at
+        self.stubborn_unreachable_routes = stubborn_unreachable_routes
+        self._ip_route_add_count = 0
+        self.ip_route_calls: list[list[str]] = []
         self.uname_m = uname_m
         self.cpu_abi = cpu_abi
         self.built_binary_bytes = built_binary_bytes
@@ -334,7 +382,90 @@ class _FakeAdb:
             return _ok()
         if remote and remote[0] == "iptables":
             return self._iptables(remote[1:])
+        if remote == ["ip", "rule", "show"]:
+            if self.ip_rule_output is not None:
+                return _ok(self.ip_rule_output)
+            return _ok(
+                "0:\tfrom all lookup local\n"
+                "13000:\tfrom all fwmark 0x10064/0x1ffff iif lo lookup rmnet_data0\n"
+                "14000:\tfrom all oif rmnet_data0 lookup rmnet_data0\n"
+                "21000:\tfrom all fwmark 0x0/0xffff lookup main\n"
+                "32000:\tfrom all unreachable\n"
+            )
+        if remote[:2] == ["ip", "route"]:
+            return self._ip_route(remote[2:])
         return _fail(f"unexpected shell invocation: {remote}")
+
+    def _ip_route(self, argv: list[str]) -> CommandResult:
+        self.ip_route_calls.append(list(argv))
+        if argv == ["show", "table", "all"]:
+            lines: list[str] = []
+            if self.ip_route_output:
+                lines.extend(self.ip_route_output.splitlines())
+            for cidr, table in self.unreachable_routes:
+                if table is not None:
+                    lines.append(
+                        f"unreachable {cidr} proto {UNREACHABLE_ROUTE_PROTO} table {table}"
+                    )
+                else:
+                    lines.append(f"unreachable {cidr} proto {UNREACHABLE_ROUTE_PROTO}")
+            return _ok("\n".join(lines) + ("\n" if lines else ""))
+
+        if len(argv) >= 3 and argv[0] in ("add", "replace") and argv[1] == "unreachable":
+            self._ip_route_add_count += 1
+            if (
+                self.fail_ip_route_add_at is not None
+                and self._ip_route_add_count >= self.fail_ip_route_add_at
+            ):
+                return _fail("RTNETLINK answers: Invalid argument")
+            cidr = argv[2]
+            rest = argv[3:]
+            proto = (
+                rest[rest.index("proto") + 1]
+                if "proto" in rest and rest.index("proto") + 1 < len(rest)
+                else None
+            )
+            if proto != UNREACHABLE_ROUTE_PROTO:
+                return _fail(f"missing expected proto {UNREACHABLE_ROUTE_PROTO}: {argv}")
+            table: str | None = (
+                rest[rest.index("table") + 1]
+                if "table" in rest and rest.index("table") + 1 < len(rest)
+                else None
+            )
+            entry = (cidr, table)
+            if argv[0] == "add":
+                if entry in self.unreachable_routes:
+                    return _fail("RTNETLINK answers: File exists")
+                self.unreachable_routes.append(entry)
+            else:
+                if entry not in self.unreachable_routes:
+                    self.unreachable_routes.append(entry)
+            return _ok()
+
+        if len(argv) >= 3 and argv[0] == "del" and argv[1] == "unreachable":
+            if self.stubborn_unreachable_routes:
+                return _fail("RTNETLINK answers: Operation not permitted")
+            cidr = argv[2]
+            rest = argv[3:]
+            proto = (
+                rest[rest.index("proto") + 1]
+                if "proto" in rest and rest.index("proto") + 1 < len(rest)
+                else None
+            )
+            if proto != UNREACHABLE_ROUTE_PROTO:
+                return _fail(f"missing expected proto {UNREACHABLE_ROUTE_PROTO}: {argv}")
+            table = (
+                rest[rest.index("table") + 1]
+                if "table" in rest and rest.index("table") + 1 < len(rest)
+                else None
+            )
+            entry = (cidr, table)
+            if entry not in self.unreachable_routes:
+                return _fail("RTNETLINK answers: No such process")
+            self.unreachable_routes.remove(entry)
+            return _ok()
+
+        return _fail(f"unexpected ip route invocation: {argv}")
 
     def _handle_control_command(self, argv: list[str]) -> CommandResult:
         mode = argv[argv.index("--control-cmd") + 1]
@@ -487,6 +618,11 @@ class _FakeAdb:
             name = argv[1]
             if name not in chains:
                 return _fail("iptables: No chain/target/match by that name.")
+            if "-j" in argv:
+                jump_idx = argv.index("-j")
+                if jump_idx + 1 < len(argv) and argv[jump_idx + 1] == "REJECT":
+                    if not self.xt_reject_supported:
+                        return _fail("iptables: No chain/target/match by that name.")
             chains[name].append(list(argv[2:]))
             return _ok()
 
@@ -645,6 +781,86 @@ class ParseConnectivityTests(unittest.TestCase):
         self.assertIsNone(parse_connectivity(_connectivity(CELL_BLOCK, vpn_invalid_uid)).vpn_owner_uid)
 
 
+class RoutingParsingTests(unittest.TestCase):
+    def test_parse_cell_routing_table_prefers_ip_rule_and_falls_back_to_ip_route(self) -> None:
+        ip_rule_named = (
+            "0:\tfrom all lookup local\n"
+            "10500:\tfrom all oif rmnet_data0 uidrange 0-0 lookup rmnet_data0\n"
+            "14000:\tfrom all oif rmnet_data0 lookup rmnet_data0\n"
+            "21000:\tfrom all fwmark 0x0/0xffff lookup main\n"
+        )
+        self.assertEqual(
+            parse_cell_routing_table(ip_rule_named, "", cell_interface="rmnet_data0"),
+            "rmnet_data0",
+        )
+
+        ip_rule_numeric = (
+            "0:\tfrom all lookup local\n"
+            "14000:\tfrom all oif rmnet_data0 lookup 1004\n"
+            "14000:\tfrom all oif wlan0 lookup 1005\n"
+        )
+        self.assertEqual(
+            parse_cell_routing_table(ip_rule_numeric, "", cell_interface="rmnet_data0"),
+            "1004",
+        )
+
+        ip_route_only = (
+            "local 127.0.0.0/8 dev lo table local proto kernel scope host src 127.0.0.1\n"
+            "default via 192.168.1.1 dev wlan0 table 1005 proto static\n"
+            "10.0.0.0/24 dev rmnet_data0 table 1004 proto kernel scope link\n"
+            "default via 10.0.0.1 dev rmnet_data0 table 1004 proto static\n"
+        )
+        self.assertEqual(
+            parse_cell_routing_table("", ip_route_only, cell_interface="rmnet_data0"),
+            "1004",
+        )
+
+        ip_rule_fwmark = (
+            "13000:\tfrom all fwmark 0x10064/0x1ffff iif lo lookup rmnet_data0\n"
+        )
+        self.assertEqual(
+            parse_cell_routing_table(ip_rule_fwmark, "", cell_interface="rmnet_data0"),
+            "rmnet_data0",
+        )
+
+    def test_parse_cell_routing_table_handles_empty_or_weird_output_safely(self) -> None:
+        self.assertIsNone(parse_cell_routing_table("", "", cell_interface="rmnet_data0"))
+        self.assertIsNone(
+            parse_cell_routing_table(
+                "0: from all lookup local\n"
+                "14000: from all oif rmnet_data0 lookup\n"
+                "14001: from all oif rmnet_data0 lookup bad;table\n"
+                "32000: from all unreachable\n",
+                "unreachable default dev lo table unspec\n",
+                cell_interface="rmnet_data0",
+            )
+        )
+
+    def test_parse_unreachable_routes_extracts_ipv4_routes_and_ignores_noise(self) -> None:
+        output = (
+            "default via 10.0.2.2 dev rmnet_data0 table rmnet_data0 proto static\n"
+            f"unreachable 0.0.0.0/1 proto {UNREACHABLE_ROUTE_PROTO} table rmnet_data0\n"
+            f"unreachable 0.0.0.0/1 table rmnet_data0 proto {UNREACHABLE_ROUTE_PROTO}\n"
+            f"unreachable 1.2.3.4 table 1004 proto {UNREACHABLE_ROUTE_PROTO}\n"
+            f"unreachable 8.8.8.0/24 proto {UNREACHABLE_ROUTE_PROTO}\n"
+            "unreachable 10.99.0.0/16 table rmnet_data0 proto static\n"
+            "unreachable 172.16.0.0/12 table rmnet_data0\n"
+            "unreachable default dev lo table unspec\n"
+            "unreachable fe80::/64 dev lo table local proto kernel\n"
+            f"unreachable 10.0.0.0/8 table local proto {UNREACHABLE_ROUTE_PROTO}\n"
+            f"unreachable not-an-ip proto {UNREACHABLE_ROUTE_PROTO} table rmnet_data0\n"
+        )
+        self.assertEqual(
+            parse_unreachable_routes(output),
+            (
+                ("0.0.0.0/1", "rmnet_data0"),
+                ("1.2.3.4/32", "1004"),
+                ("8.8.8.0/24", None),
+            ),
+        )
+        self.assertEqual(parse_unreachable_routes(""), ())
+
+
 class CellInterfaceValidationTests(unittest.TestCase):
     def test_rejects_loopback_wifi_and_vpn_interfaces(self) -> None:
         for name in ("lo", "wlan0", "tun0", "tun1", "wlan1"):
@@ -703,21 +919,34 @@ class RuleGenerationTests(unittest.TestCase):
         self.assertFalse(any("NFLOG" in rule for rule in without_nflog))
         self.assertEqual(without_nflog[-1], ["-p", "udp", "--dport", "443", "-j", "DROP"])
 
-    def test_soft_input_rules_allow_safety_and_white_ips_and_drop_echo_reply(self) -> None:
-        rules = build_input_rules("soft", ["1.2.3.4", "5.6.7.8"])
-        expected = [
+    def test_soft_and_hard_input_rules_allow_safety_and_white_ips_and_drop_echo_reply(self) -> None:
+        expected_with_whitelist = [
             ["-s", "127.0.0.0/8", "-j", "RETURN"],
             ["-s", "10.0.2.0/24", "-j", "RETURN"],
         ]
-        expected.extend(
+        expected_with_whitelist.extend(
             ["-s", ip, "-j", "RETURN"]
             for ip in (*DEFAULT_WHITELISTED_IPS, "1.2.3.4", "5.6.7.8")
         )
-        expected.append(["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"])
-        self.assertEqual(rules, expected)
-        for profile in ("off", "hard", "down"):
+        expected_with_whitelist.append(
+            ["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"]
+        )
+        for profile in ("soft", "hard"):
             with self.subTest(profile=profile):
-                self.assertEqual(build_input_rules(profile), [])
+                self.assertEqual(
+                    build_input_rules(profile, ["1.2.3.4", "5.6.7.8"]),
+                    expected_with_whitelist,
+                )
+
+        self.assertEqual(
+            build_input_rules("down", ["1.2.3.4"]),
+            [
+                ["-s", "127.0.0.0/8", "-j", "RETURN"],
+                ["-s", "10.0.2.0/24", "-j", "RETURN"],
+                ["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"],
+            ],
+        )
+        self.assertEqual(build_input_rules("off"), [])
 
     def test_soft_nat_redirects_tcp_443_and_80_with_so_mark_and_safety_exclusions(self) -> None:
         rules = build_nat_rules("soft")
@@ -742,34 +971,106 @@ class RuleGenerationTests(unittest.TestCase):
         for control in DEFAULT_CONTROL_IPS:
             self.assertNotIn(control, rendered)
 
-    def test_hard_drops_tcp443_and_limits_icmp_echo_to_whitelist(self) -> None:
-        rules = build_profile_rules("hard", ["1.2.3.4"])
-
+    def test_hard_and_down_drop_tcp443_without_output_icmp_drop(self) -> None:
         expected = [
             ["-d", "127.0.0.0/8", "-j", "RETURN"],
             ["-d", "10.0.2.0/24", "-j", "RETURN"],
             ["-p", "tcp", "--dport", "443", "-j", "DROP"],
         ]
+        self.assertEqual(build_profile_rules("hard", ["1.2.3.4"]), expected)
+        self.assertEqual(build_profile_rules("down"), expected)
+
+    def test_icmp_unreach_allows_safety_and_white_ips_and_rejects_others(self) -> None:
+        rules = build_profile_rules("icmp-unreach", ["1.2.3.4"])
+        expected = [
+            ["-d", "127.0.0.0/8", "-j", "RETURN"],
+            ["-d", "10.0.2.0/24", "-j", "RETURN"],
+        ]
         expected.extend(
-            ["-p", "icmp", "--icmp-type", "echo-request", "-d", ip, "-j", "RETURN"]
+            ["-d", ip, "-j", "RETURN"]
             for ip in (*DEFAULT_WHITELISTED_IPS, "1.2.3.4")
         )
-        expected.append(["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"])
+        expected.append(["-j", "REJECT", "--reject-with", "icmp-net-unreachable"])
         self.assertEqual(rules, expected)
+        self.assertEqual(build_input_rules("icmp-unreach", ["1.2.3.4"]), [])
+        self.assertEqual(build_nat_rules("icmp-unreach"), [])
 
-    def test_down_drops_tcp443_and_icmp_echo(self) -> None:
-        self.assertEqual(
-            build_profile_rules("down"),
-            [
-                ["-d", "127.0.0.0/8", "-j", "RETURN"],
-                ["-d", "10.0.2.0/24", "-j", "RETURN"],
-                ["-p", "tcp", "--dport", "443", "-j", "DROP"],
-                ["-p", "icmp", "--icmp-type", "echo-request", "-j", "DROP"],
-            ],
-        )
+    def test_build_unreachable_cidrs_excludes_safety_and_allow_ips(self) -> None:
+        import ipaddress
+
+        cidrs = build_unreachable_cidrs(["1.2.3.4", "1.2.3.5", "10.0.2.2", "77.88.55.242"])
+        networks = [ipaddress.IPv4Network(cidr) for cidr in cidrs]
+
+        # Дополнение не должно пересекаться со страховочными и разрешёнными адресами.
+        excluded = [
+            ipaddress.IPv4Network("127.0.0.0/8"),
+            ipaddress.IPv4Network("10.0.2.0/24"),
+            *(ipaddress.IPv4Network(f"{ip}/32") for ip in (*DEFAULT_WHITELISTED_IPS, "1.2.3.4", "1.2.3.5")),
+        ]
+        for net in networks:
+            for excl in excluded:
+                self.assertFalse(net.overlaps(excl), f"{net} overlaps {excl}")
+
+        # Контрольные и обычные внешние IP покрываются полученными CIDR.
+        for probe in ("1.1.1.1", "8.8.8.8", "1.2.3.3", "1.2.3.6", "10.0.1.1", "126.255.255.255"):
+            addr = ipaddress.IPv4Address(probe)
+            self.assertTrue(any(addr in net for net in networks), f"{probe} missing")
+
+        # Префиксы уже схлопнуты и не дублируются.
+        self.assertEqual(networks, list(ipaddress.collapse_addresses(networks)))
 
     def test_off_builds_no_rules(self) -> None:
         self.assertEqual(build_profile_rules("off", ["1.2.3.4"]), [])
+
+    def test_half_bs_rules_include_default_prefixes_custom_cidrs_and_nat_redirect(self) -> None:
+        self.assertIn("half-bs", PROFILES)
+        self.assertEqual(normalize_profile(" HALF-BS "), "half-bs")
+
+        expected_allow = (*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4")
+        self.assertEqual(
+            allowed_ips(["198.51.100.7/24", "1.2.3.4"], profile="half-bs"),
+            expected_allow,
+        )
+
+        filter_rules = build_profile_rules("half-bs", ["198.51.100.7/24", "1.2.3.4"])
+        for target in expected_allow:
+            self.assertIn(["-d", target, "-j", "RETURN"], filter_rules)
+        rendered_filter = " ".join(" ".join(rule) for rule in filter_rules)
+        for control in DEFAULT_CONTROL_IPS:
+            self.assertNotIn(control, rendered_filter)
+        self.assertIn(["-p", "udp", "--dport", "443", "-j", "DROP"], filter_rules)
+        self.assertIn(["-j", "RUMAP_WL_HALF_BS"], filter_rules)
+        hard_cidr_input_rules = build_input_rules("hard", ["198.51.100.7/24"])
+        self.assertIn(
+            ["-s", "198.51.100.0/24", "-j", "RETURN"],
+            hard_cidr_input_rules,
+        )
+        self.assertIn(
+            [
+                "-p",
+                "icmp",
+                "--icmp-type",
+                "echo-request",
+                "-j",
+                "NFLOG",
+                "--nflog-group",
+                str(TSPU_SIM_ICMP_NFLOG_GROUP),
+            ],
+            filter_rules,
+        )
+
+        input_rules = build_input_rules("half-bs", ["198.51.100.7/24", "1.2.3.4"])
+        self.assertEqual(
+            input_rules[:2],
+            [["-s", "127.0.0.0/8", "-j", "RETURN"], ["-s", "10.0.2.0/24", "-j", "RETURN"]],
+        )
+        for target in expected_allow:
+            self.assertIn(["-s", target, "-j", "RETURN"], input_rules)
+        self.assertEqual(
+            input_rules[-1], ["-p", "icmp", "--icmp-type", "echo-reply", "-j", "DROP"]
+        )
+
+        self.assertEqual(build_nat_rules("half-bs"), build_nat_rules("soft"))
 
     def test_allow_ip_dedupes_and_supports_comma_lists(self) -> None:
         self.assertEqual(
@@ -780,6 +1081,20 @@ class RuleGenerationTests(unittest.TestCase):
         self.assertEqual(merged[: len(DEFAULT_WHITELISTED_IPS)], DEFAULT_WHITELISTED_IPS)
         self.assertEqual(merged[-1], "9.9.9.9")
         self.assertEqual(merged.count("77.88.55.242"), 1)
+
+    def test_allow_ip_accepts_and_canonicalizes_mixed_ip_and_cidr(self) -> None:
+        self.assertEqual(
+            normalize_allow_ips(
+                [
+                    "1.2.3.4, 192.168.1.5/24",
+                    "1.2.3.4/32",
+                    "192.168.1.0/24",
+                    "77.88.0.0/18",
+                    "10.20.30.40/8",
+                ]
+            ),
+            ("1.2.3.4", "192.168.1.0/24", "77.88.0.0/18", "10.0.0.0/8"),
+        )
 
     def test_sni_policy_and_allow_sni_normalization(self) -> None:
         self.assertEqual(normalize_sni_policy(None), "ip-only")
@@ -1105,7 +1420,22 @@ class RuleGenerationTests(unittest.TestCase):
         )
 
     def test_invalid_ipv4_and_profile_are_rejected(self) -> None:
-        for bad in ("300.1.1.1", "not-an-ip", "1.2.3"):
+        for bad in (
+            "300.1.1.1",
+            "not-an-ip",
+            "1.2.3",
+            "0.0.0.0/0",
+            "1.2.3.4/0",
+            "1.2.3.4/33",
+            "1.2.3.0/255.255.255.0",
+            "1.2.3.4/",
+            "1.2.3.4/abc",
+            "1.2.3.4/-1",
+            "1.2.3.4/24/1",
+            "1.2.3.4/024",
+            "::1",
+            "2001:db8::/32",
+        ):
             with self.subTest(bad=bad), self.assertRaises(StandError):
                 normalize_allow_ips([bad])
         with self.assertRaises(StandError):
@@ -1433,8 +1763,64 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("soft"))
         self.assertTrue(fake.tspu_sim_running)
 
+    def test_half_bs_applies_cidr_rules_starts_tspu_sim_and_cleans_up_on_off_and_reset(
+        self,
+    ) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+        status = client.apply_profile("half-bs", allow_ips=["198.51.100.7/24", "1.2.3.4"])
+
+        expected_allow = (*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4")
+        self.assertEqual(status.profile, "half-bs")
+        self.assertEqual(status.allowed_ips, expected_allow)
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("half-bs", ["198.51.100.0/24", "1.2.3.4"]),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("half-bs", ["198.51.100.0/24", "1.2.3.4"]),
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("half-bs"))
+        self.assertTrue(fake.tspu_sim_running)
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1], ",".join(expected_allow)
+        )
+
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertEqual(off_status.allowed_ips, ())
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.output_rules, [])
+        self.assertEqual(fake.input_rules, [])
+        self.assertEqual(fake.nat_output_rules, [])
+
+        client.apply_profile("half-bs", allow_ips=["203.0.113.0/24"])
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+
+    def test_soft_with_cidr_allow_ip_remains_soft_and_forwards_cidr_to_tspu_sim(self) -> None:
+        fake = _FakeAdb()
+        status = self._client(fake).apply_profile("soft", allow_ips=["198.51.100.7/24"])
+
+        self.assertEqual(status.profile, "soft")
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "198.51.100.0/24"))
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1],
+            ",".join((*DEFAULT_WHITELISTED_IPS, "198.51.100.0/24")),
+        )
+
     def test_jump_never_targets_loopback_wifi_or_adb(self) -> None:
-        for profile in ("soft", "hard"):
+        for profile in ("soft", "half-bs", "hard"):
             with self.subTest(profile=profile):
                 fake = _FakeAdb()
                 self._client(fake).apply_profile(profile)
@@ -1446,7 +1832,7 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
                 self.assertEqual(interface, "rmnet_data0")
                 for forbidden in ("lo", "wlan0", "tun0"):
                     self.assertNotIn(forbidden, jumps[0])
-                if profile == "soft":
+                if profile in ("soft", "half-bs"):
                     nat_jumps = fake.jumps_to_nat_chain()
                     self.assertEqual(len(nat_jumps), 1)
                     self.assertEqual(
@@ -1477,18 +1863,147 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
         status = client.apply_profile("hard", allow_ips=["1.2.3.4"])
 
         self.assertEqual(status.profile, "hard")
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"))
         self.assertEqual(fake.jumps_to_chain(), [["-o", "rmnet_data0", "-j", CHAIN_NAME]])
         self.assertEqual(
             fake.chains[CHAIN_NAME], build_profile_rules("hard", ["1.2.3.4"])
         )
         self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
         self.assertEqual(fake.nat_output_rules, [])
-        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
-        self.assertEqual(fake.input_rules, [])
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("hard", ["1.2.3.4"])
+        )
+        self.assertEqual(fake.jumps_to_in_chain(), [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
         self.assertFalse(fake.tspu_sim_running)
         self.assertEqual(fake.killed_pids, [])
         self.assertGreaterEqual(fake.pkill_calls, 2)
         self.assertNotIn(TSPU_SIM_REMOTE_PID, fake.remote_files)
+
+    def test_icmp_unreach_uses_xt_reject_when_supported_and_cleans_probe_chain(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=True)
+        client = self._client(fake)
+
+        status = client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(status.icmp_unreach_mode, "xt-reject")
+        self.assertIsNone(status.fallback)
+        self.assertEqual(status.unreachable_routes, ())
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("icmp-unreach", ["1.2.3.4"]),
+        )
+        self.assertEqual(fake.jumps_to_chain(), [["-o", "rmnet_data0", "-j", CHAIN_NAME]])
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertFalse(fake.tspu_sim_running)
+
+    def test_icmp_unreach_falls_back_to_ip_route_when_xt_reject_missing(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="0:\tfrom all lookup local\n14000:\tfrom all oif rmnet_data0 lookup 1004\n",
+            chain_rules=build_profile_rules("soft"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("soft"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("soft"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+        )
+        client = self._client(fake)
+
+        status = client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+        expected_cidrs = build_unreachable_cidrs(["1.2.3.4"])
+
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(status.icmp_unreach_mode, "ip-route")
+        self.assertEqual(status.fallback, "ip-route-unreachable")
+        self.assertEqual(
+            status.unreachable_routes,
+            tuple(f"unreachable {cidr} table 1004" for cidr in expected_cidrs),
+        )
+        self.assertEqual(fake.unreachable_routes, [(cidr, "1004") for cidr in expected_cidrs])
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.output_rules, [])
+        self.assertEqual(fake.input_rules, [])
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertFalse(fake.tspu_sim_running)
+
+    def test_icmp_unreach_fallback_uses_ip_route_table_when_ip_rule_empty(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="",
+            ip_route_output="default via 10.0.2.2 dev rmnet_data0 table 1004 proto static\n",
+        )
+        status = self._client(fake).apply_profile("icmp-unreach")
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(status.icmp_unreach_mode, "ip-route")
+        self.assertEqual(status.fallback, "ip-route-unreachable")
+        self.assertTrue(all(tbl == "1004" for _, tbl in fake.unreachable_routes))
+
+    def test_icmp_unreach_fallback_rolls_back_routes_on_partial_failure(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=False, fail_ip_route_add_at=3)
+        client = self._client(fake)
+
+        with self.assertRaises(StandError):
+            client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(fake.unreachable_routes, [])
+        del_calls = [call for call in fake.ip_route_calls if call[:1] == ["del"]]
+        self.assertEqual(len(del_calls), 2)
+
+    def test_icmp_unreach_fallback_raises_when_routing_table_unknown(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=False, ip_rule_output="", ip_route_output="")
+        with self.assertRaisesRegex(StandError, "таблицу маршрутизации"):
+            self._client(fake).apply_profile("icmp-unreach")
+        self.assertEqual(fake.unreachable_routes, [])
+
+    def test_icmp_unreach_fallback_reapply_with_different_allow_ips_cleans_stale_routes(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=False)
+        client = self._client(fake)
+
+        client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+        status = client.apply_profile("icmp-unreach", allow_ips=["5.6.7.8"])
+        expected_cidrs = build_unreachable_cidrs(["5.6.7.8"])
+
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(len(fake.unreachable_routes), len(expected_cidrs))
+        self.assertEqual(
+            set(fake.unreachable_routes),
+            {(cidr, "rmnet_data0") for cidr in expected_cidrs},
+        )
+
+    def test_icmp_unreach_fallback_cleans_routes_on_profile_switch_and_off(self) -> None:
+        for target in ("off", "hard", "down", "soft"):
+            with self.subTest(target=target):
+                fake = _FakeAdb(xt_reject_supported=False)
+                client = self._client(fake)
+                client.apply_profile("icmp-unreach")
+                self.assertTrue(fake.unreachable_routes)
+
+                status = client.apply_profile(target)
+                self.assertEqual(status.profile, target)
+                self.assertIsNone(status.fallback)
+                self.assertIsNone(status.icmp_unreach_mode)
+                self.assertEqual(status.unreachable_routes, ())
+                self.assertEqual(fake.unreachable_routes, [])
+
+    def test_icmp_unreach_xt_reject_cleans_stale_unreachable_routes(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=True,
+            unreachable_routes=[("1.0.0.0/8", "rmnet_data0")],
+        )
+        status = self._client(fake).apply_profile("icmp-unreach")
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(status.icmp_unreach_mode, "xt-reject")
+        self.assertIsNone(status.fallback)
+        self.assertEqual(status.unreachable_routes, ())
+        self.assertEqual(fake.unreachable_routes, [])
 
     def test_switching_profiles_never_leaves_cell_traffic_unfiltered(self) -> None:
         transitions = (("soft", "hard"), ("hard", "down"), ("down", "soft"), ("hard", "hard"))
@@ -1497,6 +2012,8 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
                 fake = _FakeAdb(
                     chain_rules=build_profile_rules(old),
                     output_rules=[["-j", "oem_out"], ["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+                    in_chain_rules=build_input_rules(old),
+                    input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
                     nat_chain_rules=build_nat_rules(old) if old == "soft" else None,
                     nat_output_rules=(
                         [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]]
@@ -1517,6 +2034,8 @@ class ApplyProfileTests(_ClientTestMixin, unittest.TestCase):
                     [["-j", "oem_out"], ["-o", "rmnet_data0", "-j", CHAIN_NAME]],
                 )
                 self.assertEqual(fake.chains[CHAIN_NAME], build_profile_rules(new))
+                self.assertEqual(fake.chains[IN_CHAIN_NAME], build_input_rules(new))
+                self.assertEqual(fake.input_rules, [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
                 self.assertNotIn(STAGING_CHAIN, fake.chains)
                 self.assertNotIn(NAT_STAGING_CHAIN, fake.nat_chains)
                 if new == "soft":
@@ -1781,6 +2300,14 @@ class IcmpMuteCleanupTests(_ClientTestMixin, unittest.TestCase):
                         if profile == "off"
                         else [["-o", "rmnet_data0", "-j", CHAIN_NAME]]
                     ),
+                    in_chain_rules=(
+                        None if profile == "off" else build_input_rules(profile)
+                    ),
+                    input_rules=(
+                        []
+                        if profile == "off"
+                        else [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]]
+                    ),
                 )
                 self._seed_mute_chain(fake)
                 self.assertEqual(self._client(fake).status().profile, "custom")
@@ -1825,13 +2352,22 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                 build_nat_rules("soft"),
                 build_input_rules("soft"),
             ),
-            ("hard", build_profile_rules("hard"), None, None),
-            ("down", build_profile_rules("down"), None, None),
+            (
+                "half-bs",
+                build_profile_rules("half-bs"),
+                build_nat_rules("half-bs"),
+                build_input_rules("half-bs"),
+            ),
+            ("hard", build_profile_rules("hard"), None, build_input_rules("hard")),
+            ("down", build_profile_rules("down"), None, build_input_rules("down")),
             ("custom", [["-p", "tcp", "--dport", "80", "-j", "DROP"]], None, None),
             ("custom", build_profile_rules("soft"), None, build_input_rules("soft")),
             ("custom", build_profile_rules("soft"), build_nat_rules("soft"), None),
-            ("custom", build_profile_rules("hard"), build_nat_rules("soft"), None),
-            ("custom", build_profile_rules("hard"), None, build_input_rules("soft")),
+            ("custom", build_profile_rules("half-bs"), None, build_input_rules("half-bs")),
+            ("custom", build_profile_rules("half-bs"), build_nat_rules("half-bs"), None),
+            ("custom", build_profile_rules("hard"), build_nat_rules("soft"), build_input_rules("hard")),
+            ("custom", build_profile_rules("hard"), None, None),
+            ("custom", build_profile_rules("down"), None, None),
         )
         for expected, rules, nat_rules, in_rules in cases:
             fake = _FakeAdb(
@@ -1849,6 +2385,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
                     if nat_rules is not None
                     else None
                 ),
+                tspu_sim_pid=4242 if nat_rules is not None else None,
             )
             with self.subTest(
                 expected=expected,
@@ -1889,6 +2426,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             with self.subTest(case="missing_filter_jump", profile=profile):
                 fake = _FakeAdb(
                     chain_rules=build_profile_rules(profile),
+                    in_chain_rules=build_input_rules(profile),
+                    input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
                     nat_chain_rules=build_nat_rules(profile) if profile == "soft" else None,
                     nat_output_rules=(
                         [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]]
@@ -1902,8 +2441,19 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         fake_wrong_filter_if = _FakeAdb(
             chain_rules=build_profile_rules("hard"),
             output_rules=[["-o", "radio0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("hard"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
         )
         self.assertEqual(self._client(fake_wrong_filter_if).status().profile, "custom")
+
+        # В hard прыжок INPUT висит на чужом интерфейсе -> custom.
+        fake_hard_wrong_in_if = _FakeAdb(
+            chain_rules=build_profile_rules("hard"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("hard"),
+            input_rules=[["-i", "radio0", "-j", IN_CHAIN_NAME]],
+        )
+        self.assertEqual(self._client(fake_hard_wrong_in_if).status().profile, "custom")
 
         # В soft цепочка nat есть, но прыжка OUTPUT -> RUMAP_WL_NAT нет -> custom.
         fake_missing_nat_jump = _FakeAdb(
@@ -1989,6 +2539,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             nat_chain_rules=build_nat_rules("soft"),
             nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
             wifi_on=True,
         )
 
@@ -2011,6 +2562,8 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             connectivity=_connectivity(CELL_BLOCK, VPN_BLOCK),
             chain_rules=build_profile_rules("hard"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("hard"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             wifi_on=False,
         )
         status = self._client(fake).status()
@@ -2027,6 +2580,13 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(
             extract_allowed_ips(_rule_lines(rules)),
             (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"),
+        )
+
+    def test_extract_allowed_ips_preserves_cidr_and_ignores_safety_networks(self) -> None:
+        rules = build_profile_rules("soft", ["192.168.1.5/24", "1.2.3.4"])
+        self.assertEqual(
+            extract_allowed_ips(_rule_lines(rules)),
+            (*DEFAULT_WHITELISTED_IPS, "192.168.1.0/24", "1.2.3.4"),
         )
 
     def test_parses_real_android_iptables_s_output_for_all_profiles(self) -> None:
@@ -2078,15 +2638,33 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
             "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
             "-A RUMAP_WL -p tcp -m tcp --dport 443 -j DROP",
-            "-A RUMAP_WL -d 77.88.55.242/32 -p icmp -m icmp --icmp-type 8 -j RETURN",
-            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP",
+        ]
+        real_hard_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
         ]
         real_down = [
             "-N RUMAP_WL",
             "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
             "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
             "-A RUMAP_WL -p tcp -m tcp --dport 443 -j DROP",
-            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8/0 -j DROP",
+        ]
+        real_down_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0/0 -j DROP",
+        ]
+        legacy_hard_output_drop = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -p tcp -m tcp --dport 443 -j DROP",
+            "-A RUMAP_WL -d 77.88.55.242/32 -p icmp -m icmp --icmp-type 8 -j RETURN",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j DROP",
         ]
         self.assertEqual(detect_profile(real_soft), "soft")
         self.assertEqual(detect_profile(real_soft, real_soft_nat), "soft")
@@ -2101,10 +2679,109 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(detect_profile(real_soft, real_soft_nat_wrong_mark), "custom")
         self.assertEqual(detect_profile(real_soft, []), "custom")
         self.assertEqual(extract_allowed_ips(real_soft), ("77.88.55.242", "1.2.3.4"))
-        self.assertEqual(detect_profile(real_hard, []), "hard")
-        self.assertEqual(extract_allowed_ips(real_hard), ("77.88.55.242",))
-        self.assertEqual(detect_profile(real_down, []), "down")
-        self.assertEqual(extract_allowed_ips(real_down), ())
+        self.assertEqual(detect_profile(real_hard, [], in_rule_lines=real_hard_in), "hard")
+        self.assertEqual(detect_profile(real_hard, [], in_rule_lines=[]), "custom")
+        self.assertEqual(detect_profile(legacy_hard_output_drop, [], in_rule_lines=[]), "custom")
+        self.assertEqual(extract_allowed_ips(real_hard_in), ("77.88.55.242",))
+        self.assertEqual(detect_profile(real_down, [], in_rule_lines=real_down_in), "down")
+        self.assertEqual(extract_allowed_ips(real_down_in), ())
+        real_icmp_unreach = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL -j REJECT --reject-with icmp-net-unreachable",
+        ]
+        self.assertEqual(detect_profile(real_icmp_unreach, [], in_rule_lines=[]), "icmp-unreach")
+        self.assertEqual(extract_allowed_ips(real_icmp_unreach), ("77.88.55.242",))
+        self.assertEqual(
+            detect_profile(real_icmp_unreach, real_soft_nat, in_rule_lines=[]),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile(real_icmp_unreach, [], in_rule_lines=real_down_in),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile([], [], in_rule_lines=[], unreachable_routes=["unreachable 1.0.0.0/8 table rmnet_data0"]),
+            "icmp-unreach",
+        )
+        self.assertEqual(
+            detect_profile(real_icmp_unreach, [], in_rule_lines=[], unreachable_routes=["unreachable 1.0.0.0/8 table rmnet_data0"]),
+            "custom",
+        )
+
+    def test_status_detects_icmp_unreach_ip_route_fallback_and_custom_mismatches(self) -> None:
+        cidrs = build_unreachable_cidrs(["1.2.3.4"])
+        fake = _FakeAdb(
+            unreachable_routes=[(cidr, "rmnet_data0") for cidr in cidrs],
+        )
+        status = self._client(fake).status()
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(status.icmp_unreach_mode, "ip-route")
+        self.assertEqual(status.fallback, "ip-route-unreachable")
+        self.assertEqual(len(status.unreachable_routes), len(cidrs))
+
+        wrong_table = _FakeAdb(
+            unreachable_routes=[("1.0.0.0/8", "wlan0")],
+        )
+        wrong_status = self._client(wrong_table).status()
+        self.assertEqual(wrong_status.profile, "custom")
+        self.assertIsNone(wrong_status.icmp_unreach_mode)
+        self.assertIsNone(wrong_status.fallback)
+        self.assertEqual(wrong_status.unreachable_routes, ("unreachable 1.0.0.0/8 table wlan0",))
+
+        disconnected_cell = _FakeAdb(
+            connectivity=_connectivity(WIFI_BLOCK),
+            unreachable_routes=[("1.0.0.0/8", "rmnet_data0")],
+        )
+        disc_status = self._client(disconnected_cell).status()
+        self.assertEqual(disc_status.profile, "custom")
+        self.assertEqual(disc_status.unreachable_routes, ("unreachable 1.0.0.0/8 table rmnet_data0",))
+
+    def test_parses_real_android_iptables_s_output_for_half_bs_with_cidr(self) -> None:
+        real_half_bs = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.0.0/18 -j RETURN",
+            "-A RUMAP_WL -d 198.51.100.0/24 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            "-A RUMAP_WL -j RUMAP_WL_HALF_BS",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
+        ]
+        real_half_bs_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.0.0/18 -j RETURN",
+            "-A RUMAP_WL_IN -s 198.51.100.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
+        ]
+        real_half_bs_nat = [
+            "-N RUMAP_WL_NAT",
+            "-A RUMAP_WL_NAT -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_NAT -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_NAT -m mark --mark 0x55 -j RETURN",
+            "-A RUMAP_WL_NAT -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 18443",
+            "-A RUMAP_WL_NAT -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 18443",
+        ]
+        self.assertEqual(detect_profile(real_half_bs), "half-bs")
+        self.assertEqual(
+            detect_profile(real_half_bs, real_half_bs_nat, in_rule_lines=real_half_bs_in),
+            "half-bs",
+        )
+        self.assertEqual(
+            extract_allowed_ips(real_half_bs),
+            ("77.88.0.0/18", "198.51.100.0/24", "1.2.3.4"),
+        )
+        missing_cidr_in = [line for line in real_half_bs_in if "198.51.100.0/24" not in line]
+        self.assertEqual(
+            detect_profile(real_half_bs, real_half_bs_nat, in_rule_lines=missing_cidr_in),
+            "custom",
+        )
 
     def test_status_includes_rate_limits_from_control_endpoint(self) -> None:
         control_status = {
@@ -2364,7 +3041,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             tuple(_rule_lines(build_nat_rules("soft", port=19443), chain=NAT_CHAIN_NAME)),
         )
 
-        # Процесс упал или не запущен, но правила soft остались -> running=False, pid=None.
+        # Процесс упал или не запущен, но правила soft остались -> custom, running=False, pid=None.
         fake_stopped = _FakeAdb(
             chain_rules=build_profile_rules("soft"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
@@ -2375,7 +3052,7 @@ class StatusTests(_ClientTestMixin, unittest.TestCase):
             tspu_sim_pid=None,
         )
         st_stopped = self._client(fake_stopped).status()
-        self.assertEqual(st_stopped.profile, "soft")
+        self.assertEqual(st_stopped.profile, "custom")
         self.assertEqual(
             st_stopped.tspu_sim,
             TspuSimStatus(
@@ -2551,6 +3228,25 @@ class ResetTests(_ClientTestMixin, unittest.TestCase):
                 client.reset()
 
 
+    def test_reset_removes_unreachable_routes_and_raises_when_stubborn(self) -> None:
+        fake = _FakeAdb(
+            unreachable_routes=[("0.0.0.0/1", "1004"), ("128.0.0.0/1", "1004")],
+            wifi_on=False,
+        )
+        status = self._client(fake).reset()
+        self.assertEqual(status.profile, "off")
+        self.assertEqual(status.unreachable_routes, ())
+        self.assertEqual(fake.unreachable_routes, [])
+
+        stubborn = _FakeAdb(
+            unreachable_routes=[("0.0.0.0/1", "1004")],
+            stubborn_unreachable_routes=True,
+            wifi_on=False,
+        )
+        with self.assertRaisesRegex(StandError, "unreachable"):
+            self._client(stubborn).reset()
+
+
 class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
     def _run(self, fake: _FakeAdb, argv: list[str]):
         out = io.StringIO()
@@ -2646,6 +3342,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         fake = _FakeAdb(
             chain_rules=build_profile_rules("hard"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("hard"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
         )
         rc, out, err = self._run(fake, ["net", "status"])
 
@@ -2660,6 +3358,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
             connectivity=CELL_WIFI_VPN,
             chain_rules=build_profile_rules("hard"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("hard"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
         )
         rc, out, _err = self._run(fake, ["net", "status", "--json"])
 
@@ -2953,6 +3653,8 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         fake = _FakeAdb(
             chain_rules=build_profile_rules("down"),
             output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("down"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
             wifi_on=False,
         )
         rc, out, _err = self._run(fake, ["--json", "net", "reset"])
@@ -2964,16 +3666,50 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
         self.assertEqual(fake.svc_calls, ["enable"])
 
     def test_invalid_allow_ip_returns_json_error(self) -> None:
+        for bad in ("300.1.1.1", "0.0.0.0/0", "1.2.3.0/255.255.255.0"):
+            with self.subTest(bad=bad):
+                fake = _FakeAdb()
+                rc, out, _err = self._run(
+                    fake, ["--json", "net", "profile", "soft", "--allow-ip", bad]
+                )
+
+                self.assertEqual(rc, 1)
+                payload = json.loads(out)
+                self.assertFalse(payload["ok"])
+                self.assertIn(bad, payload["error"])
+                self.assertEqual(fake.calls, [])
+
+    def test_profile_half_bs_with_cidr_and_status_text_and_json(self) -> None:
         fake = _FakeAdb()
-        rc, out, _err = self._run(
-            fake, ["--json", "net", "profile", "soft", "--allow-ip", "300.1.1.1"]
+        rc, out, err = self._run(
+            fake,
+            [
+                "--json",
+                "net",
+                "profile",
+                "half-bs",
+                "--allow-ip",
+                "198.51.100.7/24,1.2.3.4",
+            ],
         )
 
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
         payload = json.loads(out)
-        self.assertFalse(payload["ok"])
-        self.assertIn("300.1.1.1", payload["error"])
-        self.assertEqual(fake.calls, [])
+        expected_allow = [*DEFAULT_HALF_BS_PREFIXES, "198.51.100.0/24", "1.2.3.4"]
+        self.assertEqual(payload["profile"], "half-bs")
+        self.assertEqual(payload["allowed_ips"], expected_allow)
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(
+            launched[launched.index("--allow-ips") + 1], ",".join(expected_allow)
+        )
+
+        rc_status, status_text, status_err = self._run(fake, ["net", "status"])
+        self.assertEqual(rc_status, 0)
+        self.assertEqual(status_err, "")
+        self.assertIn("profile: half-bs", status_text)
+        self.assertIn("198.51.100.0/24", status_text)
+        self.assertIn("77.88.0.0/18", status_text)
 
     def test_non_android_platform_is_rejected(self) -> None:
         fake = _FakeAdb()
@@ -2983,8 +3719,1324 @@ class CliIntegrationTests(_ClientTestMixin, unittest.TestCase):
 
         self.assertEqual(rc, 1)
         payload = json.loads(out)
-        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["ok"], False)
         self.assertIn("android", payload["error"])
+
+    def test_cli_tls_reset_profile_set_and_status_rendering(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(
+            fake,
+            ["net", "profile", "tls-reset", "--allow-ip", "1.2.3.4", "--json"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["profile"], "tls-reset")
+        self.assertEqual(payload["tspu_sim"]["block_action"], "rst")
+
+        fake_set = _FakeAdb()
+        rc_set, out_set, err_set = self._run(
+            fake_set,
+            ["net", "set", "tls-reset"],
+        )
+        self.assertEqual(rc_set, 0)
+        self.assertEqual(err_set, "")
+        self.assertIn("profile: tls-reset", out_set)
+        self.assertIn("block_action=rst", out_set)
+
+        fake_status = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=6060,
+            tspu_sim_cmdline=build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                block_action="rst",
+            ),
+            control_status={
+                "preset": "mts",
+                "block_action": "rst",
+                "reset_count": 4,
+                "tcp": {},
+                "icmp": {},
+            },
+        )
+        rc_st, out_st, err_st = self._run(fake_status, ["net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        self.assertIn("profile: tls-reset", out_st)
+        self.assertIn("block_action=rst", out_st)
+        self.assertIn("reset_count=4", out_st)
+
+    def test_icmp_unreach_fallback_cli_text_and_json(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="14000:\tfrom all oif rmnet_data0 lookup 1004\n",
+        )
+        rc, out, err = self._run(fake, ["net", "profile", "icmp-unreach", "--allow-ip", "1.2.3.4"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("profile: icmp-unreach", out)
+        self.assertIn("fallback: ip-route-unreachable", out)
+        self.assertIn("icmp_unreach_mode: ip-route", out)
+        self.assertIn("unreachable_routes:", out)
+        self.assertIn("table 1004", out)
+
+        rc_json, out_json, _ = self._run(fake, ["--json", "net", "status"])
+        self.assertEqual(rc_json, 0)
+        payload = json.loads(out_json)
+        self.assertEqual(payload["profile"], "icmp-unreach")
+        self.assertEqual(payload["fallback"], "ip-route-unreachable")
+        self.assertEqual(payload["icmp_unreach_mode"], "ip-route")
+        self.assertEqual(
+            payload["unreachable_routes"],
+            [f"unreachable {cidr} table 1004" for cidr in build_unreachable_cidrs(["1.2.3.4"])],
+        )
+
+    def test_yota_rst_cli_text_and_json_both_modes(self) -> None:
+        fake_primary = _FakeAdb(xt_reject_supported=True)
+        rc, out, err = self._run(
+            fake_primary,
+            ["net", "profile", "yota-rst", "--allow-ip", "1.2.3.4", "--json"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload_primary = json.loads(out)
+        self.assertEqual(payload_primary["profile"], "yota-rst")
+        self.assertIsNone(payload_primary["fallback"])
+        self.assertFalse(payload_primary["tspu_sim"]["running"])
+
+        fake_fb = _FakeAdb(xt_reject_supported=False)
+        rc_fb, out_fb, err_fb = self._run(
+            fake_fb, ["net", "set", "yota-rst", "--allow-ip", "1.2.3.4"]
+        )
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual(err_fb, "")
+        self.assertIn("profile: yota-rst", out_fb)
+        self.assertIn("fallback: tspu-sim", out_fb)
+        self.assertIn("block_action=rst", out_fb)
+
+        rc_st, out_st, err_st = self._run(fake_fb, ["--json", "net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        payload_fb = json.loads(out_st)
+        self.assertEqual(payload_fb["profile"], "yota-rst")
+        self.assertEqual(payload_fb["fallback"], "tspu-sim")
+        self.assertEqual(payload_fb["tspu_sim"]["block_action"], "rst")
+
+    def test_cli_cgnat_cap_profile_overrides_validation_and_status(self) -> None:
+        fake = _FakeAdb()
+        rc, out, err = self._run(
+            fake,
+            [
+                "--json",
+                "net",
+                "profile",
+                "cgnat-cap",
+                "--allow-ip",
+                "1.2.3.4",
+                "--shape-rate-bps",
+                "50000",
+                "--shape-delay",
+                "25ms",
+                "--shape-jitter",
+                "5ms",
+                "--cgnat-max-tuples",
+                "6",
+                "--cgnat-cooldown",
+                "10s",
+                "--cgnat-over-action",
+                "delay",
+                "--cgnat-over-delay",
+                "1s",
+            ],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["profile"], "cgnat-cap")
+        launched = fake.tspu_sim_launches[-1]
+        self.assertEqual(launched[launched.index("--shape-rate-bps") + 1], "50000")
+        self.assertEqual(launched[launched.index("--shape-delay") + 1], "25ms")
+        self.assertEqual(launched[launched.index("--shape-jitter") + 1], "5ms")
+        self.assertEqual(launched[launched.index("--cgnat-max-tuples") + 1], "6")
+        self.assertEqual(launched[launched.index("--cgnat-cooldown") + 1], "10s")
+        self.assertEqual(launched[launched.index("--cgnat-over-action") + 1], "delay")
+        self.assertEqual(launched[launched.index("--cgnat-over-delay") + 1], "1s")
+
+        # Невалидный флаг отклоняется до вызовов adb.
+        bad_fake = _FakeAdb()
+        rc_bad, out_bad, _ = self._run(
+            bad_fake,
+            ["--json", "net", "profile", "cgnat-cap", "--cgnat-over-action", "invalid"],
+        )
+        self.assertEqual(rc_bad, 1)
+        bad_payload = json.loads(out_bad)
+        self.assertFalse(bad_payload["ok"])
+        self.assertIn("CGNAT", bad_payload["error"])
+        self.assertEqual(bad_fake.calls, [])
+
+        # Текстовый вывод net status отображает cgnat-cap, шейпер и метрики CGNAT.
+        fake.control_status = {
+            "preset": "mts",
+            "block_action": "blackhole",
+            "reset_count": 0,
+            "tcp": {},
+            "icmp": {},
+            "shaper": {
+                "enabled": True,
+                "config": {"rate_bps": 50000, "delay_sec": 0.025, "jitter_sec": 0.005},
+            },
+            "cgnat": {
+                "enabled": True,
+                "active_tuples": 2,
+                "cooldown_tuples": 1,
+                "occupied_tuples": 3,
+                "max_tuples": 6,
+                "drops": 4,
+                "config": {
+                    "max_tuples": 6,
+                    "cooldown_sec": 10.0,
+                    "over_action": "delay",
+                    "over_delay_sec": 1.0,
+                },
+            },
+        }
+        rc_st, out_st, err_st = self._run(fake, ["net", "status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(err_st, "")
+        self.assertIn("profile: cgnat-cap", out_st)
+        self.assertIn("tspu_sim.shaper: enabled=true rate_bps=50000", out_st)
+        self.assertIn(
+            "tspu_sim.cgnat: enabled=true occupied=3/6 active=2 cooldown=1 drops=4 over_action=delay",
+            out_st,
+        )
+
+
+class TlsResetProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_tls_reset_rules_and_block_action_args(self) -> None:
+        self.assertIn("tls-reset", PROFILES)
+        self.assertEqual(normalize_profile(" TLS-RESET "), "tls-reset")
+        self.assertEqual(DEFAULT_BLOCK_ACTION, "blackhole")
+        self.assertEqual(BLOCK_ACTIONS, ("blackhole", "rst", "fin"))
+        self.assertEqual(normalize_block_action(None), "blackhole")
+        self.assertEqual(normalize_block_action(" RST "), "rst")
+        self.assertEqual(normalize_block_action("fin"), "fin")
+        with self.assertRaises(StandError):
+            normalize_block_action("drop")
+
+        self.assertEqual(build_nat_rules("tls-reset"), build_nat_rules("soft"))
+        tls_rules = build_profile_rules("tls-reset", ["1.2.3.4"])
+        self.assertIn(["-j", TLS_RESET_MARKER_CHAIN], tls_rules)
+        self.assertNotEqual(tls_rules, build_profile_rules("soft", ["1.2.3.4"]))
+        self.assertEqual(
+            [rule for rule in tls_rules if rule != ["-j", TLS_RESET_MARKER_CHAIN]],
+            build_profile_rules("soft", ["1.2.3.4"]),
+        )
+        self.assertEqual(
+            build_input_rules("tls-reset", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+
+        argv = build_tspu_sim_args(
+            allow_ips=("77.88.55.242",),
+            cell_interface="rmnet_data0",
+            block_action="rst",
+        )
+        self.assertEqual(argv[argv.index("--block-action") + 1], "rst")
+        self.assertEqual(parse_tspu_sim_cmdline(argv), (TSPU_SIM_PORT, "ip-only", ()))
+        self.assertEqual(parse_tspu_sim_block_action(argv), "rst")
+        self.assertIsNone(
+            parse_tspu_sim_block_action([TSPU_SIM_REMOTE_BIN, "--listen", ":18443"])
+        )
+        self.assertEqual(
+            parse_tspu_sim_block_action(
+                [
+                    TSPU_SIM_REMOTE_BIN,
+                    "--block-action",
+                    "fin",
+                    "--block-action=rst",
+                ]
+            ),
+            "rst",
+        )
+
+    def test_detect_profile_and_status_distinguish_tls_reset_from_soft(self) -> None:
+        soft_rules = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_profile_rules("soft")]
+        soft_in = [f"-A {IN_CHAIN_NAME} {' '.join(r)}" for r in build_input_rules("soft")]
+        soft_nat = [f"-A {NAT_CHAIN_NAME} {' '.join(r)}" for r in build_nat_rules("soft")]
+
+        self.assertEqual(
+            detect_profile(soft_rules, soft_nat, in_rule_lines=soft_in),
+            "soft",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="blackhole",
+            ),
+            "soft",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="rst",
+            ),
+            "tls-reset",
+        )
+        self.assertEqual(
+            detect_profile(
+                soft_rules,
+                soft_nat,
+                in_rule_lines=soft_in,
+                block_action="fin",
+            ),
+            "custom",
+        )
+
+        # Статус по --block-action rst в cmdline и control API с reset_count.
+        tls_cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            block_action="rst",
+        )
+        fake_tls = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5151,
+            tspu_sim_cmdline=tls_cmdline,
+            control_status={
+                "preset": "mts",
+                "block_action": "rst",
+                "reset_count": 7,
+                "tcp": {},
+                "icmp": {},
+            },
+        )
+        fake_tls.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake_tls.input_rules.append(["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN])
+
+        st = self._client(fake_tls).status()
+        self.assertEqual(st.profile, "tls-reset")
+        self.assertEqual(st.tspu_sim.block_action, "rst")
+        self.assertEqual(st.tspu_sim.reset_count, 7)
+        payload = st.to_dict()
+        self.assertEqual(payload["tspu_sim"]["block_action"], "rst")
+        self.assertEqual(payload["tspu_sim"]["reset_count"], 7)
+
+        # Даже если control API отключён (--control-listen ""), tls-reset определяется по cmdline.
+        tls_no_ctrl_cmdline = [
+            TSPU_SIM_REMOTE_BIN,
+            "--listen",
+            f":{TSPU_SIM_PORT}",
+            "--control-listen",
+            "",
+            "--block-action",
+            "rst",
+        ]
+        fake_no_ctrl = _FakeAdb(
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5252,
+            tspu_sim_cmdline=tls_no_ctrl_cmdline,
+        )
+        st_no_ctrl = self._client(fake_no_ctrl).status()
+        self.assertEqual(st_no_ctrl.profile, "tls-reset")
+        self.assertEqual(st_no_ctrl.tspu_sim.block_action, "rst")
+        self.assertIsNone(st_no_ctrl.tspu_sim.reset_count)
+        self.assertNotIn("reset_count", st_no_ctrl.to_dict()["tspu_sim"])
+
+    def test_apply_switch_and_cleanup_tls_reset_profile(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+
+        status = client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        self.assertEqual(status.profile, "tls-reset")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertEqual(status.tspu_sim.block_action, "rst")
+        self.assertEqual(len(fake.tspu_sim_launches), 1)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--block-action") + 1], "rst")
+        self.assertEqual(
+            fake.jumps_to_nat_chain(),
+            [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("tls-reset"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME], build_profile_rules("tls-reset", ["1.2.3.4"])
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("tls-reset", ["1.2.3.4"])
+        )
+
+        # Переключение tls-reset -> soft снимает --block-action rst.
+        soft_status = client.apply_profile("soft", allow_ips=["1.2.3.4"])
+        self.assertEqual(soft_status.profile, "soft")
+        self.assertIsNone(soft_status.tspu_sim.block_action)
+        self.assertNotIn("--block-action", fake.tspu_sim_launches[1])
+
+        # Повторный tls-reset -> сброс в off полностью чистит NAT, filter, input и останавливает tspu-sim.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertFalse(off_status.tspu_sim.running)
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.output_rules, [])
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [])
+
+        # Переключение tls-reset -> hard снимает NAT и останавливает tspu-sim, сохраняя INPUT-цепочку для ICMP echo-reply DROP.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        hard_status = client.apply_profile("hard", allow_ips=["1.2.3.4"])
+        self.assertEqual(hard_status.profile, "hard")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertIn(IN_CHAIN_NAME, fake.chains)
+        self.assertEqual(fake.input_rules, [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
+
+        # Полный reset() из tls-reset также останавливает tspu-sim и чистит все таблицы.
+        client.apply_profile("tls-reset", allow_ips=["1.2.3.4"])
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+
+
+class IcmpUnreachSafetyFixTests(unittest.TestCase):
+    def test_parse_cell_routing_table_never_falls_back_to_main(self) -> None:
+        self.assertIsNone(
+            parse_cell_routing_table(
+                "14000:\tfrom all oif rmnet_data0 lookup main\n",
+                "default via 10.0.2.2 dev rmnet_data0 table main\ndefault via 10.0.2.2 dev rmnet_data0\n",
+                cell_interface="rmnet_data0",
+            )
+        )
+
+    def test_read_ip_route_table_all_raises_on_nonzero_exit(self) -> None:
+        fake = _FakeAdb()
+        orig_run = fake.run
+
+        def failing_run(argv: Sequence[str], **kwargs: Any) -> CommandResult:
+            joined = " ".join(argv)
+            if "ip route show table all" in joined:
+                return CommandResult(
+                    returncode=2,
+                    stdout=b"",
+                    stderr=b"ip route failed",
+                )
+            return orig_run(argv, **kwargs)
+
+        fake.run = failing_run  # type: ignore[method-assign]
+        client = NetEmulationClient(
+            adb_bin="/fake/adb",
+            go_bin="/fake/go",
+            runner=fake,
+            device="127.0.0.1:15565",
+        )
+        with self.assertRaises(StandError):
+            client.status()
+
+    def test_reapply_icmp_unreach_partial_failure_rolls_back_all_existing_routes(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="14000:\tfrom all oif rmnet_data0 lookup 1004\n",
+        )
+        client = NetEmulationClient(
+            adb_bin="/fake/adb",
+            go_bin="/fake/go",
+            runner=fake,
+            device="127.0.0.1:15565",
+        )
+        client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+        self.assertTrue(fake.unreachable_routes)
+
+        fake.fail_ip_route_add_at = 2
+        with self.assertRaises(StandError):
+            client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4", "5.6.7.8"])
+        self.assertEqual(fake.unreachable_routes, [])
+
+
+class YotaRstProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_yota_rst_rules_and_nat_order(self) -> None:
+        self.assertIn("yota-rst", PROFILES)
+        self.assertEqual(normalize_profile(" YOTA-RST "), "yota-rst")
+        self.assertEqual(YOTA_RST_MARKER_CHAIN, "RUMAP_WL_YOTA_RST")
+
+        self.assertEqual(build_nat_rules("yota-rst"), [])
+        self.assertEqual(build_nat_rules("yota-rst", fallback=True), build_nat_rules("soft"))
+
+        primary_rules = build_profile_rules("yota-rst", ["1.2.3.4"])
+        self.assertEqual(
+            primary_rules,
+            [
+                ["-d", "127.0.0.0/8", "-j", "RETURN"],
+                ["-d", "10.0.2.0/24", "-j", "RETURN"],
+                *[ ["-d", ip, "-j", "RETURN"] for ip in DEFAULT_WHITELISTED_IPS ],
+                ["-d", "1.2.3.4", "-j", "RETURN"],
+                ["-p", "udp", "--dport", "443", "-j", "DROP"],
+                ["-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"],
+            ],
+        )
+
+        fallback_rules = build_profile_rules("yota-rst", ["1.2.3.4"], fallback=True)
+        self.assertIn(["-j", YOTA_RST_MARKER_CHAIN], fallback_rules)
+        self.assertEqual(
+            fallback_rules,
+            [
+                ["-d", "127.0.0.0/8", "-j", "RETURN"],
+                ["-d", "10.0.2.0/24", "-j", "RETURN"],
+                *[ ["-d", ip, "-j", "RETURN"] for ip in DEFAULT_WHITELISTED_IPS ],
+                ["-d", "1.2.3.4", "-j", "RETURN"],
+                ["-p", "udp", "--dport", "443", "-j", "DROP"],
+                ["-j", YOTA_RST_MARKER_CHAIN],
+                [
+                    "-p",
+                    "icmp",
+                    "--icmp-type",
+                    "echo-request",
+                    "-j",
+                    "NFLOG",
+                    "--nflog-group",
+                    str(TSPU_SIM_ICMP_NFLOG_GROUP),
+                ],
+            ],
+        )
+
+        self.assertEqual(
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+
+    def test_detect_profile_yota_rst_primary_and_fallback(self) -> None:
+        real_yota_primary = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            "-A RUMAP_WL -p tcp -m tcp -j REJECT --reject-with tcp-reset",
+        ]
+        real_yota_in = [
+            "-N RUMAP_WL_IN",
+            "-A RUMAP_WL_IN -s 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL_IN -s 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL_IN -s 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL_IN -s 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL_IN -p icmp -m icmp --icmp-type 0 -j DROP",
+        ]
+        real_nat = _rule_lines(build_nat_rules("soft"), NAT_CHAIN_NAME)
+
+        self.assertEqual(detect_profile(real_yota_primary), "yota-rst")
+        self.assertEqual(
+            detect_profile(real_yota_primary, [], in_rule_lines=real_yota_in),
+            "yota-rst",
+        )
+        self.assertEqual(extract_allowed_ips(real_yota_primary), ("77.88.55.242", "1.2.3.4"))
+        # Если в primary-пути одновременно висит NAT REDIRECT -> custom (нарушен порядок L4 SYN->RST).
+        self.assertEqual(
+            detect_profile(real_yota_primary, real_nat, in_rule_lines=real_yota_in),
+            "custom",
+        )
+        # Если отсутствует INPUT-цепочка или safety-правила или udp DROP -> custom.
+        self.assertEqual(detect_profile(real_yota_primary, [], in_rule_lines=[]), "custom")
+        self.assertEqual(
+            detect_profile(
+                [line for line in real_yota_primary if "127.0.0.0/8" not in line],
+                [],
+                in_rule_lines=real_yota_in,
+            ),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile(
+                [line for line in real_yota_primary if "--dport 443" not in line],
+                [],
+                in_rule_lines=real_yota_in,
+            ),
+            "custom",
+        )
+
+        # Fallback-режим yota-rst (через tspu-sim --block-action rst + RUMAP_WL_YOTA_RST)
+        # однозначно отличается от tls-reset, soft и half-bs.
+        real_yota_fallback = [
+            "-N RUMAP_WL",
+            "-A RUMAP_WL -d 127.0.0.0/8 -j RETURN",
+            "-A RUMAP_WL -d 10.0.2.0/24 -j RETURN",
+            "-A RUMAP_WL -d 77.88.55.242/32 -j RETURN",
+            "-A RUMAP_WL -d 1.2.3.4/32 -j RETURN",
+            "-A RUMAP_WL -p udp -m udp --dport 443 -j DROP",
+            f"-A RUMAP_WL -j {YOTA_RST_MARKER_CHAIN}",
+            "-A RUMAP_WL -p icmp -m icmp --icmp-type 8 -j NFLOG --nflog-group 42",
+        ]
+        self.assertEqual(
+            detect_profile(
+                real_yota_fallback,
+                real_nat,
+                in_rule_lines=real_yota_in,
+                block_action="rst",
+            ),
+            "yota-rst",
+        )
+        self.assertEqual(
+            detect_profile(real_yota_fallback, real_nat, in_rule_lines=real_yota_in),
+            "yota-rst",
+        )
+        self.assertEqual(
+            detect_profile(
+                real_yota_fallback,
+                real_nat,
+                in_rule_lines=real_yota_in,
+                block_action="blackhole",
+            ),
+            "custom",
+        )
+        self.assertEqual(
+            detect_profile(real_yota_fallback, [], in_rule_lines=real_yota_in, block_action="rst"),
+            "custom",
+        )
+
+        # tls-reset без маркерной цепочки не путается с yota-rst.
+        real_tls_reset = _rule_lines(build_profile_rules("tls-reset", ["1.2.3.4"]), CHAIN_NAME)
+        real_tls_in = _rule_lines(build_input_rules("tls-reset", ["1.2.3.4"]), IN_CHAIN_NAME)
+        self.assertEqual(
+            detect_profile(real_tls_reset, real_nat, in_rule_lines=real_tls_in, block_action="rst"),
+            "tls-reset",
+        )
+
+    def test_yota_rst_uses_xt_reject_before_redirect_when_supported(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=True,
+            chain_rules=build_profile_rules("tls-reset"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("tls-reset"),
+            input_rules=[
+                ["-i", "rmnet_data0", "-j", IN_CHAIN_NAME],
+                ["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN],
+            ],
+            nat_chain_rules=build_nat_rules("tls-reset"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=5151,
+            tspu_sim_cmdline=build_tspu_sim_args(
+                allow_ips=DEFAULT_WHITELISTED_IPS,
+                cell_interface="rmnet_data0",
+                block_action="rst",
+            ),
+        )
+        fake.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake.chains[HALF_BS_MARKER_CHAIN] = []
+        client = self._client(fake)
+
+        status = client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "yota-rst")
+        self.assertIsNone(status.fallback)
+        self.assertFalse(status.tspu_sim.running)
+        self.assertEqual(status.allowed_ips, (*DEFAULT_WHITELISTED_IPS, "1.2.3.4"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(fake.jumps_to_chain(), [["-o", "rmnet_data0", "-j", CHAIN_NAME]])
+        self.assertEqual(fake.jumps_to_in_chain(), [["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]])
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertEqual(fake.nat_output_rules, [])
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+        self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(HALF_BS_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(ICMP_MUTE_CHAIN, fake.chains)
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertIn(
+            ["-w", "5", "-A", PROBE_CHAIN, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"],
+            fake.iptables_calls,
+        )
+        self.assertTrue(fake.effective_history)
+        self.assertTrue(all(snapshot for snapshot in fake.effective_history))
+
+        # Наличие NAT или ICMP_MUTE_CHAIN при primary yota-rst делает статус custom.
+        fake.nat_chains[NAT_CHAIN_NAME] = build_nat_rules("soft")
+        self.assertEqual(client.status().profile, "custom")
+
+    def test_yota_rst_falls_back_to_tspu_sim_rst_when_xt_reject_missing(self) -> None:
+        fake = _FakeAdb(xt_reject_supported=False)
+        client = self._client(fake)
+
+        status = client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "yota-rst")
+        self.assertEqual(status.fallback, "tspu-sim")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertEqual(status.tspu_sim.block_action, "rst")
+        self.assertTrue(status.tspu_sim.instant_reset)
+        self.assertEqual(len(fake.tspu_sim_launches), 1)
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--block-action") + 1], "rst")
+        self.assertIn("--instant-reset", launched)
+        self.assertEqual(launched[launched.index("--rate-limit") + 1], "off")
+        self.assertIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+        self.assertEqual(
+            fake.chains[CHAIN_NAME],
+            build_profile_rules("yota-rst", ["1.2.3.4"], fallback=True),
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME],
+            build_input_rules("yota-rst", ["1.2.3.4"]),
+        )
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("yota-rst", fallback=True))
+        self.assertEqual(
+            fake.jumps_to_nat_chain(),
+            [["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+        )
+        self.assertNotIn(PROBE_CHAIN, fake.chains)
+
+        # Динамическая ICMP-немота в fallback-режиме допустима на INPUT и не ломает статус yota-rst.
+        fake.chains[ICMP_MUTE_CHAIN] = [["-j", "DROP"]]
+        fake.input_rules.append(["-i", "rmnet_data0", "-p", "icmp", "-j", ICMP_MUTE_CHAIN])
+        st_with_mute = client.status()
+        self.assertEqual(st_with_mute.profile, "yota-rst")
+        self.assertEqual(st_with_mute.fallback, "tspu-sim")
+
+        # Несовпадение порта tspu-sim или отсутствие NAT-прыжка -> custom.
+        fake.nat_output_rules.clear()
+        self.assertEqual(client.status().profile, "custom")
+
+    def test_yota_rst_switch_cleanup_and_rollback(self) -> None:
+        for xt_supported in (True, False):
+            for target in ("off", "soft", "tls-reset", "hard"):
+                with self.subTest(xt_supported=xt_supported, target=target):
+                    fake = _FakeAdb(xt_reject_supported=xt_supported)
+                    client = self._client(fake)
+                    client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+
+                    next_status = client.apply_profile(target, allow_ips=["1.2.3.4"])
+                    self.assertEqual(next_status.profile, target)
+                    self.assertIsNone(next_status.fallback)
+                    self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+                    if target == "off":
+                        self.assertFalse(fake.tspu_sim_running)
+                        self.assertNotIn(CHAIN_NAME, fake.chains)
+                        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+                        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+                        self.assertEqual(fake.output_rules, [])
+                        self.assertEqual(fake.input_rules, [])
+                        self.assertEqual(fake.nat_output_rules, [])
+
+            with self.subTest(case="reset", xt_supported=xt_supported):
+                fake = _FakeAdb(xt_reject_supported=xt_supported)
+                client = self._client(fake)
+                client.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+                reset_status = client.reset()
+                self.assertEqual(reset_status.profile, "off")
+                self.assertIsNone(reset_status.fallback)
+                self.assertFalse(fake.tspu_sim_running)
+                self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake.chains)
+                self.assertNotIn(CHAIN_NAME, fake.chains)
+                self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+                self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+
+        # При падении в fallback-режиме (например, не прошёл _replace_input_chain) всё откатывается.
+        fake_fail = _FakeAdb(xt_reject_supported=False)
+        client_fail = self._client(fake_fail)
+        with mock.patch.object(
+            client_fail, "_replace_input_chain", side_effect=StandError("input failed")
+        ):
+            with self.assertRaisesRegex(StandError, "input failed"):
+                client_fail.apply_profile("yota-rst", allow_ips=["1.2.3.4"])
+        self.assertFalse(fake_fail.tspu_sim_running)
+        self.assertNotIn(YOTA_RST_MARKER_CHAIN, fake_fail.chains)
+        self.assertNotIn(CHAIN_NAME, fake_fail.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake_fail.nat_chains)
+
+
+class CgnatCapProfileTests(_ClientTestMixin, unittest.TestCase):
+    def test_cgnat_cap_options_defaults_overrides_validation_and_rules(self) -> None:
+        self.assertIn("cgnat-cap", PROFILES)
+        self.assertEqual(normalize_profile(" CGNAT-CAP "), "cgnat-cap")
+        self.assertEqual(CGNAT_OVER_ACTIONS, ("blackhole", "rst", "fin", "delay"))
+        self.assertEqual(normalize_cgnat_over_action(None), DEFAULT_CGNAT_OVER_ACTION)
+        self.assertEqual(normalize_cgnat_over_action(" DELAY "), "delay")
+        with self.assertRaises(StandError):
+            normalize_cgnat_over_action("drop")
+
+        defaults = normalize_cgnat_cap_options(apply_defaults=True)
+        self.assertEqual(defaults.shape_rate_bps, DEFAULT_CGNAT_SHAPE_RATE_BPS)
+        self.assertEqual(defaults.shape_delay, DEFAULT_CGNAT_SHAPE_DELAY)
+        self.assertEqual(defaults.shape_jitter, DEFAULT_CGNAT_SHAPE_JITTER)
+        self.assertEqual(defaults.cgnat_max_tuples, DEFAULT_CGNAT_MAX_TUPLES)
+        self.assertEqual(defaults.cgnat_cooldown, DEFAULT_CGNAT_COOLDOWN)
+        self.assertEqual(defaults.cgnat_over_action, DEFAULT_CGNAT_OVER_ACTION)
+        self.assertEqual(defaults.cgnat_over_delay, DEFAULT_CGNAT_OVER_DELAY)
+
+        argv = build_tspu_sim_args(
+            allow_ips=("77.88.55.242",),
+            cell_interface="rmnet_data0",
+            cgnat_cap=CgnatCapOptions(
+                shape_rate_bps=65536,
+                shape_delay="50ms",
+                shape_jitter=0.01,
+                cgnat_max_tuples=8,
+                cgnat_cooldown=10,
+                cgnat_over_action="delay",
+                cgnat_over_delay="1500ms",
+            ),
+        )
+        self.assertEqual(argv[argv.index("--shape-rate-bps") + 1], "65536")
+        self.assertEqual(argv[argv.index("--shape-delay") + 1], "50ms")
+        self.assertEqual(argv[argv.index("--shape-jitter") + 1], "0.01s")
+        self.assertEqual(argv[argv.index("--cgnat-max-tuples") + 1], "8")
+        self.assertEqual(argv[argv.index("--cgnat-cooldown") + 1], "10s")
+        self.assertEqual(argv[argv.index("--cgnat-over-action") + 1], "delay")
+        self.assertEqual(argv[argv.index("--cgnat-over-delay") + 1], "1500ms")
+        self.assertEqual(parse_tspu_sim_cmdline(argv), (TSPU_SIM_PORT, "ip-only", ()))
+
+        shaper_cfg, cgnat_cfg = parse_tspu_sim_cgnat_cap(argv)
+        self.assertEqual(
+            shaper_cfg,
+            {
+                "enabled": True,
+                "config": {"rate_bps": 65536, "delay_sec": 0.05, "jitter_sec": 0.01},
+            },
+        )
+        self.assertEqual(
+            cgnat_cfg,
+            {
+                "enabled": True,
+                "max_tuples": 8,
+                "config": {
+                    "max_tuples": 8,
+                    "cooldown_sec": 10.0,
+                    "over_action": "delay",
+                    "over_delay_sec": 1.5,
+                },
+            },
+        )
+        self.assertEqual(parse_tspu_sim_cgnat_cap([TSPU_SIM_REMOTE_BIN, "--listen", ":18443"]), (None, None))
+
+        for bad in (
+            CgnatCapOptions(shape_rate_bps=-1),
+            CgnatCapOptions(shape_rate_bps=True),  # type: ignore[arg-type]
+            CgnatCapOptions(shape_delay="-5ms"),
+            CgnatCapOptions(shape_jitter=-0.1),
+            CgnatCapOptions(cgnat_max_tuples=-1),
+            CgnatCapOptions(cgnat_cooldown="bogus"),
+            CgnatCapOptions(cgnat_over_action="reject"),
+            CgnatCapOptions(cgnat_over_action="delay", cgnat_over_delay="0s"),
+            CgnatCapOptions(cgnat_max_tuples=4, cgnat_over_action="delay", cgnat_over_delay=0),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(StandError):
+                    normalize_cgnat_cap_options(bad)
+
+        # cgnat_max_tuples=0 отключает лимит, поэтому zero over_delay допустим.
+        disabled = normalize_cgnat_cap_options(
+            CgnatCapOptions(cgnat_max_tuples=0, cgnat_over_action="delay", cgnat_over_delay=0)
+        )
+        self.assertEqual(disabled.cgnat_max_tuples, 0)
+
+        self.assertEqual(build_nat_rules("cgnat-cap"), build_nat_rules("soft"))
+        self.assertEqual(
+            build_input_rules("cgnat-cap", ["1.2.3.4"]),
+            build_input_rules("soft", ["1.2.3.4"]),
+        )
+        cgnat_rules = build_profile_rules("cgnat-cap", ["1.2.3.4"])
+        self.assertIn(["-j", CGNAT_CAP_MARKER_CHAIN], cgnat_rules)
+
+    def test_detect_profile_and_status_for_cgnat_cap_with_and_without_control_api(self) -> None:
+        cgnat_rules = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_profile_rules("cgnat-cap")]
+        cgnat_in = [f"-A {IN_CHAIN_NAME} {' '.join(r)}" for r in build_input_rules("cgnat-cap")]
+        cgnat_nat = [f"-A {NAT_CHAIN_NAME} {' '.join(r)}" for r in build_nat_rules("cgnat-cap")]
+
+        self.assertEqual(
+            detect_profile(cgnat_rules, cgnat_nat, in_rule_lines=cgnat_in),
+            "cgnat-cap",
+        )
+        self.assertEqual(
+            detect_profile(cgnat_rules, cgnat_nat, in_rule_lines=cgnat_in, block_action="rst"),
+            "custom",
+        )
+
+        # Статус с live-метриками из control API /status.
+        cmdline = build_tspu_sim_args(
+            allow_ips=DEFAULT_WHITELISTED_IPS,
+            cell_interface="rmnet_data0",
+            cgnat_cap=CgnatCapOptions(),
+        )
+        live_shaper = {
+            "enabled": True,
+            "config": {"rate_bps": 131072, "delay_sec": 0.04, "jitter_sec": 0.01},
+        }
+        live_cgnat = {
+            "enabled": True,
+            "active_tuples": 4,
+            "cooldown_tuples": 12,
+            "occupied_tuples": 16,
+            "max_tuples": 16,
+            "drops": 5,
+            "config": {
+                "max_tuples": 16,
+                "cooldown_sec": 15.0,
+                "over_action": "blackhole",
+                "over_delay_sec": 2.0,
+            },
+        }
+        fake_live = _FakeAdb(
+            chain_rules=build_profile_rules("cgnat-cap"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("cgnat-cap"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("cgnat-cap"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=7070,
+            tspu_sim_cmdline=cmdline,
+            control_status={
+                "preset": "mts",
+                "block_action": "blackhole",
+                "reset_count": 0,
+                "tcp": {},
+                "icmp": {},
+                "shaper": live_shaper,
+                "cgnat": live_cgnat,
+            },
+        )
+        st = self._client(fake_live).status()
+        self.assertEqual(st.profile, "cgnat-cap")
+        self.assertEqual(st.tspu_sim.shaper, live_shaper)
+        self.assertEqual(st.tspu_sim.cgnat, live_cgnat)
+        payload = st.to_dict()
+        self.assertEqual(payload["tspu_sim"]["shaper"], live_shaper)
+        self.assertEqual(payload["tspu_sim"]["cgnat"], live_cgnat)
+
+        # Если control API отключён (--control-listen ""), профиль и конфиг восстанавливаются по cmdline.
+        no_ctrl_cmdline = [
+            TSPU_SIM_REMOTE_BIN,
+            "--listen",
+            f":{TSPU_SIM_PORT}",
+            "--control-listen",
+            "",
+            "--shape-rate-bps",
+            "64000",
+            "--cgnat-max-tuples",
+            "6",
+            "--cgnat-over-action=rst",
+        ]
+        fake_no_ctrl = _FakeAdb(
+            chain_rules=build_profile_rules("cgnat-cap"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("cgnat-cap"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("cgnat-cap"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=7171,
+            tspu_sim_cmdline=no_ctrl_cmdline,
+        )
+        st_no_ctrl = self._client(fake_no_ctrl).status()
+        self.assertEqual(st_no_ctrl.profile, "cgnat-cap")
+        self.assertEqual(st_no_ctrl.tspu_sim.shaper["config"]["rate_bps"], 64000)
+        self.assertEqual(st_no_ctrl.tspu_sim.cgnat["max_tuples"], 6)
+        self.assertEqual(st_no_ctrl.tspu_sim.cgnat["config"]["over_action"], "rst")
+
+    def test_apply_switch_and_idempotent_reset_cgnat_cap(self) -> None:
+        fake = _FakeAdb()
+        client = self._client(fake)
+
+        status = client.apply_profile("cgnat-cap", allow_ips=["1.2.3.4"])
+        self.assertEqual(status.profile, "cgnat-cap")
+        self.assertTrue(status.tspu_sim.running)
+        self.assertIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertEqual(fake.nat_chains[NAT_CHAIN_NAME], build_nat_rules("cgnat-cap"))
+        self.assertEqual(
+            fake.chains[CHAIN_NAME], build_profile_rules("cgnat-cap", ["1.2.3.4"])
+        )
+        self.assertEqual(
+            fake.chains[IN_CHAIN_NAME], build_input_rules("cgnat-cap", ["1.2.3.4"])
+        )
+        launched = fake.tspu_sim_launches[0]
+        self.assertEqual(launched[launched.index("--sni-policy") + 1], "ip-only")
+        self.assertIn("77.88.55.242", launched[launched.index("--allow-ips") + 1])
+        self.assertIn("1.2.3.4", launched[launched.index("--allow-ips") + 1])
+        self.assertEqual(
+            launched[launched.index("--shape-rate-bps") + 1],
+            str(DEFAULT_CGNAT_SHAPE_RATE_BPS),
+        )
+        self.assertEqual(
+            launched[launched.index("--cgnat-max-tuples") + 1],
+            str(DEFAULT_CGNAT_MAX_TUPLES),
+        )
+
+        # Переключение cgnat-cap -> soft убирает маркерную цепочку и флаги cgnat/shaper.
+        soft_status = client.apply_profile("soft", allow_ips=["1.2.3.4"])
+        self.assertEqual(soft_status.profile, "soft")
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn("--cgnat-max-tuples", fake.tspu_sim_launches[1])
+        self.assertNotIn("--shape-rate-bps", fake.tspu_sim_launches[1])
+
+        # Повторное включение cgnat-cap -> сброс в off полностью удаляет цепочки и останавливает tspu-sim.
+        client.apply_profile(
+            "cgnat-cap",
+            cgnat_cap=CgnatCapOptions(cgnat_max_tuples=4, cgnat_over_action="rst"),
+        )
+        self.assertIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        off_status = client.apply_profile("off")
+        self.assertEqual(off_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+        # Повторный сброс в off идемпотентен.
+        off_again = client.apply_profile("off")
+        self.assertEqual(off_again.profile, "off")
+
+        # reset() после cgnat-cap также всё вычищает.
+        client.apply_profile("cgnat-cap")
+        reset_status = client.reset()
+        self.assertEqual(reset_status.profile, "off")
+        self.assertFalse(fake.tspu_sim_running)
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+        self.assertNotIn(NAT_CHAIN_NAME, fake.nat_chains)
+        self.assertNotIn(CHAIN_NAME, fake.chains)
+        self.assertNotIn(IN_CHAIN_NAME, fake.chains)
+
+
+class WhitelistModelV2StandFixesTests(_ClientTestMixin, unittest.TestCase):
+    def _run_cli(self, fake: _FakeAdb, argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch("app_verify.net_emulation.SubprocessRunner", return_value=fake),
+            mock.patch("app_verify.net_emulation.DEFAULT_TSPU_SIM_CACHE_DIR", self.cache_dir),
+            mock.patch("app_verify.net_emulation.find_local_go", return_value="/fake/go"),
+        ):
+            rc = run_cli(
+                ["--adb-bin", "/fake/adb", *argv],
+                stdout=out,
+                stderr=err,
+            )
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_default_rate_limit_preset_for_profile_and_cli(self) -> None:
+        self.assertEqual(default_rate_limit_preset_for_profile("soft"), DEFAULT_RATE_LIMIT_PRESET)
+        self.assertEqual(default_rate_limit_preset_for_profile(" SOFT "), DEFAULT_RATE_LIMIT_PRESET)
+        for prof in ("tls-reset", "cgnat-cap", "half-bs", "yota-rst", "hard", "down", "off", "icmp-unreach"):
+            with self.subTest(profile=prof):
+                self.assertEqual(default_rate_limit_preset_for_profile(prof), "off")
+
+        for prof in ("tls-reset", "cgnat-cap", "half-bs"):
+            with self.subTest(apply_profile=prof):
+                fake = _FakeAdb()
+                self._client(fake).apply_profile(prof)
+                launched = fake.tspu_sim_launches[0]
+                self.assertEqual(launched[launched.index("--rate-limit") + 1], "off")
+                self.assertNotIn("--instant-reset", launched)
+
+        fake_cli_tls = _FakeAdb()
+        rc, _out, err = self._run_cli(fake_cli_tls, ["net", "profile", "tls-reset"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        launched_cli_tls = fake_cli_tls.tspu_sim_launches[0]
+        self.assertEqual(launched_cli_tls[launched_cli_tls.index("--rate-limit") + 1], "off")
+
+        # При указании --tcp-* без --rate-limit на tls-reset применяется DEFAULT_RATE_LIMIT_PRESET ("mts").
+        fake_cli_override = _FakeAdb()
+        rc_ovr, _out_ovr, err_ovr = self._run_cli(
+            fake_cli_override, ["net", "set", "tls-reset", "--tcp-cap", "5"]
+        )
+        self.assertEqual(rc_ovr, 0)
+        self.assertEqual(err_ovr, "")
+        launched_ovr = fake_cli_override.tspu_sim_launches[0]
+        self.assertEqual(
+            launched_ovr[launched_ovr.index("--rate-limit") + 1], DEFAULT_RATE_LIMIT_PRESET
+        )
+        self.assertEqual(launched_ovr[launched_ovr.index("--tcp-cap") + 1], "5")
+
+    def test_instant_reset_args_parsing_and_status_reporting(self) -> None:
+        base_args = dict(allow_ips=DEFAULT_WHITELISTED_IPS, cell_interface="rmnet_data0")
+        args_off = build_tspu_sim_args(**base_args, instant_reset=False)
+        args_on = build_tspu_sim_args(**base_args, instant_reset=True)
+        self.assertNotIn("--instant-reset", args_off)
+        self.assertIn("--instant-reset", args_on)
+
+        self.assertIsNone(parse_tspu_sim_instant_reset(args_off))
+        self.assertTrue(parse_tspu_sim_instant_reset(args_on))
+        self.assertFalse(
+            parse_tspu_sim_instant_reset(
+                [TSPU_SIM_REMOTE_BIN, "--instant-reset=false"]
+            )
+        )
+        self.assertTrue(
+            parse_tspu_sim_instant_reset(
+                [TSPU_SIM_REMOTE_BIN, "--instant-reset=1", "--", "--instant-reset=0"]
+            )
+        )
+
+        # Статус читает instant_reset из cmdline и из control API + выводит в text/json.
+        fb_cmdline = build_tspu_sim_args(
+            **base_args,
+            block_action="rst",
+            instant_reset=True,
+            rate_limit=RateLimitOptions(preset="off"),
+        )
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            chain_rules=build_profile_rules("yota-rst", fallback=True),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("yota-rst"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("yota-rst", fallback=True),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=6060,
+            tspu_sim_cmdline=fb_cmdline,
+            control_status={
+                "preset": "off",
+                "block_action": "rst",
+                "instant_reset": True,
+                "reset_count": 2,
+                "tcp": {},
+                "icmp": {},
+            },
+        )
+        st = self._client(fake).status()
+        self.assertEqual(st.profile, "yota-rst")
+        self.assertEqual(st.fallback, "tspu-sim")
+        self.assertTrue(st.tspu_sim.instant_reset)
+        self.assertTrue(st.to_dict()["tspu_sim"]["instant_reset"])
+
+        rc, out_txt, err_txt = self._run_cli(fake, ["net", "status"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err_txt, "")
+        self.assertIn("instant_reset=true", out_txt)
+
+        # Когда instant_reset=None (не задан), поле не сериализуется.
+        plain_status = TspuSimStatus(running=True, pid=1, port=TSPU_SIM_PORT)
+        self.assertNotIn("instant_reset", plain_status.to_dict())
+
+    def test_proto_42_isolates_foreign_unreachable_routes_and_restores_allowed_ips(self) -> None:
+        self.assertEqual(extract_allowed_ips_from_unreachable_routes([]), ())
+
+        foreign_lines = (
+            "unreachable 10.99.0.0/16 table rmnet_data0 proto static\n"
+            "unreachable 172.16.0.0/12 table rmnet_data0\n"
+        )
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="14000:\tfrom all oif rmnet_data0 lookup 1004\n",
+            ip_route_output=foreign_lines,
+        )
+        client = self._client(fake)
+
+        # Чужие unreachable-маршруты без proto 242 не видны как маршруты стенда.
+        initial = client.status()
+        self.assertEqual(initial.profile, "off")
+        self.assertEqual(initial.unreachable_routes, ())
+
+        # Применение icmp-unreach (ip-route) восстанавливает allowed_ips в статусе и не трогает чужие маршруты.
+        applied = client.apply_profile(
+            "icmp-unreach", allow_ips=["1.2.3.4", "198.51.100.0/24"]
+        )
+        expected_allowed = (*DEFAULT_WHITELISTED_IPS, "1.2.3.4", "198.51.100.0/24")
+        self.assertEqual(applied.profile, "icmp-unreach")
+        self.assertEqual(applied.icmp_unreach_mode, "ip-route")
+        self.assertEqual(set(applied.allowed_ips), set(expected_allowed))
+
+        reread = client.status()
+        self.assertEqual(reread.profile, "icmp-unreach")
+        self.assertEqual(set(reread.allowed_ips), set(expected_allowed))
+
+        # Все del/replace вызовы должны нести proto 242 и не пытаться удалить чужие CIDR.
+        route_targets = [call[2] for call in fake.ip_route_calls if call[:2] in (["del", "unreachable"], ["replace", "unreachable"])]
+        self.assertNotIn("10.99.0.0/16", route_targets)
+        self.assertNotIn("172.16.0.0/12", route_targets)
+
+        off_status = client.reset()
+        self.assertEqual(off_status.profile, "off")
+        self.assertEqual(fake.unreachable_routes, [])
+        del_targets = [call[2] for call in fake.ip_route_calls if call[:1] == ["del"]]
+        self.assertNotIn("10.99.0.0/16", del_targets)
+        self.assertNotIn("172.16.0.0/12", del_targets)
+
+    def test_icmp_unreach_ip_route_cleans_chains_and_tspu_sim_before_replacing_routes(self) -> None:
+        fake = _FakeAdb(
+            xt_reject_supported=False,
+            ip_rule_output="14000:\tfrom all oif rmnet_data0 lookup 1004\n",
+            chain_rules=build_profile_rules("cgnat-cap"),
+            output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+            in_chain_rules=build_input_rules("cgnat-cap"),
+            input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+            nat_chain_rules=build_nat_rules("cgnat-cap"),
+            nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+            tspu_sim_pid=4242,
+        )
+        fake.chains[CGNAT_CAP_MARKER_CHAIN] = []
+        client = self._client(fake)
+
+        events: list[str] = []
+        orig_cleanup_nat = client._cleanup_nat_chain
+        orig_stop_sim = client._stop_tspu_sim
+        orig_cleanup_in = client._cleanup_input_chain
+        orig_cleanup_filter = client._cleanup_filter_chain
+        orig_cleanup_markers = client._cleanup_marker_chains
+        orig_replace_routes = client._replace_unreachable_routes
+
+        def wrap(name: str, fn: Any) -> Any:
+            def _inner(*args: Any, **kwargs: Any) -> Any:
+                events.append(name)
+                return fn(*args, **kwargs)
+            return _inner
+
+        with (
+            mock.patch.object(client, "_cleanup_nat_chain", side_effect=wrap("nat", orig_cleanup_nat)),
+            mock.patch.object(client, "_stop_tspu_sim", side_effect=wrap("tspu_sim", orig_stop_sim)),
+            mock.patch.object(client, "_cleanup_input_chain", side_effect=wrap("input", orig_cleanup_in)),
+            mock.patch.object(client, "_cleanup_filter_chain", side_effect=wrap("filter", orig_cleanup_filter)),
+            mock.patch.object(client, "_cleanup_marker_chains", side_effect=wrap("markers", orig_cleanup_markers)),
+            mock.patch.object(client, "_replace_unreachable_routes", side_effect=wrap("replace_routes", orig_replace_routes)),
+        ):
+            status = client.apply_profile("icmp-unreach", allow_ips=["1.2.3.4"])
+
+        self.assertEqual(status.profile, "icmp-unreach")
+        self.assertEqual(events[-1], "replace_routes")
+        self.assertEqual(
+            set(events[:-1]),
+            {"nat", "tspu_sim", "input", "filter", "markers"},
+        )
+        self.assertNotIn(CGNAT_CAP_MARKER_CHAIN, fake.chains)
+
+    def test_cgnat_cap_options_rejected_for_other_profiles_before_adb(self) -> None:
+        for prof in ("soft", "tls-reset", "half-bs", "yota-rst", "hard", "down", "off", "icmp-unreach"):
+            with self.subTest(profile=prof):
+                fake = _FakeAdb()
+                with self.assertRaisesRegex(StandError, "cgnat-cap"):
+                    self._client(fake).apply_profile(
+                        prof, cgnat_cap=CgnatCapOptions(shape_rate_bps=50000)
+                    )
+                self.assertEqual(fake.calls, [])
+
+        # Пустой CgnatCapOptions() без заданных полей не ломает другие профили.
+        fake_empty = _FakeAdb()
+        st = self._client(fake_empty).apply_profile("soft", cgnat_cap=CgnatCapOptions())
+        self.assertEqual(st.profile, "soft")
+
+        # CLI-проверка для --shape-* и --cgnat-* вне cgnat-cap.
+        for cli_args in (
+            ["--json", "net", "profile", "soft", "--shape-rate-bps", "50000"],
+            ["--json", "net", "set", "tls-reset", "--cgnat-max-tuples", "4"],
+        ):
+            with self.subTest(cli_args=cli_args):
+                bad_fake = _FakeAdb()
+                rc, out, _err = self._run_cli(bad_fake, cli_args)
+                self.assertEqual(rc, 1)
+                payload = json.loads(out)
+                self.assertFalse(payload["ok"])
+                self.assertIn("cgnat-cap", payload["error"])
+                self.assertEqual(bad_fake.calls, [])
+
+    def test_tls_reset_marker_chain_and_stopped_tspu_sim_detection(self) -> None:
+        tls_rules = _rule_lines(build_profile_rules("tls-reset"), CHAIN_NAME)
+        tls_in = _rule_lines(build_input_rules("tls-reset"), IN_CHAIN_NAME)
+        tls_nat = _rule_lines(build_nat_rules("tls-reset"), NAT_CHAIN_NAME)
+
+        self.assertEqual(
+            detect_profile(tls_rules, tls_nat, in_rule_lines=tls_in, tspu_sim_running=True),
+            "tls-reset",
+        )
+        self.assertEqual(
+            detect_profile(
+                tls_rules,
+                tls_nat,
+                in_rule_lines=tls_in,
+                block_action="rst",
+                tspu_sim_running=True,
+            ),
+            "tls-reset",
+        )
+        self.assertEqual(
+            detect_profile(
+                tls_rules,
+                tls_nat,
+                in_rule_lines=tls_in,
+                block_action="blackhole",
+                tspu_sim_running=True,
+            ),
+            "custom",
+        )
+        # Смешанные маркерные цепочки -> custom.
+        mixed_rules = [*tls_rules, f"-A {CHAIN_NAME} -j {HALF_BS_MARKER_CHAIN}"]
+        self.assertEqual(
+            detect_profile(mixed_rules, tls_nat, in_rule_lines=tls_in, tspu_sim_running=True),
+            "custom",
+        )
+
+        # Падение tspu-sim (tspu_sim_running=False) -> custom для всех tspu-sim профилей.
+        for prof, fb in (
+            ("soft", False),
+            ("tls-reset", False),
+            ("half-bs", False),
+            ("cgnat-cap", False),
+            ("yota-rst", True),
+        ):
+            with self.subTest(crashed_profile=prof):
+                rules = build_profile_rules(prof, fallback=fb)
+                in_rules = build_input_rules(prof)
+                nat_rules = build_nat_rules(prof, fallback=fb)
+                self.assertEqual(
+                    detect_profile(
+                        _rule_lines(rules, CHAIN_NAME),
+                        _rule_lines(nat_rules, NAT_CHAIN_NAME),
+                        in_rule_lines=_rule_lines(in_rules, IN_CHAIN_NAME),
+                        tspu_sim_running=False,
+                    ),
+                    "custom",
+                )
+                fake_crashed = _FakeAdb(
+                    chain_rules=rules,
+                    output_rules=[["-o", "rmnet_data0", "-j", CHAIN_NAME]],
+                    in_chain_rules=in_rules,
+                    input_rules=[["-i", "rmnet_data0", "-j", IN_CHAIN_NAME]],
+                    nat_chain_rules=nat_rules,
+                    nat_output_rules=[["-o", "rmnet_data0", "-p", "tcp", "-j", NAT_CHAIN_NAME]],
+                    tspu_sim_pid=None,
+                )
+                st = self._client(fake_crashed).status()
+                self.assertFalse(st.tspu_sim.running)
+                self.assertEqual(st.profile, "custom")
+
+        # apply_profile("tls-reset") создаёт TLS_RESET_MARKER_CHAIN, а переключение в soft/off его удаляет.
+        fake_live = _FakeAdb()
+        client = self._client(fake_live)
+        client.apply_profile("tls-reset")
+        self.assertIn(TLS_RESET_MARKER_CHAIN, fake_live.chains)
+        client.apply_profile("soft")
+        self.assertNotIn(TLS_RESET_MARKER_CHAIN, fake_live.chains)
+        client.apply_profile("tls-reset")
+        self.assertIn(TLS_RESET_MARKER_CHAIN, fake_live.chains)
+        client.apply_profile("off")
+        self.assertNotIn(TLS_RESET_MARKER_CHAIN, fake_live.chains)
 
 
 if __name__ == "__main__":

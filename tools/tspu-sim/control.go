@@ -96,10 +96,43 @@ type controlICMPStatus struct {
 	Config          controlICMPConfig `json:"config"`
 }
 
+type controlShaperConfig struct {
+	RateBps   int64   `json:"rate_bps"`
+	DelaySec  float64 `json:"delay_sec"`
+	JitterSec float64 `json:"jitter_sec"`
+}
+
+type controlShaperStatus struct {
+	Enabled bool                `json:"enabled"`
+	Config  controlShaperConfig `json:"config"`
+}
+
+type controlCGNATConfig struct {
+	MaxTuples    int     `json:"max_tuples"`
+	CooldownSec  float64 `json:"cooldown_sec"`
+	OverAction   string  `json:"over_action"`
+	OverDelaySec float64 `json:"over_delay_sec"`
+}
+
+type controlCGNATStatus struct {
+	Enabled        bool               `json:"enabled"`
+	ActiveTuples   int                `json:"active_tuples"`
+	CooldownTuples int                `json:"cooldown_tuples"`
+	OccupiedTuples int                `json:"occupied_tuples"`
+	MaxTuples      int                `json:"max_tuples"`
+	Drops          int64              `json:"drops"`
+	Config         controlCGNATConfig `json:"config"`
+}
+
 type controlStatus struct {
-	Preset string            `json:"preset"`
-	TCP    controlTCPStatus  `json:"tcp"`
-	ICMP   controlICMPStatus `json:"icmp"`
+	Preset       string              `json:"preset"`
+	BlockAction  string              `json:"block_action"`
+	InstantReset bool                `json:"instant_reset"`
+	ResetCount   int64               `json:"reset_count"`
+	TCP          controlTCPStatus    `json:"tcp"`
+	ICMP         controlICMPStatus   `json:"icmp"`
+	Shaper       controlShaperStatus `json:"shaper"`
+	CGNAT        controlCGNATStatus  `json:"cgnat"`
 }
 
 func timePointer(value time.Time) *time.Time {
@@ -109,15 +142,62 @@ func timePointer(value time.Time) *time.Time {
 	return &value
 }
 
+type controlHandlerOptions struct {
+	Preset       RateLimitPreset
+	BlockAction  BlockAction
+	InstantReset bool
+	Server       *Server
+	TCP          *TCPPenaltyBox
+	ICMP         *ICMPWindow
+	ICMPConfig   ICMPLimitConfig
+	ShaperConfig ShaperConfig
+	CGNAT        *CGNATTable
+	CGNATConfig  CGNATConfig
+}
+
 type controlHandler struct {
-	preset     string
-	tcp        *TCPPenaltyBox
-	icmp       *ICMPWindow
-	icmpConfig ICMPLimitConfig
+	preset       string
+	blockAction  string
+	instantReset bool
+	server       *Server
+	tcp          *TCPPenaltyBox
+	icmp         *ICMPWindow
+	icmpConfig   ICMPLimitConfig
+	shaperConfig ShaperConfig
+	cgnat        *CGNATTable
+	cgnatConfig  CGNATConfig
 }
 
 func newControlHandler(preset RateLimitPreset, tcp *TCPPenaltyBox, icmp *ICMPWindow, icmpConfig ICMPLimitConfig) http.Handler {
-	return &controlHandler{preset: string(preset), tcp: tcp, icmp: icmp, icmpConfig: icmpConfig}
+	return newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:     preset,
+		TCP:        tcp,
+		ICMP:       icmp,
+		ICMPConfig: icmpConfig,
+	})
+}
+
+func newControlHandlerWithOptions(opts controlHandlerOptions) http.Handler {
+	blockAction := opts.BlockAction
+	if blockAction == "" {
+		blockAction = BlockActionBlackhole
+	}
+	cgnatCfg := opts.CGNATConfig
+	if cgnatCfg.OverAction == "" {
+		cgnatCfg.OverAction = CGNATOverBlackhole
+	}
+	return &controlHandler{
+		preset:       string(opts.Preset),
+		blockAction:  string(blockAction),
+		instantReset: opts.InstantReset,
+		server:       opts.Server,
+		tcp:          opts.TCP,
+		icmp:         opts.ICMP,
+		icmpConfig:   opts.ICMPConfig,
+		shaperConfig: opts.ShaperConfig,
+		cgnat:        opts.CGNAT,
+		cgnatConfig:  cgnatCfg,
+	}
 }
 
 func (h *controlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -152,17 +232,43 @@ func (h *controlHandler) reset() error {
 			return fmt.Errorf("reset icmp window: %w", err)
 		}
 	}
+	if h.cgnat != nil {
+		h.cgnat.Reset()
+	}
 	return nil
 }
 
 func (h *controlHandler) snapshot() controlStatus {
+	var resetCount int64
+	if h.server != nil {
+		resetCount = h.server.ResetConns()
+	}
 	status := controlStatus{
-		Preset: h.preset,
+		Preset:       h.preset,
+		BlockAction:  h.blockAction,
+		InstantReset: h.instantReset,
+		ResetCount:   resetCount,
 		TCP: controlTCPStatus{
 			Config: controlTCPConfig{},
 		},
 		ICMP: controlICMPStatus{
 			Config: controlICMPConfig{},
+		},
+		Shaper: controlShaperStatus{
+			Enabled: h.shaperConfig.Enabled(),
+			Config: controlShaperConfig{
+				RateBps:   h.shaperConfig.RateBps,
+				DelaySec:  h.shaperConfig.Delay.Seconds(),
+				JitterSec: h.shaperConfig.Jitter.Seconds(),
+			},
+		},
+		CGNAT: controlCGNATStatus{
+			Config: controlCGNATConfig{
+				MaxTuples:    h.cgnatConfig.MaxTuples,
+				CooldownSec:  h.cgnatConfig.Cooldown.Seconds(),
+				OverAction:   string(h.cgnatConfig.OverAction),
+				OverDelaySec: h.cgnatConfig.OverDelay.Seconds(),
+			},
 		},
 	}
 	if h.tcp != nil {
@@ -208,6 +314,23 @@ func (h *controlHandler) snapshot() controlStatus {
 			WindowSec:        h.icmpConfig.Window.Seconds(),
 			QuietRecoverySec: h.icmpConfig.QuietRecovery.Seconds(),
 			MuteDropRate:     h.icmpConfig.MuteDropRate,
+		}
+	}
+	if h.cgnat != nil {
+		snap := h.cgnat.Snapshot()
+		status.CGNAT = controlCGNATStatus{
+			Enabled:        snap.Enabled,
+			ActiveTuples:   snap.ActiveTuples,
+			CooldownTuples: snap.CooldownTuples,
+			OccupiedTuples: snap.OccupiedTuples,
+			MaxTuples:      snap.MaxTuples,
+			Drops:          snap.Drops,
+			Config: controlCGNATConfig{
+				MaxTuples:    snap.Config.MaxTuples,
+				CooldownSec:  snap.Config.Cooldown.Seconds(),
+				OverAction:   string(snap.Config.OverAction),
+				OverDelaySec: snap.Config.OverDelay.Seconds(),
+			},
 		}
 	}
 	return status

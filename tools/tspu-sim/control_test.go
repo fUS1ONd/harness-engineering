@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -310,6 +312,132 @@ func TestRunControlCommandAgainstHTTPServer(t *testing.T) {
 
 	if _, err := runControlCommand("bogus", server.URL, time.Second); err == nil {
 		t.Fatalf("expected error for unknown control command")
+	}
+}
+
+func TestControlStatusReportsBlockActionAndResetCount(t *testing.T) {
+	defaultServer := httptest.NewServer(newControlHandler(RateLimitPresetOff, nil, nil, ICMPLimitConfig{}))
+	defer defaultServer.Close()
+
+	defaultStatus := readControlStatus(t, mustGet(t, defaultServer.URL+"/status"))
+	if defaultStatus.BlockAction != string(BlockActionBlackhole) || defaultStatus.ResetCount != 0 {
+		t.Fatalf("default status = block_action:%q reset_count:%d, want blackhole/0", defaultStatus.BlockAction, defaultStatus.ResetCount)
+	}
+
+	upstream := startMockTLSUpstream(t)
+	allowIPs, _ := ParseAllowIPs("87.250.250.242")
+	policy, err := NewPolicyWithOptions(allowIPs, SNIPolicyIPOnly, nil, PolicyOptions{
+		BlockAction: BlockActionRST,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions: %v", err)
+	}
+	proxyAddr, srv := startTestProxy(t, policy, netip.MustParseAddrPort("1.1.1.1:443"), upstream)
+
+	controlSrv := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:      RateLimitPresetOff,
+		BlockAction: policy.BlockAction(),
+		Server:      srv,
+	}))
+	defer controlSrv.Close()
+
+	before := readControlStatus(t, mustGet(t, controlSrv.URL+"/status"))
+	if before.BlockAction != string(BlockActionRST) || before.ResetCount != 0 {
+		t.Fatalf("before reset status = block_action:%q reset_count:%d, want rst/0", before.BlockAction, before.ResetCount)
+	}
+
+	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(buildClientHelloRecord(t, "a.invalid")); err != nil {
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	assertConnReset(t, conn)
+
+	after := readControlStatus(t, mustGet(t, controlSrv.URL+"/status"))
+	if after.BlockAction != string(BlockActionRST) || after.ResetCount != 1 {
+		t.Fatalf("after reset status = block_action:%q reset_count:%d, want rst/1", after.BlockAction, after.ResetCount)
+	}
+}
+
+func TestControlStatusReportsShaperAndCGNATAndReset(t *testing.T) {
+	clock := newFakeClock()
+	cgnat, err := NewCGNATTable(CGNATConfig{
+		MaxTuples:  1,
+		Cooldown:   5 * time.Second,
+		OverAction: CGNATOverBlackhole,
+	}, clock)
+	if err != nil {
+		t.Fatalf("NewCGNATTable: %v", err)
+	}
+	shaperCfg := ShaperConfig{
+		RateBps: 131072,
+		Delay:   40 * time.Millisecond,
+		Jitter:  10 * time.Millisecond,
+	}
+
+	t1 := CGNATTuple{
+		SrcIP:   netip.MustParseAddr("10.0.0.2"),
+		SrcPort: 50001,
+		DstIP:   netip.MustParseAddr("77.88.55.242"),
+		DstPort: 443,
+	}
+	t2 := CGNATTuple{
+		SrcIP:   netip.MustParseAddr("10.0.0.2"),
+		SrcPort: 50002,
+		DstIP:   netip.MustParseAddr("1.1.1.1"),
+		DstPort: 443,
+	}
+	if !cgnat.Acquire(t1) {
+		t.Fatal("Acquire(t1) failed")
+	}
+	if cgnat.Acquire(t2) {
+		t.Fatal("Acquire(t2) expected false")
+	}
+	cgnat.Release(t1)
+
+	server := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:       RateLimitPresetOff,
+		ShaperConfig: shaperCfg,
+		CGNAT:        cgnat,
+		CGNATConfig:  cgnat.Config(),
+	}))
+	defer server.Close()
+
+	st := readControlStatus(t, mustGet(t, server.URL+"/status"))
+	if !st.Shaper.Enabled || st.Shaper.Config.RateBps != 131072 || st.Shaper.Config.DelaySec != 0.04 || st.Shaper.Config.JitterSec != 0.01 {
+		t.Fatalf("unexpected shaper status: %+v", st.Shaper)
+	}
+	if !st.CGNAT.Enabled || st.CGNAT.ActiveTuples != 0 || st.CGNAT.CooldownTuples != 1 || st.CGNAT.OccupiedTuples != 1 || st.CGNAT.MaxTuples != 1 || st.CGNAT.Drops != 1 {
+		t.Fatalf("unexpected cgnat status: %+v", st.CGNAT)
+	}
+	if st.CGNAT.Config.MaxTuples != 1 || st.CGNAT.Config.CooldownSec != 5 || st.CGNAT.Config.OverAction != string(CGNATOverBlackhole) {
+		t.Fatalf("unexpected cgnat config: %+v", st.CGNAT.Config)
+	}
+	if st.InstantReset {
+		t.Fatalf("expected instant_reset=false by default")
+	}
+
+	instantSrv := httptest.NewServer(newControlHandlerWithOptions(controlHandlerOptions{
+		Preset:       RateLimitPresetOff,
+		BlockAction:  BlockActionRST,
+		InstantReset: true,
+	}))
+	defer instantSrv.Close()
+	instantSt := readControlStatus(t, mustGet(t, instantSrv.URL+"/status"))
+	if !instantSt.InstantReset || instantSt.BlockAction != string(BlockActionRST) {
+		t.Fatalf("unexpected instant_reset status: %+v", instantSt)
+	}
+
+	resp, err := http.Post(server.URL+"/reset", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /reset: %v", err)
+	}
+	resetSt := readControlStatus(t, resp)
+	if resetSt.CGNAT.CooldownTuples != 0 || resetSt.CGNAT.OccupiedTuples != 0 || resetSt.CGNAT.Drops != 0 {
+		t.Fatalf("expected cgnat cooldown & drops cleared after reset, got %+v", resetSt.CGNAT)
 	}
 }
 

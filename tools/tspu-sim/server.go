@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -14,6 +13,8 @@ import (
 const (
 	defaultDialTimeout      = 10 * time.Second
 	defaultBlackholeTimeout = 60 * time.Second
+	finDrainTimeout         = 100 * time.Millisecond
+	finDrainLimit           = 64 * 1024
 )
 
 type OrigDstResolver interface {
@@ -27,6 +28,8 @@ type ServerConfig struct {
 	DialTimeout      time.Duration
 	BlackholeTimeout time.Duration
 	RateLimiter      *TCPPenaltyBox
+	Shaper           *Shaper
+	CGNAT            *CGNATTable
 }
 
 type Server struct {
@@ -36,9 +39,20 @@ type Server struct {
 	dialTimeout      time.Duration
 	blackholeTimeout time.Duration
 	rateLimiter      *TCPPenaltyBox
+	shaper           *Shaper
+	cgnat            *CGNATTable
 
 	activeConns atomic.Int64
+	resetConns  atomic.Int64
 	wg          sync.WaitGroup
+}
+
+type lingerSetter interface {
+	SetLinger(sec int) error
+}
+
+type writeCloser interface {
+	CloseWrite() error
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -62,11 +76,52 @@ func NewServer(cfg ServerConfig) *Server {
 		dialTimeout:      dialTimeout,
 		blackholeTimeout: blackholeTimeout,
 		rateLimiter:      cfg.RateLimiter,
+		shaper:           cfg.Shaper,
+		cgnat:            cfg.CGNAT,
 	}
 }
 
 func (s *Server) ActiveConns() int64 {
 	return s.activeConns.Load()
+}
+
+func (s *Server) ResetConns() int64 {
+	return s.resetConns.Load()
+}
+
+func (s *Server) resetConn(client net.Conn) {
+	s.resetConns.Add(1)
+	if ls, ok := client.(lingerSetter); ok {
+		_ = ls.SetLinger(0)
+	}
+	_ = client.Close()
+}
+
+func (s *Server) finConn(ctx context.Context, client net.Conn) {
+	_ = client.SetWriteDeadline(time.Time{})
+	if wc, ok := client.(writeCloser); ok {
+		_ = wc.CloseWrite()
+	}
+	deadline := time.Now().Add(finDrainTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = client.SetReadDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.SetReadDeadline(time.Now())
+	})
+	defer stop()
+
+	buf := make([]byte, 4096)
+	drained := 0
+	for drained < finDrainLimit {
+		n, err := client.Read(buf)
+		drained += n
+		if err != nil {
+			break
+		}
+	}
+	_ = client.Close()
 }
 
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
@@ -110,6 +165,42 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 
+	if s.policy != nil && s.policy.InstantReset() && !s.policy.IsWhiteIP(dst.Addr()) {
+		decision := DecisionReset
+		if s.rateLimiter != nil {
+			decision = s.rateLimiter.Evaluate(decision)
+		}
+		if decision == DecisionReset {
+			s.resetConn(client)
+		} else {
+			s.holdBlackhole(ctx, client)
+		}
+		return
+	}
+
+	if s.cgnat != nil && s.cgnat.Enabled() {
+		tuple := connectionTuple(client, dst)
+		if !s.cgnat.Acquire(tuple) {
+			switch s.cgnat.OverAction() {
+			case CGNATOverRST:
+				s.resetConn(client)
+				return
+			case CGNATOverFIN:
+				s.finConn(ctx, client)
+				return
+			case CGNATOverDelay:
+				if err := sleepContext(ctx, s.cgnat.OverDelay()); err != nil {
+					return
+				}
+			default:
+				s.holdBlackhole(ctx, client)
+				return
+			}
+		} else {
+			defer s.cgnat.Release(tuple)
+		}
+	}
+
 	_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
 	stopInit := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
@@ -133,6 +224,14 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 		s.proxyFull(ctx, client, dst, initial, trailing)
 	case DecisionPassRound1ThenBlackhole:
 		s.proxyRound1ThenBlackhole(ctx, client, dst, initial, trailing)
+	case DecisionReset:
+		s.resetConn(client)
+	case DecisionPassRound1ThenReset:
+		s.proxyRound1ThenReset(ctx, client, dst, initial, trailing)
+	case DecisionFIN:
+		s.finConn(ctx, client)
+	case DecisionPassRound1ThenFIN:
+		s.proxyRound1ThenFIN(ctx, client, dst, initial, trailing)
 	default:
 		s.holdBlackhole(ctx, client)
 	}
@@ -157,11 +256,20 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 	})
 	defer stop()
 
-	if _, err := upstream.Write(initial); err != nil {
+	if s.shaper != nil && s.shaper.Enabled() {
+		if err := s.shaper.WaitLatency(ctx); err != nil {
+			return
+		}
+	}
+
+	c2uPacer := s.shaper.NewDirectionPacer()
+	u2cPacer := s.shaper.NewDirectionPacer()
+
+	if _, err := c2uPacer.Write(ctx, upstream, initial); err != nil {
 		return
 	}
 	if len(trailing) > 0 {
-		if _, err := upstream.Write(trailing); err != nil {
+		if _, err := c2uPacer.Write(ctx, upstream, trailing); err != nil {
 			return
 		}
 	}
@@ -170,14 +278,14 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		_, _ = c2uPacer.Copy(ctx, upstream, client)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
+		_, _ = u2cPacer.Copy(ctx, client, upstream)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -186,11 +294,34 @@ func (s *Server) proxyFull(ctx context.Context, client net.Conn, dst netip.AddrP
 }
 
 func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte) {
+	s.proxyRound1Then(ctx, client, dst, initial, trailing, true, func() {
+		s.holdBlackhole(ctx, client)
+	})
+}
+
+func (s *Server) proxyRound1ThenReset(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte) {
+	s.proxyRound1Then(ctx, client, dst, initial, trailing, false, func() {
+		s.resetConn(client)
+	})
+}
+
+func (s *Server) proxyRound1ThenFIN(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte) {
+	s.proxyRound1Then(ctx, client, dst, initial, trailing, false, func() {
+		s.finConn(ctx, client)
+	})
+}
+
+func (s *Server) proxyRound1Then(ctx context.Context, client net.Conn, dst netip.AddrPort, initial, trailing []byte, waitTrailing bool, onBlock func()) {
 	upstream, err := s.dialUpstream(ctx, dst)
 	if err != nil {
 		return
 	}
 	defer upstream.Close()
+
+	hasTrailing := len(trailing) > 0
+	if !(hasTrailing && !waitTrailing) {
+		_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
+	}
 
 	stop := context.AfterFunc(ctx, func() {
 		_ = client.SetDeadline(time.Now())
@@ -206,11 +337,20 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 	// в клиентский сокет не должно уйти ни одного дополнительного байта.
 	var mu sync.Mutex
 	blocked := false
-	hasTrailing := len(trailing) > 0
+	var clientWriteErr atomic.Bool
+	var gotUpstreamData atomic.Bool
+	if hasTrailing && !waitTrailing {
+		_ = upstream.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
+	}
 	u2cDone := make(chan struct{})
 	go func() {
 		defer close(u2cDone)
 		defer upstream.Close()
+		defer func() {
+			if !(hasTrailing && !waitTrailing) && ((!hasTrailing && !gotUpstreamData.Load()) || clientWriteErr.Load()) {
+				_ = client.SetReadDeadline(time.Now())
+			}
+		}()
 		buf := make([]byte, 32*1024)
 		for {
 			n, rerr := upstream.Read(buf)
@@ -221,10 +361,13 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 					return
 				}
 				_, werr := client.Write(buf[:n])
-				mu.Unlock()
 				if werr != nil {
+					clientWriteErr.Store(true)
+					mu.Unlock()
 					return
 				}
+				gotUpstreamData.Store(true)
+				mu.Unlock()
 				// Если клиент уже склеил 2-й раунд в первый TCP-пакет, отдаём ему
 				// ответ 1-го раунда от upstream и закрываем upstream после короткой паузы,
 				// не пересылая trailing в upstream.
@@ -238,9 +381,15 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 		}
 	}()
 
-	_ = client.SetReadDeadline(time.Now().Add(s.blackholeTimeout))
-	var round2 [4096]byte
-	n, _ := client.Read(round2[:])
+	triggered := false
+	if hasTrailing && !waitTrailing {
+		<-u2cDone
+		triggered = ctx.Err() == nil && !clientWriteErr.Load()
+	} else {
+		var round2 [4096]byte
+		n, _ := client.Read(round2[:])
+		triggered = n > 0 && ctx.Err() == nil
+	}
 
 	// Прерываем возможную блокирующую запись в client из u2c до захвата мьютекса,
 	// не закрывая при этом клиентский сокет.
@@ -252,8 +401,9 @@ func (s *Server) proxyRound1ThenBlackhole(ctx context.Context, client net.Conn, 
 	<-u2cDone
 
 	stop()
-	if n > 0 && ctx.Err() == nil {
-		s.holdBlackhole(ctx, client)
+	_ = client.SetWriteDeadline(time.Time{})
+	if triggered {
+		onBlock()
 	}
 }
 

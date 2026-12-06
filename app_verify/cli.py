@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .android import ALLOWED_HDD_ROOT, AndroidKvmAdapter, AndroidStandConfig
-from .bs_matrix import SCENARIOS, run_bs_matrix
+from .bs_matrix import ALL_SCENARIOS, run_bs_matrix
 from .core import AdapterRegistry, PlatformAdapter, StandError
 from .debug_hooks import DEFAULT_DEBUG_PACKAGE, DebugHooksClient
 from .issues import (
@@ -23,7 +23,15 @@ from .issues import (
     load_open_issues,
 )
 from .net_emulation import (
+    CGNAT_OVER_ACTIONS,
     CHAIN_NAME,
+    DEFAULT_CGNAT_COOLDOWN,
+    DEFAULT_CGNAT_MAX_TUPLES,
+    DEFAULT_CGNAT_OVER_ACTION,
+    DEFAULT_CGNAT_OVER_DELAY,
+    DEFAULT_CGNAT_SHAPE_DELAY,
+    DEFAULT_CGNAT_SHAPE_JITTER,
+    DEFAULT_CGNAT_SHAPE_RATE_BPS,
     DEFAULT_RATE_LIMIT_PRESET,
     DEFAULT_SNI_POLICY,
     IN_CHAIN_NAME,
@@ -32,6 +40,7 @@ from .net_emulation import (
     RATE_LIMIT_PRESETS,
     SNI_POLICIES,
     WIFI_ACTIONS,
+    CgnatCapOptions,
     NetEmulationClient,
     NetStatus,
     RateLimitOptions,
@@ -112,10 +121,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_matrix.add_argument("--output", type=Path, help="Сохранить JSON-отчёт")
     p_matrix.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="as_json")
     p_matrix.add_argument("--subscription-url", help=f"Подписка VPN (или {SUBSCRIPTION_URL_ENV})")
-    p_matrix.add_argument("--scenario", action="append", choices=SCENARIOS, help="Сценарий, можно указать несколько раз")
-    p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 в белом списке")
+    p_matrix.add_argument("--scenario", action="append", choices=ALL_SCENARIOS, help="Сценарий, можно указать несколько раз")
+    p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 или CIDR-префикс в белом списке")
     p_matrix.add_argument("--phase-timeout", type=float, default=90, help="Таймаут ожидания фазы в секундах")
     p_matrix.add_argument("--manual-target", default="ya.ru", help="IP, подсеть или домен для ручной проверки")
+    p_matrix.add_argument("--artifacts-dir", type=Path, default=None, help="Каталог для сохранения артефактов при падении шага")
+    p_matrix.add_argument("--points-v2-url", default=None, help="URL внешнего или тестового эндпоинта /points/v2")
 
     sub.add_parser("status", help="Показать статус стенда, туннеля и устройства")
 
@@ -213,7 +224,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_net = sub.add_parser(
         "net",
-        help="Программная эмуляция БС (off/soft/hard/down) и управление Wi-Fi/сотовой на стенде",
+        help=f"Программная эмуляция БС ({'/'.join(PROFILES)}) и управление Wi-Fi/сотовой на стенде",
     )
     net_sub = p_net.add_subparsers(dest="net_command", required=True)
 
@@ -222,14 +233,18 @@ def _build_parser() -> argparse.ArgumentParser:
         aliases=["set"],
         help="Применить профиль БС к сотовому интерфейсу",
     )
-    p_net_profile.add_argument("profile", choices=PROFILES, help="Профиль: off, soft, hard или down")
+    p_net_profile.add_argument(
+        "profile",
+        choices=PROFILES,
+        help=f"Профиль: {', '.join(PROFILES)}",
+    )
     p_net_profile.add_argument(
         "--allow-ip",
         action="append",
         default=[],
         dest="allow_ip",
-        metavar="IP",
-        help="Дополнительный IPv4 в белый список (можно повторить или перечислить через запятую)",
+        metavar="IP_OR_CIDR",
+        help="Дополнительный IPv4 или CIDR-префикс в белый список (можно повторить или перечислить через запятую)",
     )
     p_net_profile.add_argument(
         "--sni-policy",
@@ -237,7 +252,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="sni_policy",
         metavar="POLICY",
         help=(
-            f"Политика белых IP в фазе soft ({'|'.join(SNI_POLICIES)}; "
+            f"Политика белых IP в фазах soft/yota-rst(fallback)/tls-reset/cgnat-cap/half-bs ({'|'.join(SNI_POLICIES)}; "
             f"по умолчанию: {DEFAULT_SNI_POLICY})"
         ),
     )
@@ -265,8 +280,8 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="rate_limit",
         metavar="PRESET",
         help=(
-            "Пресет оконных лимитов для профиля soft "
-            f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
+            "Пресет оконных лимитов для профилей soft/yota-rst(fallback)/tls-reset/cgnat-cap/half-bs "
+            f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET} для soft, off для остальных)"
         ),
     )
     p_net_profile.add_argument(
@@ -299,6 +314,71 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="RATE",
         help="Вероятность DROP в ICMP-немоте в диапазоне [0, 1]",
+    )
+    p_net_profile.add_argument(
+        "--shape-rate-bps",
+        type=int,
+        default=None,
+        metavar="BPS",
+        help=(
+            "Ограничение пропускной способности шейпера tspu-sim в байт/сек для cgnat-cap "
+            f"(0 отключает; по умолчанию: {DEFAULT_CGNAT_SHAPE_RATE_BPS})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--shape-delay",
+        default=None,
+        metavar="DURATION",
+        help=(
+            "Базовая задержка шейпера tspu-sim для cgnat-cap "
+            f"(секунды или 40ms; по умолчанию: {DEFAULT_CGNAT_SHAPE_DELAY})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--shape-jitter",
+        default=None,
+        metavar="DURATION",
+        help=(
+            "Джиттер задержки шейпера tspu-sim для cgnat-cap "
+            f"(секунды или 10ms; по умолчанию: {DEFAULT_CGNAT_SHAPE_JITTER})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--cgnat-max-tuples",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Лимит активных+cooldown 4-tuple в CGNAT для cgnat-cap "
+            f"(0 отключает; по умолчанию: {DEFAULT_CGNAT_MAX_TUPLES})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--cgnat-cooldown",
+        default=None,
+        metavar="DURATION",
+        help=(
+            "Cooldown закрытого 4-tuple в CGNAT для cgnat-cap "
+            f"(секунды или 15s; по умолчанию: {DEFAULT_CGNAT_COOLDOWN})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--cgnat-over-action",
+        default=None,
+        metavar="ACTION",
+        help=(
+            f"Действие при превышении лимита CGNAT ({'|'.join(CGNAT_OVER_ACTIONS)}; "
+            f"по умолчанию: {DEFAULT_CGNAT_OVER_ACTION})"
+        ),
+    )
+    p_net_profile.add_argument(
+        "--cgnat-over-delay",
+        default=None,
+        metavar="DURATION",
+        help=(
+            "Задержка деградации при --cgnat-over-action=delay "
+            f"(секунды или 2s; по умолчанию: {DEFAULT_CGNAT_OVER_DELAY})"
+        ),
     )
     _add_net_common_args(p_net_profile)
 
@@ -536,6 +616,7 @@ def run_cli(
             report = run_bs_matrix(
                 adapter, apk=args.apk, scenarios=args.scenario, subscription_url=args.subscription_url,
                 allow_ips=args.allow_ip, phase_timeout=args.phase_timeout, manual_target=args.manual_target,
+                artifacts_dir=args.artifacts_dir, points_v2_url=args.points_v2_url,
             )
             if args.output:
                 try:
@@ -760,10 +841,19 @@ def _render_net_status_text(status: NetStatus) -> str:
     sim = status.tspu_sim
     if sim.running:
         allow_sni_text = ",".join(sim.allow_sni) if sim.allow_sni else "-"
-        sim_line = (
-            f"running (pid={sim.pid}, port={sim.port}, "
-            f"sni_policy={sim.sni_policy or '-'}, allow_sni={allow_sni_text})"
-        )
+        sim_parts = [
+            f"pid={sim.pid}",
+            f"port={sim.port}",
+            f"sni_policy={sim.sni_policy or '-'}",
+            f"allow_sni={allow_sni_text}",
+        ]
+        if sim.block_action is not None:
+            sim_parts.append(f"block_action={sim.block_action}")
+        if sim.instant_reset is not None:
+            sim_parts.append(f"instant_reset={str(sim.instant_reset).lower()}")
+        if sim.reset_count is not None:
+            sim_parts.append(f"reset_count={sim.reset_count}")
+        sim_line = f"running ({', '.join(sim_parts)})"
     else:
         sim_line = f"stopped (port={sim.port})"
 
@@ -779,6 +869,34 @@ def _render_net_status_text(status: NetStatus) -> str:
         f"allowed_ips: {json.dumps(list(status.allowed_ips), ensure_ascii=False)}",
         f"tspu_sim: {sim_line}",
     ]
+    if status.fallback is not None:
+        lines.append(f"fallback: {status.fallback}")
+    if status.icmp_unreach_mode is not None:
+        lines.append(f"icmp_unreach_mode: {status.icmp_unreach_mode}")
+    if status.unreachable_routes:
+        lines.append(f"unreachable_routes: {len(status.unreachable_routes)}")
+        for route in status.unreachable_routes:
+            lines.append(f"  {route}")
+    if sim.shaper is not None:
+        scfg = sim.shaper.get("config") or {}
+        lines.append(
+            "tspu_sim.shaper: "
+            f"enabled={str(bool(sim.shaper.get('enabled'))).lower()} "
+            f"rate_bps={scfg.get('rate_bps')} "
+            f"delay_sec={scfg.get('delay_sec')} "
+            f"jitter_sec={scfg.get('jitter_sec')}"
+        )
+    if sim.cgnat is not None:
+        ccfg = sim.cgnat.get("config") or {}
+        lines.append(
+            "tspu_sim.cgnat: "
+            f"enabled={str(bool(sim.cgnat.get('enabled'))).lower()} "
+            f"occupied={sim.cgnat.get('occupied_tuples', '-')}/{ccfg.get('max_tuples')} "
+            f"active={sim.cgnat.get('active_tuples', '-')} "
+            f"cooldown={sim.cgnat.get('cooldown_tuples', '-')} "
+            f"drops={sim.cgnat.get('drops', '-')} "
+            f"over_action={ccfg.get('over_action')}"
+        )
     if status.rate_limits is not None:
         lines.extend(_render_rate_limits_lines(status.rate_limits))
     lines.append(f"filter_rules ({CHAIN_NAME}): {len(status.rules)}")
@@ -814,16 +932,41 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
             return 0
 
         if args.net_command in ("profile", "set"):
-            rate_options = RateLimitOptions(
-                preset=getattr(args, "rate_limit", None) or DEFAULT_RATE_LIMIT_PRESET,
-                tcp_cap=getattr(args, "tcp_cap", None),
-                tcp_lag=getattr(args, "tcp_lag", None),
-                tcp_block=getattr(args, "tcp_block", None),
-                tcp_window=getattr(args, "tcp_window", None),
-                icmp_cap=getattr(args, "icmp_cap", None),
-                icmp_window=getattr(args, "icmp_window", None),
-                icmp_quiet_recovery=getattr(args, "icmp_quiet_recovery", None),
-                icmp_mute_drop_rate=getattr(args, "icmp_mute_drop_rate", None),
+            explicit_rate_preset = getattr(args, "rate_limit", None)
+            rate_override_fields: dict[str, Any] = {
+                "tcp_cap": getattr(args, "tcp_cap", None),
+                "tcp_lag": getattr(args, "tcp_lag", None),
+                "tcp_block": getattr(args, "tcp_block", None),
+                "tcp_window": getattr(args, "tcp_window", None),
+                "icmp_cap": getattr(args, "icmp_cap", None),
+                "icmp_window": getattr(args, "icmp_window", None),
+                "icmp_quiet_recovery": getattr(args, "icmp_quiet_recovery", None),
+                "icmp_mute_drop_rate": getattr(args, "icmp_mute_drop_rate", None),
+            }
+            has_rate_overrides = any(
+                value is not None for value in rate_override_fields.values()
+            )
+            rate_options = (
+                RateLimitOptions(
+                    preset=explicit_rate_preset or DEFAULT_RATE_LIMIT_PRESET,
+                    **rate_override_fields,
+                )
+                if explicit_rate_preset is not None or has_rate_overrides
+                else None
+            )
+            cgnat_fields: dict[str, Any] = {
+                "shape_rate_bps": getattr(args, "shape_rate_bps", None),
+                "shape_delay": getattr(args, "shape_delay", None),
+                "shape_jitter": getattr(args, "shape_jitter", None),
+                "cgnat_max_tuples": getattr(args, "cgnat_max_tuples", None),
+                "cgnat_cooldown": getattr(args, "cgnat_cooldown", None),
+                "cgnat_over_action": getattr(args, "cgnat_over_action", None),
+                "cgnat_over_delay": getattr(args, "cgnat_over_delay", None),
+            }
+            cgnat_options = (
+                CgnatCapOptions(**cgnat_fields)
+                if any(value is not None for value in cgnat_fields.values())
+                else None
             )
             status = client.apply_profile(
                 args.profile,
@@ -832,6 +975,7 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
                 sni_policy=args.sni_policy,
                 allow_sni=args.allow_sni,
                 rate_limit=rate_options,
+                cgnat_cap=cgnat_options,
             )
         elif args.net_command == "status":
             status = client.status()
