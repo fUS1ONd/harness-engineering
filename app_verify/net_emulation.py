@@ -73,10 +73,12 @@ _TSPU_SIM_PROFILES: frozenset[str] = TSPU_SIM_PROFILES
 HALF_BS_MARKER_CHAIN = "RUMAP_WL_HALF_BS"
 YOTA_RST_MARKER_CHAIN = "RUMAP_WL_YOTA_RST"
 CGNAT_CAP_MARKER_CHAIN = "RUMAP_WL_CGNAT_CAP"
+TLS_RESET_MARKER_CHAIN = "RUMAP_WL_TLS_RESET"
 _MARKER_CHAINS: tuple[str, ...] = (
     HALF_BS_MARKER_CHAIN,
     YOTA_RST_MARKER_CHAIN,
     CGNAT_CAP_MARKER_CHAIN,
+    TLS_RESET_MARKER_CHAIN,
 )
 WIFI_ACTIONS: tuple[str, ...] = ("on", "off")
 SNI_POLICIES: tuple[str, ...] = ("ip-only", "strict-sni")
@@ -99,6 +101,7 @@ TSPU_SIM_REMOTE_PID = "/data/local/tmp/tspu-sim.pid"
 TSPU_SIM_REMOTE_LOG = "/data/local/tmp/tspu-sim.log"
 TSPU_SIM_CONTROL_PORT = 18444
 TSPU_SIM_ICMP_NFLOG_GROUP = 42
+UNREACHABLE_ROUTE_PROTO = "42"
 TSPU_SIM_READY_TIMEOUT_S = 3.0
 TSPU_SIM_READY_POLL_INTERVAL_S = 0.05
 ICMP_MUTE_CHAIN = "RUMAP_WL_ICMP_MUTE"
@@ -215,6 +218,7 @@ class TspuSimStatus:
     allow_sni: tuple[str, ...] = ()
     control_listen: str | None = None
     block_action: str | None = None
+    instant_reset: bool | None = None
     reset_count: int | None = None
     shaper: dict[str, Any] | None = None
     cgnat: dict[str, Any] | None = None
@@ -230,6 +234,8 @@ class TspuSimStatus:
         }
         if self.block_action is not None:
             payload["block_action"] = self.block_action
+        if self.instant_reset is not None:
+            payload["instant_reset"] = self.instant_reset
         if self.reset_count is not None:
             payload["reset_count"] = self.reset_count
         if self.shaper is not None:
@@ -445,6 +451,11 @@ def normalize_rate_limit_preset(preset: str | None) -> str:
             f"Неизвестный пресет оконных лимитов: {preset!r}. Допустимые: {allowed}"
         )
     return normalized
+
+
+def default_rate_limit_preset_for_profile(profile: str) -> str:
+    """Возвращает пресет оконных лимитов по умолчанию для профиля БС."""
+    return DEFAULT_RATE_LIMIT_PRESET if normalize_profile(profile) == "soft" else "off"
 
 
 def _validate_rate_cap(value: int | None, *, flag: str) -> int | None:
@@ -818,6 +829,7 @@ def build_tspu_sim_args(
     icmp_nflog_group: int = TSPU_SIM_ICMP_NFLOG_GROUP,
     icmp_mute_chain: str = ICMP_MUTE_CHAIN,
     block_action: str | None = None,
+    instant_reset: bool = False,
     cgnat_cap: CgnatCapOptions | None = None,
 ) -> list[str]:
     """Собирает CLI-аргументы запуска `tspu-sim` на Android-эмуляторе."""
@@ -855,6 +867,8 @@ def build_tspu_sim_args(
     ]
     if normalized_block_action is not None:
         args.extend(["--block-action", normalized_block_action])
+    if instant_reset:
+        args.append("--instant-reset")
     if cgnat_cap is not None:
         args.extend(cgnat_cap.to_args())
     return args
@@ -1012,6 +1026,39 @@ def parse_tspu_sim_block_action(cmdline: bytes | Sequence[str]) -> str | None:
     return block_action
 
 
+def parse_tspu_sim_instant_reset(cmdline: bytes | Sequence[str]) -> bool | None:
+    """Извлекает `--instant-reset` из аргументов процесса `tspu-sim`, если флаг задан."""
+    tokens = _split_proc_cmdline(cmdline)
+    idx = 1 if tokens and not tokens[0].startswith("-") else 0
+    result: bool | None = None
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--":
+            break
+        if not token.startswith("-"):
+            idx += 1
+            continue
+        name = token.lstrip("-")
+        if "=" in name:
+            flag_name, raw_val = name.split("=", 1)
+            idx += 1
+            if flag_name == "instant-reset":
+                norm = raw_val.strip().lower()
+                if norm in ("1", "true", "t"):
+                    result = True
+                elif norm in ("0", "false", "f"):
+                    result = False
+        elif name in _TSPU_SIM_VALUE_FLAGS:
+            if idx + 1 >= len(tokens):
+                break
+            idx += 2
+        else:
+            if name == "instant-reset":
+                result = True
+            idx += 1
+    return result
+
+
 def _marker_chain_for_profile(profile: str, *, fallback: bool = False) -> str | None:
     if profile == "half-bs":
         return HALF_BS_MARKER_CHAIN
@@ -1019,6 +1066,8 @@ def _marker_chain_for_profile(profile: str, *, fallback: bool = False) -> str | 
         return YOTA_RST_MARKER_CHAIN
     if profile == "cgnat-cap":
         return CGNAT_CAP_MARKER_CHAIN
+    if profile == "tls-reset":
+        return TLS_RESET_MARKER_CHAIN
     return None
 
 
@@ -1193,17 +1242,12 @@ def build_input_rules(
     return rules
 
 
-def build_unreachable_cidrs(allow_ips: Iterable[str] | None = None) -> tuple[str, ...]:
-    """Строит дополнение `_SAFETY_TARGETS` и `allowed_ips(allow_ips)` внутри `0.0.0.0/0`."""
-    excluded: list[ipaddress.IPv4Network] = [
-        ipaddress.IPv4Network(target, strict=False) for target in _SAFETY_TARGETS
-    ]
-    for ip in allowed_ips(allow_ips):
-        excluded.append(ipaddress.IPv4Network(ip, strict=False))
-    collapsed_exclusions = list(ipaddress.collapse_addresses(excluded))
-
-    remaining: list[ipaddress.IPv4Network] = [ipaddress.IPv4Network("0.0.0.0/0")]
-    for excl in collapsed_exclusions:
+def _subtract_ipv4_networks(
+    universe: Iterable[ipaddress.IPv4Network],
+    exclusions: Iterable[ipaddress.IPv4Network],
+) -> list[ipaddress.IPv4Network]:
+    remaining = list(ipaddress.collapse_addresses(universe))
+    for excl in ipaddress.collapse_addresses(exclusions):
         next_remaining: list[ipaddress.IPv4Network] = []
         for net in remaining:
             if excl == net or net.subnet_of(excl):
@@ -1213,7 +1257,42 @@ def build_unreachable_cidrs(allow_ips: Iterable[str] | None = None) -> tuple[str
             else:
                 next_remaining.append(net)
         remaining = next_remaining
-    return tuple(str(net) for net in ipaddress.collapse_addresses(remaining))
+    return list(ipaddress.collapse_addresses(remaining))
+
+
+def build_unreachable_cidrs(allow_ips: Iterable[str] | None = None) -> tuple[str, ...]:
+    """Строит дополнение `_SAFETY_TARGETS` и `allowed_ips(allow_ips)` внутри `0.0.0.0/0`."""
+    excluded: list[ipaddress.IPv4Network] = [
+        ipaddress.IPv4Network(target, strict=False) for target in _SAFETY_TARGETS
+    ]
+    for ip in allowed_ips(allow_ips):
+        excluded.append(ipaddress.IPv4Network(ip, strict=False))
+    return tuple(
+        str(net)
+        for net in _subtract_ipv4_networks(
+            [ipaddress.IPv4Network("0.0.0.0/0")], excluded
+        )
+    )
+
+
+def extract_allowed_ips_from_unreachable_routes(
+    unreachable_entries: Sequence[tuple[str, str | None]],
+) -> tuple[str, ...]:
+    """Восстанавливает белый список из `unreachable`-маршрутов стенда без `_SAFETY_TARGETS`."""
+    if not unreachable_entries:
+        return ()
+    exclusions: list[ipaddress.IPv4Network] = [
+        ipaddress.IPv4Network(target, strict=False) for target in _SAFETY_TARGETS
+    ]
+    for cidr, _ in unreachable_entries:
+        exclusions.append(ipaddress.IPv4Network(cidr, strict=False))
+    allowed_nets = _subtract_ipv4_networks(
+        [ipaddress.IPv4Network("0.0.0.0/0")], exclusions
+    )
+    return tuple(
+        str(net.network_address) if net.prefixlen == 32 else str(net)
+        for net in allowed_nets
+    )
 
 
 def parse_connectivity(text: str) -> ConnectivitySnapshot:
@@ -1352,12 +1431,14 @@ def parse_cell_routing_table(
 def parse_unreachable_routes(
     text: str, *, table: str | None = None
 ) -> tuple[tuple[str, str | None], ...]:
-    """Извлекает IPv4 `unreachable`-маршруты `(cidr, table)` из вывода `ip route show table all`."""
+    """Извлекает IPv4 `unreachable`-маршруты `(cidr, table)` стенда (`proto 42`) из `ip route show table all`."""
     entries: list[tuple[str, str | None]] = []
     seen: set[tuple[str, str | None]] = set()
     for line in (text or "").splitlines():
         tokens = line.strip().split()
         if len(tokens) < 2 or tokens[0] != "unreachable":
+            continue
+        if _token_after(tokens[2:], "proto") != UNREACHABLE_ROUTE_PROTO:
             continue
         try:
             net = ipaddress.IPv4Network(tokens[1], strict=False)
@@ -1580,6 +1661,7 @@ def detect_profile(
     expected_port: int = TSPU_SIM_PORT,
     expected_so_mark: int = TSPU_SIM_SO_MARK,
     block_action: str | None = None,
+    tspu_sim_running: bool | None = None,
 ) -> str:
     """Определяет профиль по фактическим правилам `RUMAP_WL`, `RUMAP_WL_IN`, `RUMAP_WL_NAT` и маршрутам."""
     rules = [
@@ -1640,6 +1722,7 @@ def detect_profile(
     is_half_bs = any(_jump(tokens) == HALF_BS_MARKER_CHAIN for tokens in rules)
     is_yota_rst_marker = any(_jump(tokens) == YOTA_RST_MARKER_CHAIN for tokens in rules)
     is_cgnat_cap = any(_jump(tokens) == CGNAT_CAP_MARKER_CHAIN for tokens in rules)
+    is_tls_reset = any(_jump(tokens) == TLS_RESET_MARKER_CHAIN for tokens in rules)
 
     if (
         reject_indices
@@ -1651,6 +1734,7 @@ def detect_profile(
         and not is_half_bs
         and not is_yota_rst_marker
         and not is_cgnat_cap
+        and not is_tls_reset
     ):
         if nat_rules or in_rules:
             return "custom"
@@ -1668,6 +1752,7 @@ def detect_profile(
         and not is_half_bs
         and not is_yota_rst_marker
         and not is_cgnat_cap
+        and not is_tls_reset
     ):
         if nat_rules:
             return "custom"
@@ -1689,6 +1774,7 @@ def detect_profile(
         and not is_half_bs
         and not is_yota_rst_marker
         and not is_cgnat_cap
+        and not is_tls_reset
     ):
         if nat_rules or not in_rules:
             return "custom"
@@ -1704,7 +1790,9 @@ def detect_profile(
         and not reject_indices
         and not tcp_reject_indices
     ):
-        if sum((is_half_bs, is_yota_rst_marker, is_cgnat_cap)) > 1:
+        if sum((is_half_bs, is_yota_rst_marker, is_cgnat_cap, is_tls_reset)) > 1:
+            return "custom"
+        if tspu_sim_running is False:
             return "custom"
         if nat_rules is not None and not _has_soft_nat_rules(
             nat_rules,
@@ -1720,6 +1808,10 @@ def detect_profile(
         if is_yota_rst_marker:
             if not normalized_action or normalized_action == "rst":
                 return "yota-rst"
+            return "custom"
+        if is_tls_reset:
+            if not normalized_action or normalized_action == "rst":
+                return "tls-reset"
             return "custom"
         if not normalized_action or normalized_action == DEFAULT_BLOCK_ACTION:
             if is_cgnat_cap:
@@ -2131,6 +2223,7 @@ class NetEmulationClient:
         allow_sni: Sequence[str],
         rate_limit: RateLimitOptions | None = None,
         block_action: str | None = None,
+        instant_reset: bool = False,
         cgnat_cap: CgnatCapOptions | None = None,
     ) -> int:
         self._stop_tspu_sim()
@@ -2145,6 +2238,7 @@ class NetEmulationClient:
             control_port=self.tspu_sim_control_port,
             icmp_nflog_group=self.tspu_sim_icmp_nflog_group,
             block_action=block_action,
+            instant_reset=instant_reset,
             cgnat_cap=cgnat_cap,
         )
         launch_script = (
@@ -2469,7 +2563,7 @@ class NetEmulationClient:
     def _delete_unreachable_route(
         self, cidr: str, table: str | None, *, check: bool = False
     ) -> None:
-        cmd = ["ip", "route", "del", "unreachable", cidr]
+        cmd = ["ip", "route", "del", "unreachable", cidr, "proto", UNREACHABLE_ROUTE_PROTO]
         if table is not None:
             cmd.extend(["table", table])
         self._run_shell(cmd, check=check)
@@ -2504,7 +2598,17 @@ class NetEmulationClient:
         try:
             for cidr in cidrs:
                 self._run_shell(
-                    ["ip", "route", "replace", "unreachable", cidr, "table", table]
+                    [
+                        "ip",
+                        "route",
+                        "replace",
+                        "unreachable",
+                        cidr,
+                        "proto",
+                        UNREACHABLE_ROUTE_PROTO,
+                        "table",
+                        table,
+                    ]
                 )
                 applied.append(cidr)
         except Exception:
@@ -2657,6 +2761,7 @@ class NetEmulationClient:
             )
             control_listen = parse_tspu_sim_control_listen(cmdline.stdout)
             block_action = parse_tspu_sim_block_action(cmdline.stdout)
+            instant_reset = parse_tspu_sim_instant_reset(cmdline.stdout)
             shaper_info, cgnat_info = parse_tspu_sim_cgnat_cap(cmdline.stdout)
             return TspuSimStatus(
                 running=True,
@@ -2666,6 +2771,7 @@ class NetEmulationClient:
                 allow_sni=allow_sni,
                 control_listen=control_listen,
                 block_action=block_action,
+                instant_reset=instant_reset,
                 shaper=shaper_info,
                 cgnat=cgnat_info,
             )
@@ -2735,6 +2841,12 @@ class NetEmulationClient:
                 if isinstance(raw_block_action, str) and raw_block_action.strip()
                 else tspu_sim.block_action
             )
+            raw_instant_reset = rate_limits.get("instant_reset")
+            resolved_instant_reset = (
+                raw_instant_reset
+                if isinstance(raw_instant_reset, bool)
+                else tspu_sim.instant_reset
+            )
             raw_reset_count = rate_limits.get("reset_count")
             resolved_reset_count = (
                 raw_reset_count
@@ -2757,6 +2869,7 @@ class NetEmulationClient:
             )
             if (
                 resolved_block_action != tspu_sim.block_action
+                or resolved_instant_reset != tspu_sim.instant_reset
                 or resolved_reset_count != tspu_sim.reset_count
                 or resolved_shaper != tspu_sim.shaper
                 or resolved_cgnat != tspu_sim.cgnat
@@ -2764,6 +2877,7 @@ class NetEmulationClient:
                 tspu_sim = replace(
                     tspu_sim,
                     block_action=resolved_block_action,
+                    instant_reset=resolved_instant_reset,
                     reset_count=resolved_reset_count,
                     shaper=resolved_shaper,
                     cgnat=resolved_cgnat,
@@ -2777,6 +2891,7 @@ class NetEmulationClient:
             expected_port=self.tspu_sim_port,
             expected_so_mark=self.tspu_sim_so_mark,
             block_action=tspu_sim.block_action if tspu_sim.running else None,
+            tspu_sim_running=tspu_sim.running,
         )
         if profile == "cgnat-cap" and tspu_sim.running and isinstance(rate_limits, dict):
             raw_shaper = rate_limits.get("shaper")
@@ -2890,9 +3005,14 @@ class NetEmulationClient:
         else:
             icmp_unreach_mode = None
             fallback = None
+        resolved_allowed_ips = extract_allowed_ips(rules + in_rules)
+        if profile == "icmp-unreach" and unreachable_entries:
+            resolved_allowed_ips = extract_allowed_ips_from_unreachable_routes(
+                unreachable_entries
+            )
         return NetStatus(
             profile=profile,
-            allowed_ips=extract_allowed_ips(rules + in_rules),
+            allowed_ips=resolved_allowed_ips,
             cell_interface=snapshot.cell_interface,
             wifi_enabled=self._read_wifi_enabled(snapshot),
             wifi_connected=snapshot.wifi_connected,
@@ -2926,14 +3046,21 @@ class NetEmulationClient:
         wifi_action = normalize_wifi_action(wifi)
         normalized_sni_policy = normalize_sni_policy(sni_policy)
         normalized_allow_sni = normalize_allow_sni(allow_sni)
-        normalized_rate_options = normalize_rate_limit_options(rate_limit)
+        normalized_rate_options = normalize_rate_limit_options(
+            rate_limit
+            if rate_limit is not None
+            else RateLimitOptions(preset=default_rate_limit_preset_for_profile(normalized))
+        )
         if normalized == "cgnat-cap":
             cgnat_options: CgnatCapOptions | None = normalize_cgnat_cap_options(
                 cgnat_cap, apply_defaults=True
             )
-        elif cgnat_cap is not None:
-            normalize_cgnat_cap_options(cgnat_cap, apply_defaults=False)
-            cgnat_options = None
+        elif cgnat_cap is not None and any(
+            value is not None for value in vars(cgnat_cap).values()
+        ):
+            raise StandError(
+                f"Параметры --shape-*/--cgnat-* поддерживаются только для профиля 'cgnat-cap', получено: {normalized!r}"
+            )
         else:
             cgnat_options = None
 
@@ -2965,6 +3092,7 @@ class NetEmulationClient:
                     allow_sni=normalized_allow_sni,
                     rate_limit=rate_options,
                     block_action=block_action,
+                    instant_reset=is_yota_rst_fallback,
                     cgnat_cap=cgnat_options,
                 )
                 # Прыжки строго по сотовому интерфейсу: adb/lo/wlan/tun/10.0.2.0/24 не затрагиваются.
@@ -3052,13 +3180,14 @@ class NetEmulationClient:
                 self._cleanup_unreachable_routes()
             else:
                 table = self._resolve_cell_routing_table(cell_interface)
+                self._cleanup_nat_chain()
+                self._stop_tspu_sim()
+                self._cleanup_input_chain()
+                self._cleanup_filter_chain()
+                self._cleanup_marker_chains()
                 self._replace_unreachable_routes(
                     build_unreachable_cidrs(whitelist), table
                 )
-                self._cleanup_filter_chain()
-                self._cleanup_nat_chain()
-                self._cleanup_input_chain()
-                self._stop_tspu_sim()
         else:
             assert cell_interface is not None
             # Снимаем NAT REDIRECT и tspu-sim до/вместе с filter-цепочкой, чтобы

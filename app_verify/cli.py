@@ -281,7 +281,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PRESET",
         help=(
             "Пресет оконных лимитов для профилей soft/yota-rst(fallback)/tls-reset/cgnat-cap/half-bs "
-            f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET})"
+            f"({'|'.join(RATE_LIMIT_PRESETS)}; по умолчанию: {DEFAULT_RATE_LIMIT_PRESET} для soft, off для остальных)"
         ),
     )
     p_net_profile.add_argument(
@@ -849,6 +849,8 @@ def _render_net_status_text(status: NetStatus) -> str:
         ]
         if sim.block_action is not None:
             sim_parts.append(f"block_action={sim.block_action}")
+        if sim.instant_reset is not None:
+            sim_parts.append(f"instant_reset={str(sim.instant_reset).lower()}")
         if sim.reset_count is not None:
             sim_parts.append(f"reset_count={sim.reset_count}")
         sim_line = f"running ({', '.join(sim_parts)})"
@@ -930,16 +932,27 @@ def _run_net_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
             return 0
 
         if args.net_command in ("profile", "set"):
-            rate_options = RateLimitOptions(
-                preset=getattr(args, "rate_limit", None) or DEFAULT_RATE_LIMIT_PRESET,
-                tcp_cap=getattr(args, "tcp_cap", None),
-                tcp_lag=getattr(args, "tcp_lag", None),
-                tcp_block=getattr(args, "tcp_block", None),
-                tcp_window=getattr(args, "tcp_window", None),
-                icmp_cap=getattr(args, "icmp_cap", None),
-                icmp_window=getattr(args, "icmp_window", None),
-                icmp_quiet_recovery=getattr(args, "icmp_quiet_recovery", None),
-                icmp_mute_drop_rate=getattr(args, "icmp_mute_drop_rate", None),
+            explicit_rate_preset = getattr(args, "rate_limit", None)
+            rate_override_fields: dict[str, Any] = {
+                "tcp_cap": getattr(args, "tcp_cap", None),
+                "tcp_lag": getattr(args, "tcp_lag", None),
+                "tcp_block": getattr(args, "tcp_block", None),
+                "tcp_window": getattr(args, "tcp_window", None),
+                "icmp_cap": getattr(args, "icmp_cap", None),
+                "icmp_window": getattr(args, "icmp_window", None),
+                "icmp_quiet_recovery": getattr(args, "icmp_quiet_recovery", None),
+                "icmp_mute_drop_rate": getattr(args, "icmp_mute_drop_rate", None),
+            }
+            has_rate_overrides = any(
+                value is not None for value in rate_override_fields.values()
+            )
+            rate_options = (
+                RateLimitOptions(
+                    preset=explicit_rate_preset or DEFAULT_RATE_LIMIT_PRESET,
+                    **rate_override_fields,
+                )
+                if explicit_rate_preset is not None or has_rate_overrides
+                else None
             )
             cgnat_fields: dict[str, Any] = {
                 "shape_rate_bps": getattr(args, "shape_rate_bps", None),

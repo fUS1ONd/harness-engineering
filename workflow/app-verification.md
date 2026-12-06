@@ -95,27 +95,37 @@
     (включая белые IP), при сохранении TCP в `soft`. Немота снимается по истечении `icmp-window`
     либо досрочно через `icmp-quiet-recovery` тишины по запрещённым IP.
 
-Пресеты оконных лимитов (`--rate-limit`, в фазе `soft` по умолчанию `mts`):
+Пресеты оконных лимитов (`--rate-limit`, в фазе `soft` по умолчанию `mts`, в остальных `tspu-sim`-профилях `off`):
 
 | Пресет | TCP (`cap` / `lag` / `block` / `window`) | ICMP (`cap` / `window` / `quiet_recovery` / `mute_drop_rate`) | Назначение |
 | --- | --- | --- | --- |
 | `mts` | `1080` / `19s` / `140s` / `240s` | `1500` / `300s` / `30s` / `0.85` | Реалистичный профиль МТС по умолчанию в `soft`. |
 | `fast` | `120` / `3s` / `30s` / `150s` | `120` / `150s` / `10s` / `0.85` | Ускоренный прогон всех 3 фаз автокалибровки (`tcp_cap` → `cooldown` → `icmp_cap`). |
-| `off` | отключено | отключено | Только статическая DPI-фильтрация без оконных лимитов. |
+| `off` | отключено | отключено | По умолчанию для `tls-reset`, `cgnat-cap`, `half-bs`, `yota-rst` (fallback); статическая DPI-фильтрация без оконных лимитов. |
 
-Любой параметр пресета можно переопределить точечными флагами в `net set soft` / `net profile soft`:
+Любой параметр пресета можно переопределить точечными флагами в `net set` / `net profile`:
 `--tcp-cap <N>`, `--tcp-lag <dur>`, `--tcp-block <dur>`, `--tcp-window <dur>`,
 `--icmp-cap <N>`, `--icmp-window <dur>`, `--icmp-quiet-recovery <dur>`, `--icmp-mute-drop-rate <0..1>`
 (длительности принимают число секунд или Go-duration, например `19` или `19s`).
+
+Для профиля `cgnat-cap` дополнительно поддерживаются флаги шейпера и CGNAT-таблицы (на других профилях отклоняются с `StandError`):
+`--shape-rate-bps <BPS>` (`131072`), `--shape-delay <dur>` (`40ms`), `--shape-jitter <dur>` (`10ms`),
+`--cgnat-max-tuples <N>` (`16`), `--cgnat-cooldown <dur>` (`15s`),
+`--cgnat-over-action <blackhole|rst|fin|delay>` (`blackhole`), `--cgnat-over-delay <dur>` (`2s`).
 
 Профили:
 
 | Профиль | Что делает |
 | --- | --- |
-| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT` и `INPUT -> RUMAP_WL_IN` / `RUMAP_WL_ICMP_MUTE`, очищает и удаляет цепочки и останавливает `tspu-sim` (идемпотентно). |
-| `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (DPI + оконные лимиты `--rate-limit mts|fast|off`), `UDP:443` режется и `ICMP echo-request` логируется в `NFLOG` в `RUMAP_WL`, а входящие `ICMP echo-reply` от не-белых IP режутся в `RUMAP_WL_IN`. |
-| `hard` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443`; `ICMP` (`echo-request`) разрешён только к белому списку + `--allow-ip`, остальной режется. |
-| `down` | Чистый `iptables` (без `tspu-sim`): режет `TCP:443` и `ICMP` (`echo-request`) полностью. |
+| `off` | Снимает все ссылки `OUTPUT -> RUMAP_WL` / `RUMAP_WL_NAT` и `INPUT -> RUMAP_WL_IN` / `RUMAP_WL_ICMP_MUTE`, удаляет `unreachable`-маршруты стенда (`proto 42`), очищает и удаляет цепочки и останавливает `tspu-sim` (идемпотентно). |
+| `soft` | Реалистичная модель ТСПУ МТС 5G: `TCP:443`/`80` на `$CELL_IF` перенаправляются через `RUMAP_WL_NAT` в `tspu-sim` (DPI + оконные лимиты `--rate-limit mts`, по умолчанию), `UDP:443` режется и `ICMP echo-request` логируется в `NFLOG` в `RUMAP_WL`, а входящие `ICMP echo-reply` от не-белых IP режутся в `RUMAP_WL_IN`. |
+| `yota-rst` | L4-сброс по не-белым IP: primary через `xt_REJECT` (`-p tcp -j REJECT --reject-with tcp-reset`, без `tspu-sim`), fallback при отсутствии `xt_REJECT` — через `tspu-sim --block-action rst --instant-reset` (`--rate-limit off` по умолчанию) и маркерную цепочку `RUMAP_WL_YOTA_RST`. `UDP:443` и входящие `ICMP echo-reply` от не-белых IP режутся. |
+| `tls-reset` | Активный TLS-RST: `tspu-sim --block-action rst` (`--rate-limit off` по умолчанию) + маркерная цепочка `RUMAP_WL_TLS_RESET`; `TCP SYN-ACK` проходит, на первом/втором payload-пакете к не-белому IP возвращается `TCP RST`. |
+| `cgnat-cap` | Насыщение CGNAT + шейпинг в `tspu-sim` (`--rate-limit off` по умолчанию) с маркерной цепочкой `RUMAP_WL_CGNAT_CAP`; настраивается флагами `--shape-*` и `--cgnat-*`. |
+| `half-bs` | «Половинный» белый список: `tspu-sim` (`--rate-limit off` по умолчанию) + маркерная цепочка `RUMAP_WL_HALF_BS`; в белый список вместо одиночных IP подставляются широкие `/18`..`/22` префиксы `DEFAULT_HALF_BS_PREFIXES`. |
+| `hard` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443` в `RUMAP_WL`; в `INPUT` (`RUMAP_WL_IN`) `ICMP echo-reply` разрешён только от белого списка + `--allow-ip`, остальной `echo-reply` отбрасывается (`DROP`). |
+| `down` | Чистый `iptables` (без `tspu-sim`): режет весь `TCP:443` в `RUMAP_WL` и весь входящий `ICMP echo-reply` в `RUMAP_WL_IN` (`DROP`). |
+| `icmp-unreach` | Отказ сети с `ICMP net-unreachable`: primary через `xt_REJECT` (`-j REJECT --reject-with icmp-net-unreachable` в `RUMAP_WL`), fallback при отсутствии `xt_REJECT` — через `ip route replace unreachable <cidr> proto 42` в таблице маршрутизации сотового интерфейса (`netd`). |
 
 ```bash
 # Применить профиль soft с пресетом mts по умолчанию (net set — алиас net profile)
@@ -230,9 +240,14 @@ python3 scripts/app-verify.py --json bs-matrix \
 | `doze-resume` | HOME и подтверждённый глубокий Doze, применение `soft` в фоне и свежий раунд после возврата. |
 | `cold-start` | Подтверждённый `force-stop`, холодный старт во время `soft`. |
 | `happ` | Подготовка, импорт, запуск реального клиента. ARM-only APK на x86_64 получает `skipped` при обнаруженном `SIGILL`. На ARM64 ветка с тем же клиентом проверяет туннель с исключением и без. |
+| `profile-matrix` *(prerelease)* | Последовательная матрица всех профилей БС (`off`, `soft`, `yota-rst`, `tls-reset`, `cgnat-cap`, `half-bs`, `hard`, `down`, `icmp-unreach`, возврат в `off`) с проверкой контракта `/points/v2` (`frame_policy`, `frame_health`, `reachability`, `failure_kind`). |
+| `calibration-yota-rst` *(prerelease)* | Калибровка реакции приложения в профиле `yota-rst`: проверка классификации L4-RST и отсутствия крашей/ANR. |
+| `calibration-cgnat-cap` *(prerelease)* | Калибровка AIMD в профиле `cgnat-cap`: проверка деградации/снижения нагрузки при насыщении CGNAT + шейпинге и восстановления после ослабления давления. |
 
 Повторяемый `--scenario` выбирает подмножество. `--allow-ip` расширяет белый список стенда,
-`--phase-timeout` задаёт предел ожидания нового раунда (90 секунд по умолчанию).
+`--phase-timeout` задаёт предел ожидания нового раунда (90 секунд по умолчанию),
+`--artifacts-dir` сохраняет дампы/логи шагов при падении, `--points-v2-url` задаёт внешний эндпоинт `/points/v2`
+(иначе поднимается локальный mock-сервер с `adb reverse` и прокидывается в debug-приложение через `set_center_url`).
 Для VPN передайте `--subscription-url` или `APP_VERIFY_VPN_SUBSCRIPTION_URL`. При наличии
 конфигурации Remnawave как у `vpn-e2e-stand.py` команда создаст временного пользователя,
 удалит его и проверит отсутствие через API панели.
