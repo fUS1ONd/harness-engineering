@@ -15,10 +15,12 @@ from app_verify.cli import run_cli
 from app_verify.core import StandError
 from app_verify.debug_hooks import (
     ACTION_VERIFICATION_COMMAND,
+    COMMAND_SET_CENTER_URL,
     DEFAULT_DEBUG_PACKAGE,
     DEBUG_RECEIVER_CLASS,
     MOCK_PRESETS,
     NAVIGATE_TARGETS,
+    WIRE_COMMANDS,
     DebugHooksClient,
     build_broadcast_command,
     parse_broadcast_output,
@@ -139,6 +141,46 @@ class BroadcastCommandTests(unittest.TestCase):
     def test_cli_style_command_aliases_are_normalized(self) -> None:
         remote = shlex.split(build_broadcast_command("mock-state", adb_bin="adb", preset="offline")[-1])
         self.assertIn("mock_state", remote)
+
+    def test_set_center_url_normalizes_valid_url_and_allows_clear(self) -> None:
+        self.assertIn(COMMAND_SET_CENTER_URL, WIRE_COMMANDS)
+        cmd = build_broadcast_command(
+            "set-center-url",
+            adb_bin="adb",
+            center_url="HTTP://127.0.0.1:18080/",
+        )
+        remote = shlex.split(cmd[-1])
+        self.assertEqual(
+            remote[-6:],
+            ["--es", "command", "set_center_url", "--es", "center_url", "http://127.0.0.1:18080"],
+        )
+
+        with_subpath = shlex.split(
+            build_broadcast_command(
+                "set_center_url",
+                adb_bin="adb",
+                center_url="https://center.example.com/api/",
+            )[-1]
+        )
+        self.assertEqual(
+            with_subpath[-6:],
+            ["--es", "command", "set_center_url", "--es", "center_url", "https://center.example.com/api"],
+        )
+
+        for empty in (None, "", "   "):
+            cleared = shlex.split(
+                build_broadcast_command("set_center_url", adb_bin="adb", center_url=empty)[-1]
+            )
+            self.assertEqual(
+                cleared[-6:],
+                ["--es", "command", "set_center_url", "--es", "center_url", ""],
+            )
+
+    def test_set_center_url_rejects_invalid_urls_before_adb(self) -> None:
+        for bad_url in ("ftp://127.0.0.1:8080", "127.0.0.1:8080", "http://", "/points/v2"):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(StandError):
+                    build_broadcast_command("set_center_url", adb_bin="adb", center_url=bad_url)
 
     def test_invalid_target_and_preset_are_rejected_before_adb(self) -> None:
         with self.assertRaises(StandError):
@@ -354,6 +396,31 @@ class DebugHooksClientTests(unittest.TestCase):
         with self.assertRaises(StandError) as ctx:
             client.navigate("home")
         self.assertIn("result=0", str(ctx.exception))
+
+    def test_set_and_clear_center_url_send_broadcast_commands(self) -> None:
+        runner = _FakeRunner(
+            CommandResult(
+                returncode=0,
+                stdout=_broadcast_stdout({"ok": True, "command": "set_center_url", "detail": "http://127.0.0.1:18080"}).encode(),
+            )
+        )
+        client = DebugHooksClient(adb_bin="adb", device="emulator-5554", runner=runner)
+        res = client.set_center_url("http://127.0.0.1:18080/")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.command, "set_center_url")
+        remote_set = shlex.split(runner.calls[0][-1])
+        self.assertEqual(
+            remote_set[-6:],
+            ["--es", "command", "set_center_url", "--es", "center_url", "http://127.0.0.1:18080"],
+        )
+
+        clear_res = client.clear_center_url()
+        self.assertTrue(clear_res.ok)
+        remote_clear = shlex.split(runner.calls[1][-1])
+        self.assertEqual(
+            remote_clear[-6:],
+            ["--es", "command", "set_center_url", "--es", "center_url", ""],
+        )
 
 
 class DebugCliTests(unittest.TestCase):

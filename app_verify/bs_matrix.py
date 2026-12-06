@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import uuid4
 
 from .android import AndroidKvmAdapter, find_local_adb
@@ -223,9 +223,13 @@ class PointsV2MockServer:
         return int(self._server.server_address[1])
 
     @property
-    def url(self) -> str:
+    def base_url(self) -> str:
         host = self._server.server_address[0]
-        return f"http://{host}:{self.port}/points/v2"
+        return f"http://{host}:{self.port}"
+
+    @property
+    def url(self) -> str:
+        return f"{self.base_url}/points/v2"
 
     def events(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -255,6 +259,17 @@ class PointsV2MockServer:
 
     def __exit__(self, *_exc: Any) -> None:
         self.stop()
+
+
+def _center_url_from_points_url(points_url: str) -> str:
+    parsed = urlsplit(points_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise StandError(f"Некорректный points_v2_url: {points_url!r}")
+    path = parsed.path.rstrip("/")
+    if path.endswith("/points/v2"):
+        path = path[: -len("/points/v2")].rstrip("/")
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
 
 
 def _fetch_points_v2_events(url: str) -> list[dict[str, Any]]:
@@ -924,18 +939,30 @@ class Matrix:
         return _HEALTH_CANONICAL.get(value.strip().lower())
 
     @classmethod
-    def _extract_protocol_pair(cls, source: dict[str, Any], proto: str) -> tuple[str | None, str | None]:
+    def _extract_protocol_pair(
+        cls,
+        source: dict[str, Any],
+        proto: str,
+        *,
+        allow_generic_fallback: bool = False,
+    ) -> tuple[str | None, str | None]:
+        policy: str | None = None
+        health: str | None = None
         protocols = source.get("protocols")
         if isinstance(protocols, dict) and isinstance(protocols.get(proto), dict):
             entry = protocols[proto]
-            return cls._normalize_policy(entry.get("policy")), cls._normalize_health(entry.get("health"))
-        policy = cls._normalize_policy(source.get(f"{proto}_policy"))
-        health = cls._normalize_health(source.get(f"{proto}_health"))
-        if policy is not None or health is not None:
-            return policy, health
-        if proto == "tcp":
-            return cls._normalize_policy(source.get("policy")), cls._normalize_health(source.get("health"))
-        return None, None
+            policy = cls._normalize_policy(entry.get("policy"))
+            health = cls._normalize_health(entry.get("health"))
+        if policy is None:
+            policy = cls._normalize_policy(source.get(f"{proto}_policy"))
+        if health is None:
+            health = cls._normalize_health(source.get(f"{proto}_health"))
+        if allow_generic_fallback and proto == "tcp":
+            if policy is None:
+                policy = cls._normalize_policy(source.get("policy"))
+            if health is None:
+                health = cls._normalize_health(source.get("health"))
+        return policy, health
 
     @classmethod
     def _extract_protocol_states(
@@ -943,11 +970,19 @@ class Matrix:
     ) -> dict[str, tuple[str | None, str | None]]:
         result: dict[str, tuple[str | None, str | None]] = {}
         for proto in ("tcp", "icmp"):
-            policy, health = cls._extract_protocol_pair(runtime, proto)
+            policy, health = cls._extract_protocol_pair(runtime, proto, allow_generic_fallback=False)
             if (policy is None or health is None) and isinstance(fields, dict):
-                f_policy, f_health = cls._extract_protocol_pair(fields, proto)
+                f_policy, f_health = cls._extract_protocol_pair(fields, proto, allow_generic_fallback=False)
                 policy = policy or f_policy
                 health = health or f_health
+            if (policy is None or health is None) and proto == "tcp":
+                g_policy, g_health = cls._extract_protocol_pair(runtime, proto, allow_generic_fallback=True)
+                policy = policy or g_policy
+                health = health or g_health
+                if (policy is None or health is None) and isinstance(fields, dict):
+                    fg_policy, fg_health = cls._extract_protocol_pair(fields, proto, allow_generic_fallback=True)
+                    policy = policy or fg_policy
+                    health = health or fg_health
             result[proto] = (policy, health)
         return result
 
@@ -1009,62 +1044,99 @@ class Matrix:
             )
 
     @classmethod
-    def _validate_points_v2_events(cls, profile: str, events: list[dict[str, Any]]) -> None:
-        require(bool(events), f"Профиль {profile}: отсутствуют события /points/v2")
+    def _validate_points_v2_event_schema(
+        cls, profile: str, event: dict[str, Any],
+    ) -> tuple[str, str]:
+        raw_reachability = event.get("reachability")
+        reachability = raw_reachability.strip().lower() if isinstance(raw_reachability, str) else ""
+        require(
+            reachability in VALID_POINTS_REACHABILITY,
+            f"Профиль {profile}: невалидный reachability в /points/v2: {raw_reachability!r}",
+        )
+        raw_failure_kind = event.get("failure_kind")
+        require(
+            isinstance(raw_failure_kind, str),
+            f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
+        )
+        failure_kind = raw_failure_kind.strip().lower()
+        require(
+            failure_kind in VALID_POINTS_FAILURE_KINDS,
+            f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
+        )
+        if reachability == "pass":
+            require(
+                failure_kind in ("", "none"),
+                f"Профиль {profile}: при reachability=pass failure_kind должен быть пустым/none, получено {raw_failure_kind!r}",
+            )
+        else:
+            require(
+                failure_kind not in ("", "none"),
+                f"Профиль {profile}: при reachability={reachability} failure_kind не может быть {raw_failure_kind!r}",
+            )
+        frame_policy = cls._normalize_policy(event.get("frame_policy"))
+        frame_health = cls._normalize_health(event.get("frame_health"))
+        require(
+            frame_policy is not None,
+            f"Профиль {profile}: невалидный frame_policy в /points/v2: {event.get('frame_policy')!r}",
+        )
+        require(
+            frame_health is not None,
+            f"Профиль {profile}: невалидный frame_health в /points/v2: {event.get('frame_health')!r}",
+        )
+        require(
+            not (frame_policy == "Hard" and frame_health == "Down"),
+            f"Профиль {profile}: запрещён frame_policy=Hard в /points/v2 при Health=Down",
+        )
+        return frame_policy, frame_health
+
+    @classmethod
+    def _event_matches_profile(cls, profile: str, event: dict[str, Any]) -> bool:
         expected_policies, expected_healths = PROFILE_MATRIX_EXPECTATIONS[profile]["tcp"]
         allowed_healths = (
             frozenset({"Healthy", "Degraded"}) if profile == "hard" else expected_healths
         )
+        frame_policy = cls._normalize_policy(event.get("frame_policy"))
+        frame_health = cls._normalize_health(event.get("frame_health"))
+        if frame_policy is None or frame_health is None:
+            return False
+        if profile == "down" and frame_policy == "Hard":
+            return False
+        return frame_policy in expected_policies and frame_health in allowed_healths
+
+    @classmethod
+    def _check_points_v2_events(
+        cls,
+        profile: str,
+        events: list[dict[str, Any]],
+        *,
+        prev_profile: str | None = None,
+    ) -> bool:
+        has_current = False
         for event in events:
-            raw_reachability = event.get("reachability")
-            reachability = raw_reachability.strip().lower() if isinstance(raw_reachability, str) else ""
-            require(
-                reachability in VALID_POINTS_REACHABILITY,
-                f"Профиль {profile}: невалидный reachability в /points/v2: {raw_reachability!r}",
-            )
-            raw_failure_kind = event.get("failure_kind")
-            require(
-                isinstance(raw_failure_kind, str),
-                f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
-            )
-            failure_kind = raw_failure_kind.strip().lower()
-            require(
-                failure_kind in VALID_POINTS_FAILURE_KINDS,
-                f"Профиль {profile}: невалидный failure_kind в /points/v2: {raw_failure_kind!r}",
-            )
-            if reachability == "pass":
-                require(
-                    failure_kind in ("", "none"),
-                    f"Профиль {profile}: при reachability=pass failure_kind должен быть пустым/none, получено {raw_failure_kind!r}",
+            frame_policy, frame_health = cls._validate_points_v2_event_schema(profile, event)
+            if cls._event_matches_profile(profile, event):
+                has_current = True
+            elif prev_profile is None or not cls._event_matches_profile(prev_profile, event):
+                raise StandError(
+                    f"Профиль {profile}: событие /points/v2 "
+                    f"(frame_policy={frame_policy}, frame_health={frame_health}) не соответствует профилю"
                 )
-            else:
-                require(
-                    failure_kind not in ("", "none"),
-                    f"Профиль {profile}: при reachability={reachability} failure_kind не может быть {raw_failure_kind!r}",
-                )
-            frame_policy = cls._normalize_policy(event.get("frame_policy"))
-            frame_health = cls._normalize_health(event.get("frame_health"))
-            require(
-                frame_policy is not None,
-                f"Профиль {profile}: невалидный frame_policy в /points/v2: {event.get('frame_policy')!r}",
-            )
-            if profile == "down":
-                require(
-                    frame_policy != "Hard",
-                    f"Профиль {profile}: запрещён frame_policy=Hard в /points/v2 при Health=Down",
-                )
-            require(
-                frame_policy in expected_policies,
-                f"Профиль {profile}: frame_policy={frame_policy} не соответствует профилю",
-            )
-            require(
-                frame_health is not None,
-                f"Профиль {profile}: невалидный frame_health в /points/v2: {event.get('frame_health')!r}",
-            )
-            require(
-                frame_health in allowed_healths,
-                f"Профиль {profile}: frame_health={frame_health} не соответствует профилю",
-            )
+        return has_current
+
+    @classmethod
+    def _validate_points_v2_events(
+        cls,
+        profile: str,
+        events: list[dict[str, Any]],
+        *,
+        prev_profile: str | None = None,
+    ) -> None:
+        require(bool(events), f"Профиль {profile}: отсутствуют события /points/v2")
+        has_current = cls._check_points_v2_events(profile, events, prev_profile=prev_profile)
+        require(
+            has_current,
+            f"Профиль {profile}: не доставлены события текущего профиля в /points/v2",
+        )
 
     def _setup_adb_reverse(self, port: int) -> None:
         try:
@@ -1148,6 +1220,7 @@ class Matrix:
         prev_prof: str | None = None
         server: PointsV2MockServer | None = None
         reverse_port: int | None = None
+        center_url_configured = False
         try:
             if self.points_v2_url is None:
                 server = PointsV2MockServer().start()
@@ -1155,13 +1228,19 @@ class Matrix:
                 self.metrics["points_v2_url"] = points_url
                 self._setup_adb_reverse(server.port)
                 reverse_port = server.port
+                center_url = server.base_url
                 fetch_events: Callable[[], list[dict[str, Any]]] = server.events
             else:
                 points_url = self.points_v2_url
                 self.metrics["points_v2_url"] = points_url
+                center_url = _center_url_from_points_url(points_url)
 
                 def fetch_events() -> list[dict[str, Any]]:
                     return _fetch_points_v2_events(points_url)
+
+            self.debug.set_center_url(center_url)
+            self.metrics["center_url"] = center_url
+            center_url_configured = True
 
             for step_idx, prof in enumerate(PROFILE_MATRIX_CHAIN):
                 try:
@@ -1232,15 +1311,18 @@ class Matrix:
 
                     def wait_new_events() -> list[dict[str, Any]] | None:
                         current = fetch_events()
-                        if len(current) > events_before:
-                            return current[events_before:]
-                        return None
+                        if len(current) <= events_before:
+                            return None
+                        fresh_events = current[events_before:]
+                        if not self._check_points_v2_events(prof, fresh_events, prev_profile=prev_prof):
+                            return None
+                        return fresh_events
 
                     new_events = self.wait(
                         wait_new_events,
                         f"Профиль {prof}: не доставлены события в /points/v2",
                     )
-                    self._validate_points_v2_events(prof, new_events)
+                    self._validate_points_v2_events(prof, new_events, prev_profile=prev_prof)
                     self.metrics["points_v2_events_total"] += len(new_events)
 
                     steps.append({
@@ -1260,6 +1342,11 @@ class Matrix:
                     )
                     raise
         finally:
+            if center_url_configured:
+                try:
+                    self.debug.clear_center_url()
+                except Exception as exc:
+                    self.metrics["center_url_reset_error"] = str(exc)
             if reverse_port is not None:
                 self._teardown_adb_reverse(reverse_port)
             if server is not None:
@@ -1646,13 +1733,56 @@ class Matrix:
                     backoff_count = int(runtime[key])
                     break
 
+        degradation_states = frozenset({
+            "degraded",
+            "backoff",
+            "throttled",
+            "reducing",
+            "multiplicative_decrease",
+        })
+        degradation_keywords = ("degrad", "backoff", "throttl", "reduc", "decrease")
+
+        def is_degradation_label(value: Any) -> bool:
+            if not isinstance(value, str):
+                return False
+            label = value.strip().lower()
+            if not label:
+                return False
+            return label in degradation_states or any(kw in label for kw in degradation_keywords)
+
+        row_degraded = False
+        seen_max_rates: dict[str, float] = {}
+        for row in aimd_rows:
+            fields = row.get("fields") if isinstance(row.get("fields"), dict) else row
+            if row.get("degraded") is True or fields.get("degraded") is True:
+                row_degraded = True
+            row_backoff = fields.get("backoff_count", row.get("backoff_count"))
+            if cls._is_numeric(row_backoff) and int(row_backoff) > 0:
+                row_degraded = True
+            for key in ("event", "action", "state"):
+                if is_degradation_label(fields.get(key)) or is_degradation_label(row.get(key)):
+                    row_degraded = True
+            for key in AIMD_LOAD_KEYS:
+                if key in fields and cls._is_numeric(fields[key]):
+                    val = float(fields[key])
+                    if key in seen_max_rates and val < seen_max_rates[key]:
+                        row_degraded = True
+                    else:
+                        seen_max_rates[key] = max(seen_max_rates.get(key, val), val)
+
         state_str = str(
-            aimd.get("state") or aimd.get("event") or latest_aimd_fields.get("state") or ""
+            aimd.get("state")
+            or aimd.get("event")
+            or aimd.get("action")
+            or latest_aimd_fields.get("state")
+            or latest_aimd_fields.get("event")
+            or latest_aimd_fields.get("action")
+            or ""
         ).strip().lower()
         aimd_degraded = (
-            bool(aimd_rows)
-            or aimd.get("degraded") is True
-            or state_str in {"degraded", "backoff", "throttled", "reducing"}
+            aimd.get("degraded") is True
+            or is_degradation_label(state_str)
+            or row_degraded
         )
         return {
             "rates": rates,

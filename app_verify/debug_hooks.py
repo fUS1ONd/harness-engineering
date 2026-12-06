@@ -12,6 +12,7 @@ import shlex
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from .android import CommandResult, CommandRunner, SubprocessRunner, find_local_adb
 from .core import StandError
@@ -24,6 +25,7 @@ COMMAND_NAVIGATE = "navigate"
 COMMAND_MOCK_STATE = "mock_state"
 COMMAND_RESET_STATE = "reset_state"
 COMMAND_DUMP_DIAGNOSTICS = "dump_diagnostics"
+COMMAND_SET_CENTER_URL = "set_center_url"
 
 WIRE_COMMANDS = frozenset(
     {
@@ -31,6 +33,7 @@ WIRE_COMMANDS = frozenset(
         COMMAND_MOCK_STATE,
         COMMAND_RESET_STATE,
         COMMAND_DUMP_DIAGNOSTICS,
+        COMMAND_SET_CENTER_URL,
     }
 )
 
@@ -112,6 +115,19 @@ def _normalize_preset(preset: str | None) -> str:
     return normalized
 
 
+def _normalize_center_url(center_url: str | None) -> str:
+    raw = (center_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise StandError(
+            f"Некорректный center_url: {center_url!r}. Ожидается URL со схемой http/https и хостом"
+        )
+    return urlunsplit((scheme, parsed.netloc, parsed.path.rstrip("/"), parsed.query, parsed.fragment))
+
+
 def build_broadcast_command(
     command: str,
     *,
@@ -122,6 +138,7 @@ def build_broadcast_command(
     preset: str | None = None,
     error_message: str | None = None,
     output_path: str | None = None,
+    center_url: str | None = None,
 ) -> list[str]:
     """Собирает argv для `adb shell am broadcast` с extras контракта debug-хуков."""
     wire_command = _normalize_command(command)
@@ -138,6 +155,8 @@ def build_broadcast_command(
         path = (output_path or "").strip()
         if path:
             extras.extend(["--es", "output_path", path])
+    elif wire_command == COMMAND_SET_CENTER_URL:
+        extras.extend(["--es", "center_url", _normalize_center_url(center_url)])
 
     component = f"{(package or DEFAULT_DEBUG_PACKAGE).strip()}/{DEBUG_RECEIVER_CLASS}"
     remote_argv = ["am", "broadcast", "-a", ACTION_VERIFICATION_COMMAND, "-n", component, *extras]
@@ -259,6 +278,12 @@ class DebugHooksClient:
 
     def reset_state(self) -> DebugHookResult:
         return self.run_command(COMMAND_RESET_STATE)
+
+    def set_center_url(self, center_url: str | None) -> DebugHookResult:
+        return self.run_command(COMMAND_SET_CENTER_URL, center_url=center_url)
+
+    def clear_center_url(self) -> DebugHookResult:
+        return self.set_center_url(None)
 
     def dump_diagnostics(
         self,

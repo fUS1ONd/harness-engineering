@@ -22,6 +22,7 @@ from app_verify.bs_matrix import (
     SCENARIOS,
     Matrix,
     PointsV2MockServer,
+    _center_url_from_points_url,
     run_bs_matrix,
 )
 from app_verify.cli import run_cli
@@ -1040,7 +1041,18 @@ class ProfileMatrixStand(FakeStand):
         self.points_event_overrides = {}
         self.skip_points_post_for = set()
         self.reverse_ports = []
+        self.center_url_calls = []
         self.logs = LogReport("android", "01-01 00:00:00.000  100  100 I rumap: sample log line\n", None)
+
+    def set_center_url(self, center_url):
+        self.center_url_calls.append(center_url)
+        self.actions.append(("set_center_url", center_url))
+        return SimpleNamespace(ok=True, command="set_center_url", detail=center_url or "")
+
+    def clear_center_url(self):
+        self.center_url_calls.append(None)
+        self.actions.append(("clear_center_url", None))
+        return SimpleNamespace(ok=True, command="set_center_url", detail="")
 
     def screenshot(self, output_path):
         self.actions.append(("screenshot", str(output_path)))
@@ -1402,6 +1414,165 @@ class ProfileMatrixTests(unittest.TestCase):
     def test_points_v2_mock_server_stop_without_start_does_not_hang(self):
         server = PointsV2MockServer()
         server.stop()
+
+    def test_profile_matrix_sets_and_clears_center_url_for_local_and_external_points_v2(self):
+        self.assertEqual(_center_url_from_points_url("http://127.0.0.1:18080/points/v2"), "http://127.0.0.1:18080")
+        self.assertEqual(_center_url_from_points_url("https://center.example.com/sub/points/v2/"), "https://center.example.com/sub")
+        self.assertEqual(_center_url_from_points_url("https://center.example.com/"), "https://center.example.com")
+
+        local_stand = ProfileMatrixStand()
+        local_report = self.run_matrix(local_stand, scenarios=["profile-matrix"])
+        self.assertEqual(local_report["verdict"], "pass", local_report)
+        expected_local_base = f"http://127.0.0.1:{local_stand.reverse_ports[0]}"
+        self.assertEqual(local_stand.center_url_calls, [expected_local_base, None])
+        self.assertEqual(local_report["scenarios"]["profile-matrix"]["metrics"]["center_url"], expected_local_base)
+
+        with PointsV2MockServer() as server:
+            self.assertEqual(server.base_url, f"http://127.0.0.1:{server.port}")
+            ext_stand = ProfileMatrixStand(points_v2_url=server.url)
+            ext_report = self.run_matrix(
+                ext_stand,
+                scenarios=["profile-matrix"],
+                points_v2_url=f"{server.base_url}/points/v2/",
+            )
+            self.assertEqual(ext_report["verdict"], "pass", ext_report)
+            self.assertEqual(ext_stand.center_url_calls, [server.base_url, None])
+            self.assertEqual(ext_report["scenarios"]["profile-matrix"]["metrics"]["center_url"], server.base_url)
+
+    def test_profile_matrix_clears_center_url_on_failure_and_skips_clear_before_set(self):
+        stand_fail = ProfileMatrixStand()
+        stand_fail.state_overrides["tls-reset"] = (("Hard", "Healthy"), ("Off", "Healthy"), "HARD")
+        report_fail = self.run_matrix(stand_fail, scenarios=["profile-matrix"])
+        self.assertEqual(report_fail["verdict"], "fail")
+        expected_base = f"http://127.0.0.1:{stand_fail.reverse_ports[0]}"
+        self.assertEqual(stand_fail.center_url_calls, [expected_base, None])
+
+        stand_reverse_fail = ProfileMatrixStand()
+        orig_command = stand_reverse_fail.command
+
+        def fail_reverse(argv, **kwargs):
+            if "reverse" in argv and "--remove" not in argv:
+                return CommandResult(1, b"", b"error: closed")
+            return orig_command(argv, **kwargs)
+
+        stand_reverse_fail.runner.run.side_effect = fail_reverse
+        report_rev = self.run_matrix(stand_reverse_fail, scenarios=["profile-matrix"])
+        self.assertEqual(report_rev["verdict"], "fail")
+        self.assertEqual(stand_reverse_fail.center_url_calls, [])
+
+    def test_profile_matrix_tolerates_prev_profile_tail_events_and_rejects_unrelated_or_missing_current(self):
+        with PointsV2MockServer() as server:
+            stand = ProfileMatrixStand(points_v2_url=server.url)
+            stand.skip_points_post_for.add("hard")
+            hard_polls = 0
+            orig_fetch = __import__("app_verify.bs_matrix", fromlist=["_fetch_points_v2_events"])._fetch_points_v2_events
+
+            def post_to_server(ev):
+                req = urllib.request.Request(
+                    server.url,
+                    data=json.dumps({"events": [ev]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    resp.read()
+
+            def fetch_with_tail(url):
+                nonlocal hard_polls
+                if stand.profile_name == "hard" and stand.phase == "HARD":
+                    hard_polls += 1
+                    if hard_polls == 1:
+                        post_to_server({
+                            "profile": "half-bs",
+                            "reachability": "negative",
+                            "failure_kind": "silent_timeout",
+                            "frame_policy": "filtered",
+                            "frame_health": "healthy",
+                        })
+                    elif hard_polls == 2:
+                        post_to_server({
+                            "profile": "hard",
+                            "reachability": "negative",
+                            "failure_kind": "silent_timeout",
+                            "frame_policy": "hard",
+                            "frame_health": "degraded",
+                        })
+                return orig_fetch(url)
+
+            with patch("app_verify.bs_matrix._fetch_points_v2_events", side_effect=fetch_with_tail):
+                report = self.run_matrix(stand, scenarios=["profile-matrix"], points_v2_url=server.url)
+            self.assertEqual(report["verdict"], "pass", report)
+            hard_step = next(s for s in report["scenarios"]["profile-matrix"]["metrics"]["steps"] if s["profile"] == "hard")
+            self.assertEqual(hard_step["points_v2_events"], 2)
+
+        with PointsV2MockServer() as server_only_tail:
+            stand_tail = ProfileMatrixStand(points_v2_url=server_only_tail.url)
+            stand_tail.points_event_overrides["hard"] = {
+                "profile": "half-bs",
+                "reachability": "negative",
+                "failure_kind": "silent_timeout",
+                "frame_policy": "filtered",
+                "frame_health": "healthy",
+            }
+            report_tail = self.run_matrix(
+                stand_tail, scenarios=["profile-matrix"], points_v2_url=server_only_tail.url,
+            )
+            self.assertEqual(report_tail["verdict"], "fail")
+            self.assertIn("/points/v2", report_tail["scenarios"]["profile-matrix"]["reason"])
+
+        with PointsV2MockServer() as server_unrelated:
+            stand_bad = ProfileMatrixStand(points_v2_url=server_unrelated.url)
+            stand_bad.points_event_overrides["hard"] = {
+                "reachability": "pass",
+                "failure_kind": "none",
+                "frame_policy": "off",
+                "frame_health": "healthy",
+            }
+            report_bad = self.run_matrix(
+                stand_bad, scenarios=["profile-matrix"], points_v2_url=server_unrelated.url,
+            )
+            self.assertEqual(report_bad["verdict"], "fail")
+            self.assertIn("frame_policy=Off", report_bad["scenarios"]["profile-matrix"]["reason"])
+
+    def test_protocol_states_prefer_explicit_fields_over_runtime_generic_fallback(self):
+        stand = ProfileMatrixStand()
+        orig_round = stand.round
+        orig_dump = stand.dump_diagnostics
+
+        def round_with_flat_fields():
+            orig_round()
+            if stand.entries:
+                stand.entries[-1]["fields"].pop("protocols", None)
+                stand.entries[-1]["fields"]["tcp_policy"] = stand.tcp_policy
+                stand.entries[-1]["fields"]["tcp_health"] = stand.tcp_health
+                stand.entries[-1]["fields"]["icmp_policy"] = stand.icmp_policy
+                stand.entries[-1]["fields"]["icmp_health"] = stand.icmp_health
+
+        def dump_with_generic_only():
+            res = orig_dump()
+            runtime = res.diagnostics["runtime"]
+            runtime.pop("protocols", None)
+            # Заведомо устаревший общий policy в runtime не должен перебивать tcp_policy из fields.
+            runtime["policy"] = "Off"
+            runtime["health"] = (
+                "Down" if stand.profile_name == "down"
+                else ("Degraded" if stand.profile_name == "hard" else "Healthy")
+            )
+            return res
+
+        stand.round = round_with_flat_fields
+        stand.dump_diagnostics = dump_with_generic_only
+        report = self.run_matrix(stand, scenarios=["profile-matrix"])
+        self.assertEqual(report["verdict"], "pass", report)
+
+        # Когда явных по-протокольных полей нет ни в runtime, ни в fields — используется общий fallback для tcp.
+        self.assertEqual(
+            Matrix._extract_protocol_states(
+                {"policy": "Filtered", "health": "Healthy"},
+                {"icmp_policy": "Off", "icmp_health": "Healthy"},
+            ),
+            {"tcp": ("Filtered", "Healthy"), "icmp": ("Off", "Healthy")},
+        )
 
 
 class CalibrationStand(ProfileMatrixStand):
@@ -1871,3 +2042,62 @@ class CalibrationCgnatCapTests(unittest.TestCase):
         self.assertEqual(report["exit_code"], 2)
         self.assertIn("crash", report["scenarios"]["calibration-cgnat-cap"]["reason"].lower())
         self.assertEqual(stand.profile_name, "off")
+
+    def test_cgnat_cap_does_not_treat_additive_increase_aimd_row_as_degradation(self):
+        stand = CalibrationStand()
+
+        def increase_without_degradation(s, _opts):
+            s.tcp_health = "Healthy"
+            s.overall_health = "Healthy"
+            s.aimd_state = {
+                "effective_cap": 10,
+                "current_rate": 10,
+                "concurrency": 8,
+                "backoff_count": 0,
+                "state": "additive_increase",
+            }
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "aimd",
+                "msg": "aimd additive_increase",
+                "fields": {"event": "additive_increase", "effective_cap": 10, "backoff_count": 0},
+            })
+
+        stand.on_pressure = increase_without_degradation
+        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("деградац", report["scenarios"]["calibration-cgnat-cap"]["reason"].lower())
+
+        # Но явные признаки backoff/reduction/multiplicative_decrease детектируются корректно.
+        self.assertFalse(
+            Matrix._extract_aimd_snapshot(
+                {"aimd": {"state": "recovery", "effective_cap": 12}},
+                {},
+                [{"category": "aimd", "fields": {"event": "additive_increase", "effective_cap": 12}}],
+            )["aimd_degraded"]
+        )
+        self.assertTrue(
+            Matrix._extract_aimd_snapshot(
+                {"aimd": {"state": "multiplicative_decrease", "effective_cap": 10}},
+                {},
+                [],
+            )["aimd_degraded"]
+        )
+        self.assertTrue(
+            Matrix._extract_aimd_snapshot(
+                {},
+                {},
+                [
+                    {"category": "aimd", "fields": {"event": "additive_increase", "effective_cap": 20}},
+                    {"category": "aimd", "fields": {"action": "adjust", "effective_cap": 10}},
+                ],
+            )["aimd_degraded"]
+        )
+        self.assertTrue(
+            Matrix._extract_aimd_snapshot(
+                {},
+                {},
+                [{"category": "aimd", "fields": {"backoff_count": 1}}],
+            )["aimd_degraded"]
+        )
