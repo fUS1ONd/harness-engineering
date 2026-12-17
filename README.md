@@ -10,4 +10,4 @@
 - общие инженерные принципы построения среды для агентов ([standards/engineering.md](standards/engineering.md));
 - вспомогательные скрипты харнесса (`scripts/worktree-audit.sh` — поиск забытых влитых worktree и веток `t3/*`; `scripts/vpn-e2e-stand.py` — E2E-стенд проверки VPN-подписок Remnawave на `ssh home`, см. [workflow/vpn-e2e-stand.md](workflow/vpn-e2e-stand.md)).
 
-Продуктовые репозитории хранят только специфику своего кода (`ARCHITECTURE.md`, `CONTEXT.md`, `CODING_STANDARDS.md`, `Makefile`, CI).
+Продуктовые репозитории хранят только специфику своего кода (`ARCHITECTURE.md`, `GLOSSARY.md`, `CODING_STANDARDS.md`, `Makefile`, CI).

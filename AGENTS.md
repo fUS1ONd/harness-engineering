@@ -6,7 +6,7 @@
 
 - **`/root/rumap`** (`rumap/rumap`) — основной кодовый репозиторий (Go: замер, центр, ТГ-бот, воркеры).
   - Архитектура и команды: `/root/rumap/ARCHITECTURE.md`
-  - Домен и словарь: `/root/rumap/CONTEXT.md`
+  - Домен и словарь: `/root/rumap/GLOSSARY.md`
   - Стандарты Go-кода и антипаттерны: `/root/rumap/CODING_STANDARDS.md`
   - Трекер и метки (GitHub Issues): `/root/rumap/ISSUE_TRACKER.md`
 - **`/root/rumap-core`** (`rumap/rumap-core`) — общее platform-independent Go-ядро (`AGENTS.md`, `CODING_STANDARDS.md`, `Makefile`).
