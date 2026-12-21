@@ -229,7 +229,7 @@ class SkillCacheRunnerTests(unittest.TestCase):
                 "effort_worktree": str(effort_wt),
                 "effort_branch": "effort/demo",
                 "ticket_worktree": str(ticket_wt),
-                "check_command": "",
+                "check_command": "true",
                 "cleanup": True,
             }
 
@@ -283,6 +283,138 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertTrue(r2["bindings"]["verified"])
             self.assertFalse(ticket_wt.exists())
             self.assertTrue((effort_wt / "feature.txt").is_file())
+
+    def test_land_ticket_rejects_empty_check_command(self) -> None:
+        """Пустой check_command запрещён: шаг run_checks обязан упасть."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "a.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "a.txt")
+            git(ticket_wt, "commit", "-m", "add a")
+
+            state = base / "empty_check.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "   ",
+                "cleanup": True,
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "your_steps")
+            self.assertEqual(r["steps"][0]["id"], "run_checks")
+            self.assertTrue(r["steps"][0]["program_failed"])
+            self.assertIn("не может быть пустым", r["steps"][0]["diagnostics"])
+
+    def test_land_ticket_rejects_silent_skipped_tests(self) -> None:
+        """Вывод с skipped-тестами (pytest/go test) валит run_checks при forbid_skipped=True."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "b.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "b.txt")
+            git(ticket_wt, "commit", "-m", "add b")
+
+            state = base / "skip_state.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "echo '=== 10 passed, 3 skipped in 0.42s ==='",
+                "cleanup": True,
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "your_steps")
+            self.assertEqual(r["steps"][0]["id"], "run_checks")
+            self.assertTrue(r["steps"][0]["program_failed"])
+            self.assertIn("silent skip", r["steps"][0]["diagnostics"])
+
+    def test_land_ticket_enforces_hunter_isolation(self) -> None:
+        """preflight_and_rebase падает, если hunter_worktree изменил прод-код или чужой файл."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            main_repo, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "prod.txt").write_text("v1\n", encoding="utf-8")
+            git(ticket_wt, "add", "prod.txt")
+            git(ticket_wt, "commit", "-m", "add prod")
+
+            hunter_wt = base / "wt-hunter"
+            git(main_repo, "worktree", "add", "--detach", str(hunter_wt), git(ticket_wt, "rev-parse", "HEAD"))
+            # Нарушение: hunter модифицировал prod.txt вместо единственного тестового файла
+            (hunter_wt / "prod.txt").write_text("mutated\n", encoding="utf-8")
+
+            state = base / "hunter_fail.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "true",
+                "hunter_worktree": str(hunter_wt),
+                "hunter_test_file": "test_prod_edge_cases.py",
+                "cleanup": True,
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "your_steps")
+            self.assertEqual(r["steps"][0]["id"], "preflight_and_rebase")
+            self.assertTrue(r["steps"][0]["program_failed"])
+            self.assertIn("изоляция edge-case-hunter", r["steps"][0]["diagnostics"])
+
+            # Откатываем правку prod.txt и оставляем только разрешённый новый тестовый файл -> проходит
+            git(hunter_wt, "checkout", "--", "prod.txt")
+            (hunter_wt / "test_prod_edge_cases.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+            state_ok = base / "hunter_ok.json"
+            r_ok = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state_ok), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r_ok["status"], "complete")
+            self.assertTrue(r_ok["bindings"]["verified"])
+
+    def test_land_ticket_pr_ready_mode_leaves_branch_for_pr(self) -> None:
+        """В режиме pr_ready капсула делает rebase + checks, не вливает локально в effort_wt и оставляет ticket_wt готовым к PR."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (effort_wt / "effort.txt").write_text("from effort\n", encoding="utf-8")
+            git(effort_wt, "add", "effort.txt")
+            git(effort_wt, "commit", "-m", "effort change")
+            effort_head_before = git(effort_wt, "rev-parse", "HEAD")
+
+            (ticket_wt / "ticket.txt").write_text("from ticket\n", encoding="utf-8")
+            git(ticket_wt, "add", "ticket.txt")
+            git(ticket_wt, "commit", "-m", "ticket change")
+
+            state = base / "pr_ready.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "test -f ticket.txt && test -f effort.txt",
+                "merge_mode": "pr_ready",
+                "cleanup": True,
+            }
+            report = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(report["status"], "complete")
+            self.assertTrue(report["bindings"]["checks_passed"])
+            self.assertFalse(report["bindings"]["worktree_removed"])
+            self.assertFalse(report["bindings"]["branch_deleted"])
+            self.assertTrue(report["bindings"]["verified"])
+            self.assertTrue(ticket_wt.exists())
+            # effort_wt остался на прежнем HEAD до слияния PR тикета в effort/demo
+            self.assertEqual(git(effort_wt, "rev-parse", "HEAD"), effort_head_before)
+            self.assertEqual(git(ticket_wt, "rev-parse", "HEAD"), report["bindings"]["merged_head"])
 
 
 if __name__ == "__main__":

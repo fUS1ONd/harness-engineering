@@ -1,6 +1,6 @@
 {
   "name": "land-ticket",
-  "description": "Слияние готового тикета из временного worktree исполнителя в интеграционную ветку усилия: проверка чистоты, rebase на ветку усилия, полные проверки, git merge --ff-only, очистка worktree/ветки t3/* и верификация итогового состояния.",
+  "description": "Подготовка и слияние готового тикета из временного worktree исполнителя в интеграционную ветку усилия: проверка чистоты и границ edge-case-hunter, rebase на ветку усилия, обязательные полные проверки (без silent skip) и либо подготовка ветки к PR в ветку усилия (merge_mode=pr_ready), либо локальный git merge --ff-only с очисткой (merge_mode=local_ff).",
   "bindings": {
     "effort_worktree": {
       "description": "Абсолютный путь к worktree ветки усилия"
@@ -12,11 +12,26 @@
       "description": "Абсолютный путь к временному worktree исполнителя"
     },
     "check_command": {
-      "description": "Команда полных проверок в ticket_worktree перед слиянием (например, 'make check'); пустая строка — пропустить проверки",
+      "description": "Обязательная непустая команда полных проверок в ticket_worktree перед слиянием (например, 'make check')"
+    },
+    "forbid_skipped": {
+      "description": "Падать при обнаружении пропущенных тестов (skipped) в выводе check_command",
+      "default": true
+    },
+    "hunter_worktree": {
+      "description": "Опциональный путь к worktree edge-case-hunter для проверки, что не изменены прод-код и существующие тесты",
       "default": ""
     },
+    "hunter_test_file": {
+      "description": "Опциональный относительный путь единственного тестового файла, который разрешено создавать edge-case-hunter",
+      "default": ""
+    },
+    "merge_mode": {
+      "description": "Режим финала: 'pr_ready' (проверки + rebase, ветка тикета остаётся готовой к live-verifier и PR в effort_branch) или 'local_ff' (локальный git merge --ff-only в effort_worktree)",
+      "default": "local_ff"
+    },
     "cleanup": {
-      "description": "Удалять ли временный worktree и ветку t3/* после успешного ff-only merge",
+      "description": "Удалять ли временный worktree и ветку t3/* после успешного local_ff merge",
       "default": true
     }
   },
@@ -24,7 +39,7 @@
     "preflight_and_rebase": {
       "command": ["python3", "programs/preflight_and_rebase.py"],
       "check": ["python3", "-m", "py_compile", "programs/preflight_and_rebase.py"],
-      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree"],
+      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "hunter_worktree", "hunter_test_file"],
       "outputs": ["ticket_branch", "rebased_head", "effort_head_before", "commits_count"],
       "timeout_sec": 120,
       "retries": 0
@@ -32,7 +47,7 @@
     "run_checks": {
       "command": ["python3", "programs/run_checks.py"],
       "check": ["python3", "-m", "py_compile", "programs/run_checks.py"],
-      "inputs": ["ticket_worktree", "check_command"],
+      "inputs": ["ticket_worktree", "check_command", "forbid_skipped"],
       "outputs": ["checks_passed", "check_duration_sec"],
       "timeout_sec": 900,
       "retries": 0
@@ -40,7 +55,7 @@
     "ff_merge_and_cleanup": {
       "command": ["python3", "programs/ff_merge_and_cleanup.py"],
       "check": ["python3", "-m", "py_compile", "programs/ff_merge_and_cleanup.py"],
-      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "ticket_branch", "rebased_head", "cleanup"],
+      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "ticket_branch", "rebased_head", "merge_mode", "cleanup"],
       "outputs": ["merged_head", "worktree_removed", "branch_deleted"],
       "timeout_sec": 120,
       "retries": 0
@@ -48,7 +63,7 @@
     "verify_land": {
       "command": ["python3", "programs/verify_land.py"],
       "check": ["python3", "-m", "py_compile", "programs/verify_land.py"],
-      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "merged_head", "cleanup"],
+      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "merged_head", "merge_mode", "cleanup"],
       "outputs": ["verified"],
       "timeout_sec": 60,
       "retries": 0
@@ -59,19 +74,19 @@
       "id": "preflight_and_rebase",
       "type": "program",
       "program": "preflight_and_rebase",
-      "instruction": "Проверить чистоту effort_worktree и ticket_worktree, подтянуть effort_branch и сделать rebase ветки тикета поверх effort_branch (при конфликте разрешить конфликт вручную в ticket_worktree и передать rebased_head, ticket_branch, effort_head_before, commits_count)."
+      "instruction": "Проверить чистоту effort_worktree и ticket_worktree (и границы hunter_worktree/hunter_test_file, если заданы), подтянуть effort_branch и сделать rebase ветки тикета поверх effort_branch (при конфликте разрешить вручную в ticket_worktree и передать rebased_head, ticket_branch, effort_head_before, commits_count)."
     },
     {
       "id": "run_checks",
       "type": "program",
       "program": "run_checks",
-      "instruction": "Запустить полную проверку check_command в ticket_worktree; при падении устранить первопричину (без костылей), закоммитить фикс и передать checks_passed=true и check_duration_sec."
+      "instruction": "Запустить обязательную непустую check_command в ticket_worktree без silent skip; при падении устранить первопричину (max 2 раунда ремонта, иначе эскалация), закоммитить фикс и передать checks_passed=true и check_duration_sec."
     },
     {
       "id": "ff_merge_and_cleanup",
       "type": "program",
       "program": "ff_merge_and_cleanup",
-      "instruction": "Влить rebased_head в effort_worktree через git merge --ff-only и при cleanup=true удалить временный ticket_worktree и локальную ветку t3/*."
+      "instruction": "При merge_mode=local_ff влить rebased_head в effort_worktree через git merge --ff-only и при cleanup=true удалить временный ticket_worktree и ветку t3/*; при merge_mode=pr_ready оставить проверенную ветку тикета готовой к live-verifier и PR в effort_branch."
     }
   ],
   "verification": [
@@ -79,12 +94,12 @@
       "id": "verify_land",
       "type": "program",
       "program": "verify_land",
-      "instruction": "Убедиться, что effort_worktree чист, HEAD совпадает с merged_head на effort_branch, а ticket_worktree удалён (при cleanup=true)."
+      "instruction": "Убедиться, что постусловия соответствуют merge_mode: для local_ff — effort_worktree чист на merged_head и ticket_worktree удалён; для pr_ready — ticket_worktree чист на merged_head и готов к push/PR."
     },
     {
       "id": "settle_and_mark_done",
       "type": "nl",
-      "instruction": "Закрыть дочерний тред исполнителя через t3_thread_organize{action: \"settle\"} и обновить статус тикета на Status: done."
+      "instruction": "Закрыть дочерний тред исполнителя через t3_thread_organize{action: \"settle\"}, прогнать live-verifier и при merge_mode=pr_ready открыть и влить PR тикета в effort_branch (затем подтянуть effort_worktree, удалить ticket_worktree и отметить Status: done)."
     }
   ]
 }
