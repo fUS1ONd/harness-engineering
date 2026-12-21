@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Шаг 3 капсулы land-ticket: git merge --ff-only в effort_worktree и безопасная очистка worktree/ветки."""
+"""Шаг 3 капсулы land-ticket: локальный ff-only merge + cleanup (local_ff) или пропуск для PR (pr_ready)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,24 @@ def main() -> int:
     ticket_wt = str(Path(inp["ticket_worktree"]).resolve())
     ticket_branch = inp["ticket_branch"]
     rebased_head = inp["rebased_head"]
+    merge_mode = (inp.get("merge_mode") or "local_ff").strip()
     cleanup = bool(inp.get("cleanup", True))
+
+    if merge_mode not in ("local_ff", "pr_ready"):
+        raise RuntimeError(f"Неизвестный merge_mode='{merge_mode}' (ожидалось 'local_ff' или 'pr_ready')")
+
+    if merge_mode == "pr_ready":
+        print(
+            json.dumps(
+                {
+                    "merged_head": rebased_head,
+                    "worktree_removed": False,
+                    "branch_deleted": False,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     current_branch = run_git(effort_wt, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
     if current_branch != effort_branch:

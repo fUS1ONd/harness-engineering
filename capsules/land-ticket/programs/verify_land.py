@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Верификация (V) капсулы land-ticket: проверяет постусловия в effort_worktree."""
+"""Верификация (V) капсулы land-ticket: проверяет постусловия для local_ff и pr_ready."""
 
 from __future__ import annotations
 
@@ -29,7 +29,21 @@ def main() -> int:
     effort_branch = inp["effort_branch"]
     ticket_wt = str(Path(inp["ticket_worktree"]).resolve())
     merged_head = inp["merged_head"]
+    merge_mode = (inp.get("merge_mode") or "local_ff").strip()
     cleanup = bool(inp.get("cleanup", True))
+
+    if merge_mode == "pr_ready":
+        head = run_git(ticket_wt, ["rev-parse", "HEAD"])
+        if head != merged_head:
+            raise RuntimeError(f"HEAD ticket_worktree={head}, ожидался {merged_head}")
+        tracked_dirty = [
+            line for line in run_git(ticket_wt, ["status", "--porcelain"]).splitlines()
+            if line and not line.startswith("?? ")
+        ]
+        if tracked_dirty:
+            raise RuntimeError("ticket_worktree содержит незакоммиченные правки tracked-файлов:\n" + "\n".join(tracked_dirty))
+        print(json.dumps({"verified": True}, ensure_ascii=False))
+        return 0
 
     branch = run_git(effort_wt, ["rev-parse", "--abbrev-ref", "HEAD"])
     if branch != effort_branch:
