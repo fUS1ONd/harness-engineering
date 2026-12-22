@@ -163,12 +163,70 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertTrue(r1["steps"][0]["program_failed"])
             self.assertIn("boom on step 2", r1["steps"][0]["diagnostics"])
             self.assertTrue(r1["steps"][0]["program_source"].endswith("p2_fail.py"))
-            self.assertIn("v2", r1["bindings_needed"])
+            self.assertNotIn("v2", r1["bindings_needed"])
 
-            # 3. Модель выполняет шаг 2 вручную и передаёт v2=10 -> p3 выполняется скомпилированным (5 * 10 = 50)
-            r2 = json.loads(run_cli("continue", "--state", str(state), json.dumps({"v2": 10})).stdout)
+            # 3. Попытка подменить выход v2 вручную через continue должна быть отклонена
+            bypass = run_cli("continue", "--state", str(state), json.dumps({"v2": 10}), check=False)
+            self.assertNotEqual(bypass.returncode, 0)
+            self.assertIn("v2", bypass.stderr)
+
+            # 4. Повторный continue без починки p2 перезапускает p2 и снова падает
+            still_broken = json.loads(run_cli("continue", "--state", str(state), "{}").stdout)
+            self.assertEqual(still_broken["status"], "your_steps")
+            self.assertTrue(still_broken["steps"][0]["program_failed"])
+            self.assertEqual(still_broken["steps"][0]["id"], "s2")
+
+            # 5. Чиним p2, вызываем continue -> p2 проходит (v2=10), p3 доезжает скомпилированным (5 * 10 = 50)
+            (cap / "programs" / "p2_fail.py").write_text(
+                "import json\nprint(json.dumps({'v2': 10}))\n",
+                encoding="utf-8",
+            )
+            r2 = json.loads(run_cli("continue", "--state", str(state), "{}").stdout)
             self.assertEqual(r2["status"], "complete")
             self.assertEqual(r2["bindings"]["final"], 50)
+
+    def test_nl_step_continue_remains_backwards_compatible(self) -> None:
+        """Для nl-шагов continue по-прежнему принимает нужные биндинги и продолжает план."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cap = root / "cap"
+            (cap / "programs").mkdir(parents=True)
+            (cap / "programs" / "p1.py").write_text(
+                "import json\nprint(json.dumps({'a': 'hello'}))\n",
+                encoding="utf-8",
+            )
+            (cap / "programs" / "p2.py").write_text(
+                "import json, sys\nd = json.load(open(sys.argv[1]))\nprint(json.dumps({'out': d['a'] + ':' + d['note']}))\n",
+                encoding="utf-8",
+            )
+            (cap / "capsule.json").write_text(
+                json.dumps(
+                    {
+                        "name": "nl-compat",
+                        "description": "nl step compatibility",
+                        "bindings": {"note": {"description": "manual note from nl step"}},
+                        "programs": {
+                            "p1": {"command": ["python3", "programs/p1.py"], "inputs": [], "outputs": ["a"]},
+                            "p2": {"command": ["python3", "programs/p2.py"], "inputs": ["a", "note"], "outputs": ["out"]},
+                        },
+                        "steps": [
+                            {"id": "s1", "type": "program", "program": "p1", "instruction": "step 1"},
+                            {"id": "s_nl", "type": "nl", "instruction": "decide note"},
+                            {"id": "s2", "type": "program", "program": "p2", "instruction": "step 2"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = root / "nl_state.json"
+            r1 = json.loads(run_cli("run", str(cap), "--state", str(state), "{}").stdout)
+            self.assertEqual(r1["status"], "your_steps")
+            self.assertEqual(r1["steps"][0]["id"], "s_nl")
+            self.assertIn("note", r1["bindings_needed"])
+
+            r2 = json.loads(run_cli("continue", "--state", str(state), json.dumps({"note": "ok"})).stdout)
+            self.assertEqual(r2["status"], "complete")
+            self.assertEqual(r2["bindings"]["out"], "hello:ok")
 
     def test_land_ticket_e2e_green_single_call(self) -> None:
         """Боевой replay капсулы land-ticket: параллельный коммит в effort + rebase + check + ff-only + cleanup за 1 вызов."""
@@ -243,8 +301,8 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertEqual(git(effort_wt, "rev-parse", "HEAD"), effort_head_before)
             self.assertEqual(git(ticket_wt, "status", "--porcelain"), "")
 
-    def test_land_ticket_failed_check_deoptimizes_then_continues(self) -> None:
-        """Если check_command падает, модель чинит и передаёт continue -> merge и verify доезжают скомпилированными."""
+    def test_land_ticket_failed_check_blocks_bypass_and_requires_rerun(self) -> None:
+        """Если check_command падает, ручной проброс checks_passed=true запрещён; прогресс только после реального прохода."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             _, effort_wt, ticket_wt = init_test_repo(base)
@@ -253,12 +311,13 @@ class SkillCacheRunnerTests(unittest.TestCase):
             git(ticket_wt, "add", "feature.txt")
             git(ticket_wt, "commit", "-m", "add feature")
 
+            flag_file = base / "check_ready.flag"
             state = base / "check_fail_state.json"
             payload = {
                 "effort_worktree": str(effort_wt),
                 "effort_branch": "effort/demo",
                 "ticket_worktree": str(ticket_wt),
-                "check_command": "echo 'test failed' >&2; exit 1",
+                "check_command": f"test -f '{flag_file}' || {{ echo 'test failed' >&2; exit 1; }}",
                 "cleanup": True,
             }
 
@@ -270,16 +329,24 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertTrue(r1["steps"][0]["program_failed"])
             self.assertIn("test failed", r1["steps"][0]["diagnostics"])
 
-            # Модель подтверждает, что проверка исправлена и пройдена, и продолжает план
-            r2 = json.loads(
-                run_cli(
-                    "continue",
-                    "--state",
-                    str(state),
-                    json.dumps({"checks_passed": True, "check_duration_sec": 0.1}),
-                ).stdout
+            # Попытка обойти run_checks ручным пробросом checks_passed=true отклоняется
+            bypass = run_cli(
+                "continue",
+                "--state",
+                str(state),
+                json.dumps({"checks_passed": True, "check_duration_sec": 0.1}),
+                check=False,
             )
+            self.assertNotEqual(bypass.returncode, 0)
+            self.assertIn("checks_passed", bypass.stderr)
+            self.assertTrue(ticket_wt.exists())
+            self.assertFalse((effort_wt / "feature.txt").exists())
+
+            # Устраняем причину падения и делаем continue без подмены outputs -> run_checks перезапускается и проходит
+            flag_file.write_text("ok\n", encoding="utf-8")
+            r2 = json.loads(run_cli("continue", "--state", str(state), "{}").stdout)
             self.assertEqual(r2["status"], "complete")
+            self.assertTrue(r2["bindings"]["checks_passed"])
             self.assertTrue(r2["bindings"]["verified"])
             self.assertFalse(ticket_wt.exists())
             self.assertTrue((effort_wt / "feature.txt").is_file())
@@ -415,6 +482,108 @@ class SkillCacheRunnerTests(unittest.TestCase):
             # effort_wt остался на прежнем HEAD до слияния PR тикета в effort/demo
             self.assertEqual(git(effort_wt, "rev-parse", "HEAD"), effort_head_before)
             self.assertEqual(git(ticket_wt, "rev-parse", "HEAD"), report["bindings"]["merged_head"])
+
+    def test_land_ticket_detects_go_test_json_skip_with_test_field(self) -> None:
+        """run_checks ловит go test -json событие Action=skip с полем Test."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "c.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "c.txt")
+            git(ticket_wt, "commit", "-m", "add c")
+
+            go_json_event = json.dumps(
+                {
+                    "Time": "2026-12-22T00:00:00Z",
+                    "Action": "skip",
+                    "Package": "example.com/pkg",
+                    "Test": "TestSkippedCase",
+                    "Elapsed": 0,
+                }
+            )
+            state = base / "go_json_skip.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": f"printf '%s\\n' '{go_json_event}'",
+                "merge_mode": "pr_ready",
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "your_steps")
+            self.assertEqual(r["steps"][0]["id"], "run_checks")
+            self.assertTrue(r["steps"][0]["program_failed"])
+            self.assertIn("TestSkippedCase", r["steps"][0]["diagnostics"])
+
+    def test_land_ticket_allows_go_test_json_package_skip_without_test_field(self) -> None:
+        """Пакетное событие go test -json Action=skip без поля Test (например [no test files]) не валит run_checks."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "d.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "d.txt")
+            git(ticket_wt, "commit", "-m", "add d")
+
+            pkg_skip = json.dumps(
+                {
+                    "Time": "2026-12-22T00:00:00Z",
+                    "Action": "skip",
+                    "Package": "example.com/notests",
+                    "Elapsed": 0,
+                }
+            )
+            test_pass = json.dumps(
+                {
+                    "Time": "2026-12-22T00:00:00Z",
+                    "Action": "pass",
+                    "Package": "example.com/pkg",
+                    "Test": "TestOk",
+                    "Elapsed": 0.01,
+                }
+            )
+            state = base / "go_json_pkg_skip.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": f"printf '%s\\n%s\\n' '{pkg_skip}' '{test_pass}'",
+                "merge_mode": "pr_ready",
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "complete")
+            self.assertTrue(r["bindings"]["checks_passed"])
+
+    def test_land_ticket_detects_uppercase_skipped_marker(self) -> None:
+        """Вывод со строкой SKIPPED (pytest -v и т.п.) валит run_checks при forbid_skipped=True."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "e.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "e.txt")
+            git(ticket_wt, "commit", "-m", "add e")
+
+            state = base / "skipped_upper.json"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "echo 'tests/test_x.py::test_y SKIPPED [ 50%]'",
+                "merge_mode": "pr_ready",
+            }
+            r = json.loads(
+                run_cli("run", str(LAND_CAPSULE), "--state", str(state), json.dumps(payload)).stdout
+            )
+            self.assertEqual(r["status"], "your_steps")
+            self.assertEqual(r["steps"][0]["id"], "run_checks")
+            self.assertTrue(r["steps"][0]["program_failed"])
+            self.assertIn("silent skip", r["steps"][0]["diagnostics"])
 
 
 if __name__ == "__main__":

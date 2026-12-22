@@ -406,6 +406,7 @@ def advance_plan(
         ok, result, diag, duration = execute_program_step(capsule_dir, prog_name, prog, bindings)
 
         if ok:
+            state.pop("awaiting_program_retry", None)
             for out_key in prog.get("outputs", []):
                 bindings[out_key] = result[out_key]
             record = {
@@ -420,8 +421,8 @@ def advance_plan(
             pos += 1
             continue
 
-        # Деоптимизация (Section 6.2): передаём упавший шаг + идущие сразу за ним NL-шаги модели,
-        # а остальной план остаётся скомпилированным и продолжится после `continue`.
+        # Для program-шагов прогресс после падения возможен только через повторный успешный запуск
+        # программы (exit_code=0); ручной проброс outputs через continue запрещён.
         failed_item: dict[str, Any] = {
             "id": step["id"],
             "phase": step["phase"],
@@ -436,39 +437,20 @@ def advance_plan(
             failed_item["program_source"] = src
 
         state["failed"].append(failed_item)
-        handed_over: list[dict[str, Any]] = [failed_item]
-        pos += 1
-
-        while pos < len(steps) and steps[pos]["type"] == "nl":
-            s = steps[pos]
-            handed_over.append(
-                {
-                    "id": s["id"],
-                    "phase": s["phase"],
-                    "instruction": s["instruction"],
-                }
-            )
-            pos += 1
-
-        next_needed: dict[str, str] = {}
-        # Если outputs упавшего шага нужны последующим программам, просим модель их передать
-        for out_key in prog.get("outputs", []):
-            if out_key not in bindings:
-                meta = capsule.get("bindings", {}).get(out_key, {})
-                next_needed[out_key] = meta.get(
-                    "description", f"Выход упавшего шага '{step['id']}' ({out_key})"
-                )
-        next_needed.update(collect_required_bindings_before_handover(capsule, steps, pos, bindings))
-
         state["position"] = pos
         state["awaiting"] = pos
         state["status"] = "your_steps"
+        state["awaiting_program_retry"] = {
+            "id": step["id"],
+            "program": prog_name,
+            "outputs": list(prog.get("outputs", [])),
+        }
         save_state(state_path, state)
         return {
             "status": "your_steps",
             "completed": completed_this_turn,
-            "steps": handed_over,
-            "bindings_needed": next_needed,
+            "steps": [failed_item],
+            "bindings_needed": {},
         }
 
     state["position"] = pos
@@ -535,7 +517,7 @@ def render_executor_prompt(capsule_dir: Path, capsule: dict[str, Any]) -> str:
             "- `complete`: все программы выполнены; выполни оставшиеся `steps` (если есть) и заверши задачу.",
             "- `needs_bindings`: передай недостающие `bindings_needed` через `skillcache-run continue --state <state.json> '<JSON>'`.",
             "- `your_steps`: выполни перечисленные `steps` по порядку и вызови `skillcache-run continue --state <state.json> '<JSON>'`.",
-            "  Если шаг помечен `program_failed: true`, выполни его обычными инструментами (исходник указан в `program_source`), не чини саму программу в рамках текущей задачи, передай нужные `bindings_needed` в `continue`.",
+            "  Если шаг помечен `program_failed: true`, устрани первопричину (исходник указан в `program_source`) и вызови `skillcache-run continue --state <state.json> '{}'` для повторного запуска программы (ручная подмена выходных биндингов для `program`-шага запрещена).",
         ]
     )
     return "\n".join(lines)
@@ -603,8 +585,7 @@ def cmd_qualify(args: argparse.Namespace) -> int:
                             replay_errors.append(
                                 f"Replay упал на шаге '{fs['id']}' ({fs['program']}): {fs['diagnostics']}"
                             )
-                        # Как в Section 5.3, продолжаем replay, чтобы собрать все ошибки
-                        continue
+                        break
             else:
                 replay_errors.append("Превышен лимит итераций replay")
 
@@ -679,6 +660,30 @@ def cmd_continue(args: argparse.Namespace) -> int:
     capsule = load_capsule(capsule_dir)
 
     new_bindings = parse_json_arg(args.bindings_opt if args.bindings_opt is not None else args.bindings)
+
+    retry_info = state.get("awaiting_program_retry")
+    if isinstance(retry_info, dict):
+        forbidden_outputs = set(retry_info.get("outputs", []))
+        prog_meta = capsule.get("programs", {}).get(retry_info.get("program", ""), {})
+        if isinstance(prog_meta, dict):
+            forbidden_outputs.update(prog_meta.get("outputs", []))
+        spoofed = sorted(forbidden_outputs & set(new_bindings.keys()))
+        if spoofed:
+            print(
+                json.dumps(
+                    {
+                        "error": (
+                            f"Запрещена ручная подмена выходных биндингов {spoofed} "
+                            f"для упавшего program-шага '{retry_info.get('id')}': "
+                            f"устрани первопричину и вызови continue без outputs для повторного запуска программы."
+                        )
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+
     state["bindings"].update(new_bindings)
     state["position"] = state["awaiting"]
 
