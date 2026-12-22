@@ -15,7 +15,34 @@ SKIP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest skipped", re.compile(r"\b([1-9]\d*)\s+skipped\b")),
     ("unittest skipped", re.compile(r"\bskipped=([1-9]\d*)\b")),
     ("go test SKIP", re.compile(r"^---\s+SKIP:\s+(\S+)", re.MULTILINE)),
+    ("SKIPPED marker", re.compile(r"(?:^|\s)SKIPPED(?:\s*(?:\[\s*\d+%?\]|\(|:)|$)", re.MULTILINE)),
 )
+
+
+def detect_go_test_json_skips(output: str) -> list[str]:
+    """Разбирает строки `go test -json` и находит события Action='skip' уровня теста (с полем Test).
+
+    Пакетные служебные события Action='skip' без поля Test (например, `[no test files]`)
+    не считаются пропущенным тестом и намеренно игнорируются.
+    """
+    hits: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{") or not line.endswith("}"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("Action") == "skip":
+            test_name = event.get("Test")
+            if isinstance(test_name, str) and test_name.strip():
+                pkg = event.get("Package")
+                label = f"{pkg}/{test_name}" if isinstance(pkg, str) and pkg.strip() else test_name
+                hits.append(f"go test -json skip: {label}")
+    return hits
 
 
 def detect_skipped_tests(output: str) -> list[str]:
@@ -24,6 +51,7 @@ def detect_skipped_tests(output: str) -> list[str]:
         m = pattern.search(output)
         if m:
             hits.append(f"{label}: {m.group(0).strip()}")
+    hits.extend(detect_go_test_json_skips(output))
     return hits
 
 
