@@ -397,7 +397,7 @@ class TestActMergeGuards(unittest.TestCase):
             self.assertIn("error", out)
             self.assertFalse(any("review" in c for c in calls))
 
-    def test_approve_releases_only_matching_lock_token(self):
+    def test_approve_refuses_wrong_lock_token_before_mutation_and_releases_own(self):
         token = gate.acquire_lock("rumap/rumap", 42, "deadbeef0000")
         body_path = Path(self.tmp.name) / "review.md"
         body_path.write_text(
@@ -411,16 +411,360 @@ class TestActMergeGuards(unittest.TestCase):
             verdict="approve",
             body_file=str(body_path),
             lock_token="wrong-token",
+            issue_refs=None,
         )
-        rc, out, _ = self._run_act(args, make_pr(head_sha="deadbeef0000"))
-        self.assertEqual(rc, 0)
-        self.assertEqual(out["result"], "merged")
+        rc, out, calls = self._run_act(args, make_pr(head_sha="deadbeef0000"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["error"], "lock_token_mismatch")
+        self.assertEqual(calls, [])
         self.assertTrue(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
 
         args.lock_token = token
-        rc, _, _ = self._run_act(args, make_pr(head_sha="deadbeef0000"))
+        rc, out, calls = self._run_act(args, make_pr(head_sha="deadbeef0000"))
         self.assertEqual(rc, 0)
+        self.assertEqual(out["result"], "merged")
+        self.assertTrue(any("review" in c for c in calls))
         self.assertFalse(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+    def test_merge_blocked_when_issue_refs_changed_since_approval(self):
+        pr = make_pr(
+            head_sha="deadbeef0000",
+            reviews=[
+                {
+                    "author": {"login": "fUS1ONd"},
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-22T10:00:00Z",
+                    "body": (
+                        "ok\n<!-- issue-refs:v1 linear:RUM-12 -->\n"
+                        "<!-- review-sha:deadbeef0000 status:approved -->"
+                    ),
+                }
+            ],
+        )
+        pr["body"] = "Fixes RUM-15"
+        args = argparse.Namespace(
+            repo="rumap/rumap",
+            pr=42,
+            sha="deadbeef0000",
+            verdict="merge",
+            body_file=None,
+            lock_token=None,
+            issue_refs=None,
+        )
+        rc, out, calls = self._run_act(args, pr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["result"], "merge_blocked")
+        self.assertEqual(out["reason"], "issue_refs_changed_since_approval")
+        self.assertFalse(any("merge" in c for c in calls))
+
+    def test_act_skips_when_issue_refs_changed_before_publish(self):
+        token = gate.acquire_lock("rumap/rumap", 42, "deadbeef0000")
+        body_path = Path(self.tmp.name) / "review.md"
+        body_path.write_text(
+            "## Edge Cases\n<!-- edge-hunter:v1 mode:auto result:pass class:none -->\n",
+            encoding="utf-8",
+        )
+        pr = make_pr(head_sha="deadbeef0000")
+        pr["body"] = "Fixes RUM-15"
+        args = argparse.Namespace(
+            repo="rumap/rumap",
+            pr=42,
+            sha="deadbeef0000",
+            verdict="approve",
+            body_file=str(body_path),
+            lock_token=token,
+            issue_refs="linear:RUM-12",
+        )
+        rc, out, calls = self._run_act(args, pr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["result"], "skipped")
+        self.assertEqual(out["reason"], "issue_refs_changed")
+        self.assertFalse(any("review" in c for c in calls))
+        self.assertFalse(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+    def test_defer_verdict_checks_token_and_releases_lock_without_gh_calls(self):
+        token = gate.acquire_lock("rumap/rumap", 42, "deadbeef0000")
+        bad_args = argparse.Namespace(
+            repo="rumap/rumap",
+            pr=42,
+            sha="deadbeef0000",
+            verdict="defer",
+            body_file=None,
+            lock_token="wrong-token",
+            issue_refs=None,
+        )
+        rc, out, calls = self._run_act(bad_args, make_pr(head_sha="deadbeef0000"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["error"], "lock_token_mismatch")
+        self.assertEqual(calls, [])
+        self.assertTrue(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+        ok_args = argparse.Namespace(
+            repo="rumap/rumap",
+            pr=42,
+            sha="deadbeef0000",
+            verdict="defer",
+            body_file=None,
+            lock_token=token,
+            issue_refs=None,
+        )
+        rc, out, calls = self._run_act(ok_args, make_pr(head_sha="deadbeef0000"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["result"], "deferred")
+        self.assertTrue(out["lock_released"])
+        self.assertEqual(calls, [])
+        self.assertFalse(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+    def test_missing_issue_writes_fingerprint_and_updated_guidance(self):
+        token = gate.acquire_lock("rumap/rumap", 42, "deadbeef0000")
+        pr = make_pr(head_sha="deadbeef0000")
+        pr["body"] = "Fixes RUM-999"
+        args = argparse.Namespace(
+            repo="rumap/rumap",
+            pr=42,
+            sha="deadbeef0000",
+            verdict="missing_issue",
+            body_file=None,
+            lock_token=token,
+            issue_refs="linear:RUM-999",
+        )
+        rc, out, calls = self._run_act(args, pr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["result"], "missing_issue_requested")
+        self.assertEqual(out["issue_refs_fingerprint"], "linear:RUM-999")
+        review_cmd = next(c for c in calls if "review" in c)
+        body = review_cmd[review_cmd.index("--body") + 1]
+        self.assertIn("Fixes RUM-12", body)
+        self.assertIn("Closes #123", body)
+        self.assertIn("<!-- issue-refs:v1 linear:RUM-999 -->", body)
+        self.assertIn("<!-- review-sha:deadbeef0000 status:missing_issue -->", body)
+        self.assertFalse(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+
+class TestLinearIssueExtractionAndInspect(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig_lock_dir = gate.LOCK_DIR
+        self.orig_repos = dict(gate.LOCAL_REPOS)
+        gate.LOCK_DIR = Path(self.tmp.name)
+        gate.LOCAL_REPOS["rumap/rumap"] = str(Path(self.tmp.name) / "nonexistent-repo")
+
+    def tearDown(self):
+        gate.LOCK_DIR = self.orig_lock_dir
+        gate.LOCAL_REPOS.clear()
+        gate.LOCAL_REPOS.update(self.orig_repos)
+        self.tmp.cleanup()
+
+    def test_linear_extraction_priorities_and_false_positives(self):
+        cases = [
+            (
+                "keyword_wins_over_url_and_branch",
+                {"title": "RUM-99 fix", "body": "Fixes rum-12 and https://linear.app/fus1ond/issue/RUM-77", "headRefName": "rum-55-x"},
+                [],
+                ["RUM-12"],
+                "linear_keyword",
+            ),
+            (
+                "keyword_with_linear_url",
+                {"title": "fix", "body": "Part of https://linear.app/fus1ond/issue/rum-14/some-slug", "headRefName": "feat/x"},
+                [],
+                ["RUM-14"],
+                "linear_keyword",
+            ),
+            (
+                "url_priority",
+                {"title": "fix", "body": "See https://linear.app/fus1ond/issue/RUM-15/slug", "headRefName": "rum-88-branch"},
+                [],
+                ["RUM-15"],
+                "linear_url",
+            ),
+            (
+                "title_and_branch_merged_and_deduped",
+                {"title": "[RUM-12] UI fix", "body": "no refs", "headRefName": "sinkaru/rum-13-and-rum-12"},
+                [],
+                ["RUM-12", "RUM-13"],
+                "linear_title_or_branch",
+            ),
+            (
+                "body_bare_ref",
+                {"title": "UI fix", "body": "Контекст: (RUM-19) и rum-2.", "headRefName": "feat/ui"},
+                [],
+                ["RUM-2", "RUM-19"],
+                "linear_body_ref",
+            ),
+            (
+                "commit_ref",
+                {"title": "UI fix", "body": "no refs", "headRefName": "feat/ui"},
+                ["abc1234 fix: update card (RUM-21)"],
+                ["RUM-21"],
+                "linear_commit_ref",
+            ),
+            (
+                "ignores_false_positives_code_other_urls_skip_zero",
+                {
+                    "title": "FOO-RUM-12 and RUM-12A and RUM-0",
+                    "body": (
+                        "Ignore RUM-10\nSkip https://linear.app/fus1ond/issue/RUM-11\n"
+                        "https://example.com/RUM-22\nhttps://linear.app/other/issue/RUM-23\n"
+                        "```\nFixes RUM-24\n```\n"
+                    ),
+                    "headRefName": "forum-123-fix",
+                },
+                [],
+                [],
+                "none",
+            ),
+        ]
+        for name, pr_stub, commits, expected_refs, expected_src in cases:
+            with self.subTest(name=name):
+                refs, src = gate.extract_linear_issue_refs(pr_stub, commits)
+                self.assertEqual(refs, expected_refs)
+                self.assertEqual(src, expected_src)
+
+    def test_branch_with_rum_id_does_not_extract_github_issue_number(self):
+        pr_stub = {"title": "UI fix", "body": "no refs", "headRefName": "sinkaru/rum-123-card-layout"}
+        nums, src = gate.extract_issue_numbers(pr_stub, [])
+        self.assertEqual(nums, [])
+        self.assertEqual(src, "none")
+
+    def test_mixed_pr_uses_linear_as_primary_without_fetching_gh_issue_as_primary(self):
+        pr = make_pr(head_sha="deadbeef0000")
+        pr["title"] = "[#349] HTML-срез"
+        pr["body"] = "Fixes RUM-12"
+        pr["headRefName"] = "sinkaru/rum-12-slice"
+
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_issue_with_hierarchy") as mock_fetch_gh,
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(
+                gate,
+                "collect_referenced_items",
+                return_value=[{"type": "issue", "repo": "rumap/rumap", "number": 349}],
+            ),
+        ):
+            res = gate.inspect_pr("rumap/rumap", 42, take_lock=True)
+
+        self.assertEqual(res["action"], "resolve_linear")
+        self.assertEqual(res["linear_issue_refs"], ["RUM-12"])
+        self.assertEqual(res["issue_refs_fingerprint"], "linear:RUM-12")
+        self.assertEqual(res["expected_linear_repo_label"], "repo › rumap")
+        self.assertEqual(res["issues"], [])
+        self.assertIsNotNone(res["lock_token"])
+        mock_fetch_gh.assert_not_called()
+
+    def test_github_only_pr_keeps_review_action(self):
+        pr = make_pr(head_sha="deadbeef0000")
+        pr["body"] = "Closes #42"
+        fake_issue = {"number": 42, "title": "GH issue", "body": "spec", "comments": []}
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_issue_with_hierarchy", return_value=fake_issue),
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(gate, "collect_referenced_items", return_value=[]),
+        ):
+            res = gate.inspect_pr("rumap/rumap", 42, take_lock=True)
+
+        self.assertEqual(res["action"], "review")
+        self.assertEqual(res["issue_refs_fingerprint"], "github:42")
+        self.assertEqual(res["linear_issue_refs"], [])
+        self.assertEqual(len(res["issues"]), 1)
+
+    def test_missing_issue_loop_prevention_and_retrigger_on_edit_or_force_review(self):
+        pr = make_pr(
+            head_sha="deadbeef0000",
+            reviews=[
+                {
+                    "author": {"login": "fUS1ONd"},
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-12-22T10:00:00Z",
+                    "body": (
+                        "missing\n<!-- issue-refs:v1 linear:RUM-999 -->\n"
+                        "<!-- review-sha:deadbeef0000 status:missing_issue -->"
+                    ),
+                }
+            ],
+        )
+        pr["body"] = "Fixes RUM-999"
+
+        with mock.patch.object(gate, "gh_json", return_value=pr):
+            res_skip = gate.inspect_pr("rumap/rumap", 42, take_lock=True)
+        self.assertEqual(res_skip["action"], "skip")
+        self.assertEqual(res_skip["reason"], "already_requested_issue")
+        self.assertFalse(gate.lock_path_for("rumap/rumap", 42, "deadbeef0000").exists())
+
+        pr["body"] = "Fixes RUM-12"
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(gate, "collect_referenced_items", return_value=[]),
+        ):
+            res_edited = gate.inspect_pr("rumap/rumap", 42, take_lock=False)
+        self.assertEqual(res_edited["action"], "resolve_linear")
+        self.assertEqual(res_edited["linear_issue_refs"], ["RUM-12"])
+
+        pr["body"] = "Fixes RUM-999"
+        pr["comments"] = [
+            {
+                "author": {"login": "contrib"},
+                "createdAt": "2026-12-22T11:00:00Z",
+                "body": "/review",
+            }
+        ]
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(gate, "collect_referenced_items", return_value=[]),
+        ):
+            res_forced = gate.inspect_pr("rumap/rumap", 42, take_lock=False)
+        self.assertEqual(res_forced["action"], "resolve_linear")
+        self.assertEqual(res_forced["linear_issue_refs"], ["RUM-999"])
+
+    def test_legacy_missing_issue_without_fingerprint_runs_once_for_new_linear_ref(self):
+        pr = make_pr(
+            head_sha="deadbeef0000",
+            reviews=[
+                {
+                    "author": {"login": "fUS1ONd"},
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-12-22T10:00:00Z",
+                    "body": "missing\n<!-- review-sha:deadbeef0000 status:missing_issue -->",
+                }
+            ],
+        )
+        pr["body"] = "Fixes RUM-12"
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(gate, "collect_referenced_items", return_value=[]),
+        ):
+            res = gate.inspect_pr("rumap/rumap", 42, take_lock=False)
+        self.assertEqual(res["action"], "resolve_linear")
+
+    def test_inspect_retriggers_review_when_issue_refs_change_after_approve(self):
+        pr = make_pr(
+            head_sha="deadbeef0000",
+            reviews=[
+                {
+                    "author": {"login": "fUS1ONd"},
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-22T10:00:00Z",
+                    "body": (
+                        "ok\n<!-- issue-refs:v1 linear:RUM-12 -->\n"
+                        "<!-- review-sha:deadbeef0000 status:approved -->"
+                    ),
+                }
+            ],
+        )
+        pr["body"] = "Fixes RUM-15"
+        with (
+            mock.patch.object(gate, "gh_json", return_value=pr),
+            mock.patch.object(gate, "fetch_inline_review_comments", return_value=[]),
+            mock.patch.object(gate, "collect_referenced_items", return_value=[]),
+        ):
+            res = gate.inspect_pr("rumap/rumap", 42, take_lock=False)
+        self.assertEqual(res["action"], "resolve_linear")
+        self.assertEqual(res["linear_issue_refs"], ["RUM-15"])
 
 
 class TestWorktreeLifecycle(unittest.TestCase):

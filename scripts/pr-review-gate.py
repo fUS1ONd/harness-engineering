@@ -20,6 +20,12 @@ LOCAL_REPOS = {
     "rumap/rumap-core": "/root/rumap-core",
     "rumap/rumap-android": "/root/rumap-android",
 }
+REPO_LINEAR_LABELS = {
+    "rumap/rumap": "repo › rumap",
+    "rumap/rumap-core": "repo › rumap-core",
+    "rumap/rumap-android": "repo › rumap-android",
+}
+LINEAR_TEAM_KEY = "RUM"
 LOCK_DIR = Path("/tmp/pr-review-gate-locks")
 WORKTREE_ROOT = Path("/var/tmp/pr-review-gate-worktrees")
 REPO_FLOCK_DIR = Path("/var/tmp/pr-review-gate-flocks")
@@ -28,9 +34,30 @@ LOCK_TTL_SECONDS = 3600
 MARKER_RE = re.compile(
     r"<!--\s*review-sha:([0-9a-f]+)\s+status:(approved|changes_requested|missing_issue)\s*-->"
 )
+ISSUE_REFS_MARKER_RE = re.compile(
+    r"<!--\s*issue-refs:v1\s+(none|linear:RUM-[1-9]\d*(?:,RUM-[1-9]\d*)*|github:\d+(?:,\d+)*)\s*-->"
+)
 EDGE_HUNTER_MARKER_RE = re.compile(
     r"<!--\s*edge-hunter:v1\s+mode:(skip|required|auto)\s+result:(pass|fail|skip|blocked)\s+class:(none|1|2|3|gap)\s*-->"
 )
+FENCED_CODE_RE = re.compile(r"(?:```[\s\S]*?```|~~~[\s\S]*?~~~)")
+IGNORE_LINEAR_RE = re.compile(
+    r"\b(?:ignore|skip)\s+(?:https?://linear\.app/fus1ond/issue/)?RUM-[1-9]\d*\b",
+    re.IGNORECASE,
+)
+LINEAR_KEYWORD_RE = re.compile(
+    r"\b(?:Closes|Fixes|Resolves|Part\s+of|Ref):?\s+"
+    r"(?:https?://linear\.app/fus1ond/issue/)?(RUM-[1-9]\d*)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+LINEAR_URL_RE = re.compile(
+    r"https?://linear\.app/fus1ond/issue/(RUM-[1-9]\d*)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+ANY_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+LINEAR_BARE_RE = re.compile(r"(?<![A-Za-z0-9_-])(RUM-[1-9]\d*)(?![A-Za-z0-9])", re.IGNORECASE)
+LINEAR_BRANCH_RE = re.compile(r"(?:^|[/\-_])(RUM-[1-9]\d*)(?:[/\-_]|$)", re.IGNORECASE)
+LINEAR_BRANCH_STRIP_RE = re.compile(r"(?:^|(?<=[/\-_]))RUM-\d+(?=[/\-_]|$)", re.IGNORECASE)
 ISSUE_KEYWORD_RE = re.compile(r"(?:Closes|Fixes|Resolves|Part of|Ref)\s+#(\d+)", re.IGNORECASE)
 ISSUE_HASH_RE = re.compile(r"(?<!\w)#(\d+)\b")
 GH_URL_REF_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(issues|pull)/(\d+)")
@@ -174,6 +201,43 @@ def parse_edge_hunter_marker(body: str | None) -> dict | None:
     return {"mode": m.group(1), "result": m.group(2), "class": m.group(3)}
 
 
+def parse_issue_refs_marker(body: str | None) -> str | None:
+    if not body:
+        return None
+    matches = list(ISSUE_REFS_MARKER_RE.finditer(body))
+    if not matches:
+        return None
+    return matches[-1].group(1)
+
+
+def _linear_id_sort_key(ref: str) -> tuple[str, int]:
+    prefix, num = ref.split("-", 1)
+    return prefix, int(num)
+
+
+def normalize_linear_ids(refs: list[str]) -> list[str]:
+    cleaned = {r.upper() for r in refs if r}
+    return sorted(cleaned, key=_linear_id_sort_key)
+
+
+def format_issue_refs_fingerprint(linear_refs: list[str], github_nums: list[int]) -> str:
+    norm_linear = normalize_linear_ids(linear_refs)
+    if norm_linear:
+        return f"linear:{','.join(norm_linear)}"
+    norm_gh = sorted({int(n) for n in github_nums})
+    if norm_gh:
+        return f"github:{','.join(str(n) for n in norm_gh)}"
+    return "none"
+
+
+def sanitize_linear_text(text: str, *, strip_urls: bool = False) -> str:
+    cleaned = FENCED_CODE_RE.sub(" ", text or "")
+    cleaned = IGNORE_LINEAR_RE.sub(" ", cleaned)
+    if strip_urls:
+        cleaned = ANY_URL_RE.sub(" ", cleaned)
+    return cleaned
+
+
 def sorted_reviews(pr: dict) -> list[dict]:
     reviews = list(pr.get("reviews") or [])
     reviews.sort(key=lambda r: r.get("submittedAt") or r.get("createdAt") or "")
@@ -244,12 +308,28 @@ def has_other_changes_requested(pr: dict) -> bool:
     return False
 
 
+def extract_pr_commit_lines(pr: dict) -> list[str]:
+    lines: list[str] = []
+    for c in pr.get("commits") or []:
+        if isinstance(c, str):
+            if c.strip():
+                lines.append(c.strip())
+        elif isinstance(c, dict):
+            headline = (c.get("messageHeadline") or "").strip()
+            body = (c.get("messageBody") or "").strip()
+            text = f"{headline}\n{body}".strip() if body else headline
+            if text:
+                lines.append(text)
+    return lines
+
+
 def can_merge_pr(
     pr: dict,
     checks: dict,
     sha: str,
     *,
     require_trusted_approval: bool = True,
+    current_issue_refs_fp: str | None = None,
 ) -> tuple[bool, str | None]:
     if pr.get("state") != "OPEN":
         return False, f"state={pr.get('state')}"
@@ -261,8 +341,14 @@ def can_merge_pr(
         return False, f"mergeable={pr.get('mergeable')}"
     if has_other_changes_requested(pr):
         return False, "other_changes_requested"
-    if require_trusted_approval and not has_trusted_approved_marker_for_sha(pr, sha):
-        return False, "missing_trusted_approval_for_sha"
+    if require_trusted_approval:
+        prev_sha, prev_status, _, prev_body = last_review_marker(pr)
+        if prev_sha != sha or prev_status != "approved":
+            return False, "missing_trusted_approval_for_sha"
+        if current_issue_refs_fp is not None:
+            prev_refs_fp = parse_issue_refs_marker(prev_body)
+            if prev_refs_fp is not None and prev_refs_fp != current_issue_refs_fp:
+                return False, "issue_refs_changed_since_approval"
     return True, None
 
 
@@ -441,11 +527,66 @@ def extract_issue_numbers(pr: dict, commits: list[str]) -> tuple[list[int], str]
     if nums:
         return nums, "commit_ref"
 
-    m = BRANCH_ISSUE_RE.search(branch)
+    stripped_branch = LINEAR_BRANCH_STRIP_RE.sub("", branch)
+    m = BRANCH_ISSUE_RE.search(stripped_branch)
     if m:
         return [int(m.group(1))], "branch_name"
 
     return [], "none"
+
+
+def extract_linear_issue_refs(pr: dict, commits: list[str]) -> tuple[list[str], str]:
+    body = pr.get("body") or ""
+    title = pr.get("title") or ""
+    branch = pr.get("headRefName") or ""
+
+    combined_clean = sanitize_linear_text(f"{title}\n{body}", strip_urls=False)
+    refs = normalize_linear_ids([m.group(1) for m in LINEAR_KEYWORD_RE.finditer(combined_clean)])
+    if refs:
+        return refs, "linear_keyword"
+
+    refs = normalize_linear_ids([m.group(1) for m in LINEAR_URL_RE.finditer(combined_clean)])
+    if refs:
+        return refs, "linear_url"
+
+    title_bare = [
+        m.group(1) for m in LINEAR_BARE_RE.finditer(sanitize_linear_text(title, strip_urls=True))
+    ]
+    branch_refs = [m.group(1) for m in LINEAR_BRANCH_RE.finditer(branch)]
+    refs = normalize_linear_ids(title_bare + branch_refs)
+    if refs:
+        return refs, "linear_title_or_branch"
+
+    body_bare = normalize_linear_ids(
+        [m.group(1) for m in LINEAR_BARE_RE.finditer(sanitize_linear_text(body, strip_urls=True))]
+    )
+    if body_bare:
+        return body_bare, "linear_body_ref"
+
+    commit_clean = sanitize_linear_text("\n".join(commits), strip_urls=True)
+    commit_refs = normalize_linear_ids([m.group(1) for m in LINEAR_BARE_RE.finditer(commit_clean)])
+    if commit_refs:
+        return commit_refs, "linear_commit_ref"
+
+    return [], "none"
+
+
+def extract_all_issue_refs(pr: dict, commits: list[str]) -> dict:
+    linear_refs, linear_source = extract_linear_issue_refs(pr, commits)
+    if linear_refs:
+        return {
+            "linear_issue_refs": linear_refs,
+            "github_issue_nums": [],
+            "issue_source": linear_source,
+            "issue_refs_fingerprint": format_issue_refs_fingerprint(linear_refs, []),
+        }
+    gh_nums, gh_source = extract_issue_numbers(pr, commits)
+    return {
+        "linear_issue_refs": [],
+        "github_issue_nums": gh_nums,
+        "issue_source": gh_source,
+        "issue_refs_fingerprint": format_issue_refs_fingerprint([], gh_nums),
+    }
 
 
 def fetch_issue_with_hierarchy(repo: str, num: int) -> dict | None:
@@ -540,7 +681,7 @@ def collect_referenced_items(
     repo: str, pr_num: int, pr: dict, issues: list[dict]
 ) -> list[dict]:
     """Fetch cross-referenced issues/PRs mentioned in PR/issue bodies and comments."""
-    texts: list[str] = [pr.get("body") or ""]
+    texts: list[str] = [pr.get("title") or "", pr.get("body") or ""]
     for c in pr.get("comments") or []:
         texts.append(c.get("body") or "")
     for issue in issues:
@@ -681,6 +822,40 @@ def acquire_lock(repo: str, pr_num: int, head_sha: str) -> str | None:
     return None
 
 
+def read_active_lock_owner(repo: str, pr_num: int, head_sha: str) -> str | None:
+    p = lock_path_for(repo, pr_num, head_sha)
+    if not p.exists():
+        return None
+    try:
+        age = time.time() - p.stat().st_mtime
+    except OSError:
+        return None
+    if age > LOCK_TTL_SECONDS:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        return None
+    try:
+        content = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return content.split(maxsplit=1)[0] if content else None
+
+
+def verify_lock_token(
+    repo: str, pr_num: int, head_sha: str, token: str | None, *, allow_unlocked: bool = True
+) -> tuple[bool, str | None]:
+    owner = read_active_lock_owner(repo, pr_num, head_sha)
+    if owner is not None:
+        if not token or token != owner:
+            return False, "lock_token_mismatch"
+        return True, None
+    if token and not allow_unlocked:
+        return False, "lock_not_held"
+    return True, None
+
+
 def release_lock(repo: str, pr_num: int, head_sha: str, token: str | None) -> bool:
     if not token:
         return False
@@ -797,13 +972,14 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
         repo,
         "--json",
         "number,title,url,state,isDraft,author,baseRefName,headRefName,headRefOid,"
-        "mergeable,mergeStateStatus,body,statusCheckRollup,reviews,comments",
+        "mergeable,mergeStateStatus,body,commits,statusCheckRollup,reviews,comments",
     ])
     author = (pr.get("author") or {}).get("login") or ""
     head_sha = pr["headRefOid"]
     checks = summarize_checks(pr.get("statusCheckRollup") or [])
     prev_sha, prev_status, prev_ts, prev_body = last_review_marker(pr)
     prev_edge_marker = parse_edge_hunter_marker(prev_body)
+    prev_refs_fp = parse_issue_refs_marker(prev_body)
     force_review, force_hunt = force_review_flags_after(pr, prev_ts)
 
     if pr.get("state") != "OPEN":
@@ -815,9 +991,19 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
     if pr.get("mergeable") == "CONFLICTING":
         return {"action": "skip", "repo": repo, "pr": pr_num, "reason": "conflicting"}
 
+    pr_commits = extract_pr_commit_lines(pr)
+    prelim_refs = extract_all_issue_refs(pr, pr_commits)
+    prelim_refs_fp = prelim_refs["issue_refs_fingerprint"]
+
     if prev_sha == head_sha and not force_review:
         if prev_status == "approved":
-            merge_ok, merge_reason = can_merge_pr(pr, checks, head_sha, require_trusted_approval=True)
+            merge_ok, merge_reason = can_merge_pr(
+                pr,
+                checks,
+                head_sha,
+                require_trusted_approval=True,
+                current_issue_refs_fp=prelim_refs_fp,
+            )
             if merge_ok:
                 return {
                     "action": "merge_ready",
@@ -825,17 +1011,19 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
                     "pr": pr_num,
                     "head_sha": head_sha,
                     "base_ref": pr["baseRefName"],
+                    "issue_refs_fingerprint": prelim_refs_fp,
                     "checks": checks,
                 }
-            return {
-                "action": "skip",
-                "repo": repo,
-                "pr": pr_num,
-                "reason": f"already_approved_waiting({merge_reason})",
-                "head_sha": head_sha,
-                "checks": checks,
-            }
-        if prev_status == "changes_requested":
+            if merge_reason != "issue_refs_changed_since_approval":
+                return {
+                    "action": "skip",
+                    "repo": repo,
+                    "pr": pr_num,
+                    "reason": f"already_approved_waiting({merge_reason})",
+                    "head_sha": head_sha,
+                    "checks": checks,
+                }
+        elif prev_status == "changes_requested":
             return {
                 "action": "skip",
                 "repo": repo,
@@ -844,49 +1032,85 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
                 "head_sha": head_sha,
                 "checks": checks,
             }
+        elif prev_status == "missing_issue":
+            if (prev_refs_fp is not None and prelim_refs_fp == prev_refs_fp) or (
+                prev_refs_fp is None and prelim_refs_fp == "none"
+            ):
+                return {
+                    "action": "skip",
+                    "repo": repo,
+                    "pr": pr_num,
+                    "reason": "already_requested_issue",
+                    "head_sha": head_sha,
+                    "issue_refs_fingerprint": prelim_refs_fp,
+                }
 
     repo_path = LOCAL_REPOS.get(repo)
     base_sha = None
-    commits: list[str] = []
+    commits: list[str] = list(pr_commits)
     if repo_path and Path(repo_path).is_dir():
         run(["git", "-C", repo_path, "fetch", "origin", "--prune"])
         ref = f"refs/remotes/origin/pr-{pr_num}"
         run(["git", "-C", repo_path, "fetch", "origin", f"pull/{pr_num}/head:{ref}"])
         base_ref = f"origin/{pr['baseRefName']}"
         base_sha = run(["git", "-C", repo_path, "merge-base", base_ref, ref]).stdout.strip()
-        commits = [
+        git_commits = [
             line
             for line in run(
                 ["git", "-C", repo_path, "log", f"{base_sha}..{head_sha}", "--oneline"]
             ).stdout.splitlines()
             if line.strip()
         ]
+        if git_commits:
+            commits = git_commits
 
-    issue_nums, issue_source = extract_issue_numbers(pr, commits)
-    issues = []
-    for num in issue_nums:
-        item = fetch_issue_with_hierarchy(repo, num)
-        if item:
-            issues.append(item)
+    refs_info = extract_all_issue_refs(pr, commits)
+    linear_refs = refs_info["linear_issue_refs"]
+    gh_nums = refs_info["github_issue_nums"]
+    issue_source = refs_info["issue_source"]
+    issue_refs_fp = refs_info["issue_refs_fingerprint"]
 
-    if not issues:
-        if prev_sha == head_sha and prev_status == "missing_issue" and not force_review:
+    if prev_sha == head_sha and not force_review and prev_status == "missing_issue":
+        if (prev_refs_fp is not None and issue_refs_fp == prev_refs_fp) or (
+            prev_refs_fp is None and issue_refs_fp == "none"
+        ):
             return {
                 "action": "skip",
                 "repo": repo,
                 "pr": pr_num,
                 "reason": "already_requested_issue",
                 "head_sha": head_sha,
+                "issue_refs_fingerprint": issue_refs_fp,
             }
-        return {
-            "action": "missing_issue",
-            "repo": repo,
-            "pr": pr_num,
-            "url": pr["url"],
-            "title": pr["title"],
-            "author": author,
-            "head_sha": head_sha,
-        }
+
+    issues: list[dict] = []
+    if not linear_refs:
+        for num in gh_nums:
+            item = fetch_issue_with_hierarchy(repo, num)
+            if item:
+                issues.append(item)
+        if not issues:
+            if prev_sha == head_sha and prev_status == "missing_issue" and not force_review and (
+                prev_refs_fp in {None, issue_refs_fp}
+            ):
+                return {
+                    "action": "skip",
+                    "repo": repo,
+                    "pr": pr_num,
+                    "reason": "already_requested_issue",
+                    "head_sha": head_sha,
+                    "issue_refs_fingerprint": issue_refs_fp,
+                }
+            return {
+                "action": "missing_issue",
+                "repo": repo,
+                "pr": pr_num,
+                "url": pr["url"],
+                "title": pr["title"],
+                "author": author,
+                "head_sha": head_sha,
+                "issue_refs_fingerprint": issue_refs_fp,
+            }
 
     lock_token = None
     if take_lock:
@@ -930,8 +1154,9 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
     inline_comments = fetch_inline_review_comments(repo, pr_num)
     referenced_items = collect_referenced_items(repo, pr_num, pr, issues)
 
+    action = "resolve_linear" if linear_refs else "review"
     return {
-        "action": "review",
+        "action": action,
         "repo": repo,
         "pr": pr_num,
         "url": pr["url"],
@@ -957,11 +1182,16 @@ def inspect_pr(repo: str, pr_num: int, take_lock: bool = False) -> dict:
             "status": prev_status,
             "body": prev_body,
             "edge_hunter": prev_edge_marker,
+            "issue_refs": prev_refs_fp,
         }
         if prev_sha
         else None,
         "commits": commits,
         "issue_source": issue_source,
+        "issue_refs_fingerprint": issue_refs_fp,
+        "linear_issue_refs": linear_refs,
+        "linear_team_key": LINEAR_TEAM_KEY,
+        "expected_linear_repo_label": REPO_LINEAR_LABELS.get(repo),
         "issues": issues,
         "referenced_items": referenced_items,
         "checks": checks,
@@ -1016,7 +1246,29 @@ def cmd_worktree_cleanup(args: argparse.Namespace) -> int:
 
 
 def cmd_act(args: argparse.Namespace) -> int:
+    lock_token = getattr(args, "lock_token", None)
+    expected_issue_refs = getattr(args, "issue_refs", None)
+    should_release_lock = False
     try:
+        if args.verdict == "defer":
+            lock_ok, lock_err = verify_lock_token(
+                args.repo, args.pr, args.sha, lock_token, allow_unlocked=True
+            )
+            if not lock_ok:
+                print(json.dumps({"error": lock_err}))
+                return 2
+            released = release_lock(args.repo, args.pr, args.sha, lock_token)
+            print(json.dumps({"result": "deferred", "sha": args.sha, "lock_released": released}))
+            return 0
+
+        lock_ok, lock_err = verify_lock_token(
+            args.repo, args.pr, args.sha, lock_token, allow_unlocked=True
+        )
+        if not lock_ok:
+            print(json.dumps({"error": lock_err}))
+            return 2
+        should_release_lock = True
+
         pr = gh_json([
             "pr",
             "view",
@@ -1024,7 +1276,7 @@ def cmd_act(args: argparse.Namespace) -> int:
             "--repo",
             args.repo,
             "--json",
-            "headRefOid,statusCheckRollup,state,isDraft,author,mergeable,reviews",
+            "title,body,headRefName,commits,headRefOid,statusCheckRollup,state,isDraft,author,mergeable,reviews",
         ])
         if pr.get("state") != "OPEN":
             print(json.dumps({"result": "skipped", "reason": "not_open"}))
@@ -1037,14 +1289,31 @@ def cmd_act(args: argparse.Namespace) -> int:
             return 0
 
         checks = summarize_checks(pr.get("statusCheckRollup") or [])
+        current_refs_fp = extract_all_issue_refs(pr, extract_pr_commit_lines(pr))[
+            "issue_refs_fingerprint"
+        ]
+
+        if expected_issue_refs is not None and current_refs_fp != expected_issue_refs:
+            print(
+                json.dumps({
+                    "result": "skipped",
+                    "reason": "issue_refs_changed",
+                    "expected": expected_issue_refs,
+                    "current": current_refs_fp,
+                })
+            )
+            return 0
+
+        refs_fp_for_marker = expected_issue_refs or current_refs_fp
+        refs_marker = f"<!-- issue-refs:v1 {refs_fp_for_marker} -->"
 
         if args.verdict == "missing_issue":
             marker = f"<!-- review-sha:{args.sha} status:missing_issue -->"
             body = (
-                "Не найден связанный GitHub Issue для проверки соответствия спецификации.\n\n"
-                "Добавьте ссылку на тикет в описание PR (например, `Closes #123`) — "
-                "проверка запустится автоматически. Также можно запросить повторную проверку комментарием `/review`.\n\n"
-                f"{marker}"
+                "Не удалось подтвердить связанную задачу для этого репозитория.\n\n"
+                "Добавьте или исправьте в описании PR `Fixes RUM-12` либо `Closes #123` — "
+                "проверка запустится автоматически. Если исправили сам тикет, напишите `/review`.\n\n"
+                f"{refs_marker}\n{marker}"
             )
             run([
                 "gh",
@@ -1057,11 +1326,23 @@ def cmd_act(args: argparse.Namespace) -> int:
                 "--body",
                 body,
             ])
-            print(json.dumps({"result": "missing_issue_requested", "sha": args.sha}))
+            print(
+                json.dumps({
+                    "result": "missing_issue_requested",
+                    "sha": args.sha,
+                    "issue_refs_fingerprint": refs_fp_for_marker,
+                })
+            )
             return 0
 
         if args.verdict == "merge":
-            merge_ok, merge_reason = can_merge_pr(pr, checks, args.sha, require_trusted_approval=True)
+            merge_ok, merge_reason = can_merge_pr(
+                pr,
+                checks,
+                args.sha,
+                require_trusted_approval=True,
+                current_issue_refs_fp=current_refs_fp,
+            )
             if merge_ok:
                 run([
                     "gh",
@@ -1117,7 +1398,7 @@ def cmd_act(args: argparse.Namespace) -> int:
 
         status_label = "approved" if args.verdict == "approve" else "changes_requested"
         marker = f"<!-- review-sha:{args.sha} status:{status_label} -->"
-        full_body = f"{body}\n\n{marker}"
+        full_body = f"{body}\n\n{refs_marker}\n{marker}"
 
         if args.verdict == "changes":
             run([
@@ -1145,7 +1426,13 @@ def cmd_act(args: argparse.Namespace) -> int:
             "--body",
             full_body,
         ])
-        merge_ok, merge_reason = can_merge_pr(pr, checks, args.sha, require_trusted_approval=False)
+        merge_ok, merge_reason = can_merge_pr(
+            pr,
+            checks,
+            args.sha,
+            require_trusted_approval=False,
+            current_issue_refs_fp=current_refs_fp,
+        )
         if merge_ok:
             run([
                 "gh",
@@ -1172,7 +1459,8 @@ def cmd_act(args: argparse.Namespace) -> int:
             )
         return 0
     finally:
-        release_lock(args.repo, args.pr, args.sha, args.lock_token)
+        if should_release_lock:
+            release_lock(args.repo, args.pr, args.sha, lock_token)
 
 
 def main() -> int:
@@ -1205,9 +1493,14 @@ def main() -> int:
     p_act.add_argument("repo")
     p_act.add_argument("pr", type=int)
     p_act.add_argument("--sha", required=True)
-    p_act.add_argument("--verdict", choices=["approve", "changes", "missing_issue", "merge"], required=True)
+    p_act.add_argument(
+        "--verdict",
+        choices=["approve", "changes", "missing_issue", "merge", "defer"],
+        required=True,
+    )
     p_act.add_argument("--body-file")
     p_act.add_argument("--lock-token")
+    p_act.add_argument("--issue-refs")
     p_act.set_defaults(func=cmd_act)
 
     args = parser.parse_args()
