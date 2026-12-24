@@ -29,11 +29,17 @@ def main() -> int:
     effort_branch = inp["effort_branch"]
     ticket_wt = str(Path(inp["ticket_worktree"]).resolve())
     merged_head = inp["merged_head"]
+    rebased_head = inp["rebased_head"]
     merge_mode = (inp.get("merge_mode") or "local_ff").strip()
     cleanup = bool(inp.get("cleanup", True))
 
     if merge_mode == "pr_ready":
         head = run_git(ticket_wt, ["rev-parse", "HEAD"])
+        if head != rebased_head:
+            raise RuntimeError(
+                f"HEAD изменился относительно rebased_head. Повтори land-ticket с начала. "
+                f"(ticket_worktree={ticket_wt}, HEAD={head}, rebased_head={rebased_head})"
+            )
         if head != merged_head:
             raise RuntimeError(f"HEAD ticket_worktree={head}, ожидался {merged_head}")
         tracked_dirty = [
@@ -44,6 +50,14 @@ def main() -> int:
             raise RuntimeError("ticket_worktree содержит незакоммиченные правки tracked-файлов:\n" + "\n".join(tracked_dirty))
         print(json.dumps({"verified": True}, ensure_ascii=False))
         return 0
+
+    if Path(ticket_wt).is_dir():
+        ticket_head = run_git(ticket_wt, ["rev-parse", "HEAD"])
+        if ticket_head != rebased_head:
+            raise RuntimeError(
+                f"HEAD изменился относительно rebased_head. Повтори land-ticket с начала. "
+                f"(ticket_worktree={ticket_wt}, HEAD={ticket_head}, rebased_head={rebased_head})"
+            )
 
     branch = run_git(effort_wt, ["rev-parse", "--abbrev-ref", "HEAD"])
     if branch != effort_branch:

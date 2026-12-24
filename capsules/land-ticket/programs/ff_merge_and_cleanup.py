@@ -40,6 +40,13 @@ def main() -> int:
     if merge_mode not in ("local_ff", "pr_ready"):
         raise RuntimeError(f"Неизвестный merge_mode='{merge_mode}' (ожидалось 'local_ff' или 'pr_ready')")
 
+    ticket_head = run_git(ticket_wt, ["rev-parse", "HEAD"]).stdout.strip()
+    if ticket_head != rebased_head:
+        raise RuntimeError(
+            f"HEAD изменился относительно rebased_head. Повтори land-ticket с начала. "
+            f"(ticket_worktree={ticket_wt}, HEAD={ticket_head}, rebased_head={rebased_head})"
+        )
+
     if merge_mode == "pr_ready":
         print(
             json.dumps(
@@ -70,9 +77,8 @@ def main() -> int:
     branch_deleted = False
 
     if cleanup:
-        # Все закоммиченные изменения уже влиты через --ff-only и проверены (merged_head == rebased_head),
-        # поэтому --force безопасно убирает временный worktree даже если check_command оставил untracked-артефакты (__pycache__ и т.п.).
-        run_git(effort_wt, ["worktree", "remove", "--force", ticket_wt])
+        # Удаляем без принудительного флага: незакоммиченные или неотслеживаемые файлы оставляют worktree на месте с диагностикой.
+        run_git(effort_wt, ["worktree", "remove", ticket_wt])
         worktree_removed = True
 
         # Удаляем временную ветку только если она не совпадает с effort_branch/main/dev и уже влита в HEAD
