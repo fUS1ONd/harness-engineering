@@ -26,7 +26,7 @@
 
 ## Доступные капсулы
 
-- [`land-ticket`](land-ticket/capsule.json) — слияние готового тикета из временного worktree в ветку усилия: проверка чистоты → `git rebase` → полные проверки → `git merge --ff-only` → удаление временного worktree и ветки `t3/*` → верификация постусловий.
+- [`land-ticket`](land-ticket/capsule.json) — слияние готового тикета из временного worktree в ветку усилия: проверка чистоты → `git rebase` → полные проверки → `git merge --ff-only` → удаление временного worktree и ветки `t3/*` → верификация постусловий. `check_command` можно не задавать для репо из `land_checks` в `orchestration-policy.json`; база диффа передаётся в проверки через `effort_head_before` (`BASE=<sha>`).
 
 ## Проверка
 

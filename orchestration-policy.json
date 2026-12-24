@@ -18,5 +18,8 @@
       "pattern": "не больше\\s+\\*{0,2}(?:двух|2)\\*{0,2}\\s+агент",
       "reason": "Устаревший лимит на 2 параллельных агента запрещён политикой orchestration-policy.json (max_agents: null, allow_repo_override: false)"
     }
-  ]
+  ],
+  "land_checks": {
+    "rumap/rumap": "make land-check"
+  }
 }

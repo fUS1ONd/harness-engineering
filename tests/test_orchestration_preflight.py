@@ -214,6 +214,27 @@ class OrchestrationPreflightTests(unittest.TestCase):
             self.assertIn(":3:", proc.stdout)
             self.assertIn("не больше **2** агентов", proc.stdout)
 
+    def test_fails_when_land_checks_policy_has_invalid_type(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, harness, skills_dirs, _ = make_fixture(Path(td))
+            policy = json.loads((harness / "orchestration-policy.json").read_text(encoding="utf-8"))
+            policy["land_checks"] = {"rumap/rumap": ""}
+            (harness / "orchestration-policy.json").write_text(
+                json.dumps(policy, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            proc = run_preflight(
+                "--harness-dir",
+                str(harness),
+                "--skills-dirs",
+                str(skills_dirs[0]),
+                str(skills_dirs[1]),
+                "--skip-fetch",
+                "--json",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("land_checks", proc.stdout)
+
     def test_fails_when_repo_agents_has_word_two_limit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             _, harness, skills_dirs, repo_dir = make_fixture(

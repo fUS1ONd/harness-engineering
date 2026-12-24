@@ -12,7 +12,8 @@
       "description": "Абсолютный путь к временному worktree исполнителя"
     },
     "check_command": {
-      "description": "Обязательная непустая команда полных проверок в ticket_worktree перед слиянием (например, 'make check')"
+      "description": "Команда полных проверок в ticket_worktree перед слиянием (например, 'make check'); если пусто — берётся пресет land_checks из orchestration-policy.json по origin-репо",
+      "default": ""
     },
     "forbid_skipped": {
       "description": "Падать при обнаружении пропущенных тестов (skipped) в выводе check_command",
@@ -47,7 +48,7 @@
     "run_checks": {
       "command": ["python3", "programs/run_checks.py"],
       "check": ["python3", "-m", "py_compile", "programs/run_checks.py"],
-      "inputs": ["ticket_worktree", "check_command", "forbid_skipped"],
+      "inputs": ["ticket_worktree", "check_command", "forbid_skipped", "effort_head_before"],
       "outputs": ["checks_passed", "check_duration_sec"],
       "timeout_sec": 900,
       "retries": 0
