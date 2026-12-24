@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -48,8 +49,9 @@ def init_test_repo(base: Path) -> tuple[Path, Path, Path]:
     git(main_repo, "config", "user.name", "Test User")
     git(main_repo, "config", "user.email", "test@example.com")
 
+    (main_repo / ".gitignore").write_text(".scratch/\n__pycache__/\n", encoding="utf-8")
     (main_repo / "base.txt").write_text("base\n", encoding="utf-8")
-    git(main_repo, "add", "base.txt")
+    git(main_repo, "add", ".gitignore", "base.txt")
     git(main_repo, "commit", "-m", "initial")
 
     effort_wt = base / "wt-effort"
@@ -59,6 +61,27 @@ def init_test_repo(base: Path) -> tuple[Path, Path, Path]:
     git(main_repo, "worktree", "add", "-b", "t3/ticket-1", str(ticket_wt), "effort/demo")
 
     return main_repo, effort_wt, ticket_wt
+
+
+def write_complete_capsule(cap: Path, name: str = "demo") -> None:
+    (cap / "programs").mkdir(parents=True, exist_ok=True)
+    (cap / "programs" / "p.py").write_text(
+        "import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8"
+    )
+    (cap / "capsule.json").write_text(
+        json.dumps(
+            {
+                "name": name,
+                "description": "trivial capsule",
+                "bindings": {},
+                "programs": {
+                    "p": {"command": ["python3", "programs/p.py"], "inputs": [], "outputs": ["ok"]}
+                },
+                "steps": [{"id": "s1", "type": "program", "program": "p", "instruction": "run p"}],
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 class SkillCacheRunnerTests(unittest.TestCase):
@@ -154,10 +177,13 @@ class SkillCacheRunnerTests(unittest.TestCase):
             r0 = json.loads(run_cli("run", str(cap), "--state", str(state), "{}").stdout)
             self.assertEqual(r0["status"], "needs_bindings")
             self.assertIn("x", r0["bindings_needed"])
+            self.assertEqual(r0["state_path"], str(state.resolve()))
 
             # 2. Передаём x=4 -> p1 проходит (v1=5), p2 падает -> your_steps с program_failed
             r1 = json.loads(run_cli("continue", "--state", str(state), json.dumps({"x": 4})).stdout)
             self.assertEqual(r1["status"], "your_steps")
+            self.assertEqual(r1["state_path"], str(state.resolve()))
+            self.assertEqual(r1["resume_command"], f"skillcache-run continue --state {state.resolve()}")
             self.assertEqual(len(r1["completed"]), 1)
             self.assertEqual(r1["completed"][0]["result"]["v1"], 5)
             self.assertTrue(r1["steps"][0]["program_failed"])
@@ -183,6 +209,7 @@ class SkillCacheRunnerTests(unittest.TestCase):
             )
             r2 = json.loads(run_cli("continue", "--state", str(state), "{}").stdout)
             self.assertEqual(r2["status"], "complete")
+            self.assertEqual(r2["state_path"], str(state.resolve()))
             self.assertEqual(r2["bindings"]["final"], 50)
 
     def test_nl_step_continue_remains_backwards_compatible(self) -> None:
@@ -221,11 +248,13 @@ class SkillCacheRunnerTests(unittest.TestCase):
             state = root / "nl_state.json"
             r1 = json.loads(run_cli("run", str(cap), "--state", str(state), "{}").stdout)
             self.assertEqual(r1["status"], "your_steps")
+            self.assertEqual(r1["state_path"], str(state.resolve()))
             self.assertEqual(r1["steps"][0]["id"], "s_nl")
             self.assertIn("note", r1["bindings_needed"])
 
             r2 = json.loads(run_cli("continue", "--state", str(state), json.dumps({"note": "ok"})).stdout)
             self.assertEqual(r2["status"], "complete")
+            self.assertEqual(r2["state_path"], str(state.resolve()))
             self.assertEqual(r2["bindings"]["out"], "hello:ok")
 
     def test_land_ticket_e2e_green_single_call(self) -> None:
@@ -249,7 +278,7 @@ class SkillCacheRunnerTests(unittest.TestCase):
                 "effort_worktree": str(effort_wt),
                 "effort_branch": "effort/demo",
                 "ticket_worktree": str(ticket_wt),
-                "check_command": "mkdir -p __pycache__ && touch __pycache__/x.pyc && test -f ticket.txt && test -f effort.txt",
+                "check_command": "test -f ticket.txt && test -f effort.txt",
                 "cleanup": True,
             }
 
@@ -584,6 +613,193 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertEqual(r["steps"][0]["id"], "run_checks")
             self.assertTrue(r["steps"][0]["program_failed"])
             self.assertIn("silent skip", r["steps"][0]["diagnostics"])
+
+    def test_auto_state_path_unique_in_effort_scratch(self) -> None:
+        """Без --state land-капсула сама создаёт уникальный state_path в effort_wt/.scratch/<slug>/."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+            (ticket_wt / "a.txt").write_text("a\n", encoding="utf-8")
+            git(ticket_wt, "add", "a.txt")
+            git(ticket_wt, "commit", "-m", "add a")
+            head = git(ticket_wt, "rev-parse", "HEAD")
+
+            cap = base / "cap"
+            write_complete_capsule(cap, "auto-state")
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+            }
+
+            p1 = run_cli("run", str(cap), json.dumps(payload))
+            r1 = json.loads(p1.stdout)
+            p2 = run_cli("run", str(cap), json.dumps(payload))
+            r2 = json.loads(p2.stdout)
+            self.assertEqual(r1["status"], "complete")
+            self.assertEqual(r2["status"], "complete")
+
+            path1 = Path(r1["state_path"])
+            path2 = Path(r2["state_path"])
+            self.assertTrue(path1.is_absolute())
+            self.assertTrue(path2.is_absolute())
+            self.assertNotEqual(path1, path2)
+            self.assertTrue(path1.is_file())
+            self.assertTrue(path2.is_file())
+            expected_dir = effort_wt.resolve() / ".scratch" / "effort-demo"
+            self.assertEqual(path1.parent, expected_dir)
+            self.assertEqual(path2.parent, expected_dir)
+            self.assertTrue(path1.name.startswith(f"land-wt-ticket-{head[:12]}-"))
+            self.assertTrue(path1.name.endswith(".json"))
+            self.assertIn(str(path1), p1.stderr)
+            self.assertIn("state_path", p1.stderr)
+
+    def test_auto_state_path_generic_capsule_without_land_bindings(self) -> None:
+        """Для капсул без land-биндингов state_path генерируется через mkstemp без --state."""
+        with tempfile.TemporaryDirectory() as td:
+            cap = Path(td) / "cap"
+            write_complete_capsule(cap, "generic-cap")
+            proc = run_cli("run", str(cap), "{}")
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["status"], "complete")
+            state_path = Path(report["state_path"])
+            try:
+                self.assertTrue(state_path.is_absolute())
+                self.assertTrue(state_path.is_file())
+                self.assertTrue(state_path.name.startswith("generic-cap-"))
+                self.assertTrue(state_path.name.endswith(".json"))
+                self.assertIn(str(state_path), proc.stderr)
+            finally:
+                state_path.unlink(missing_ok=True)
+
+    def test_run_explicit_state_refuses_overwrite_with_oexcl(self) -> None:
+        """Явный --state создаётся с O_EXCL и не перезаписывает существующий файл состояния."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cap = root / "cap"
+            write_complete_capsule(cap)
+            state = root / "land-state.json"
+            state.write_text('{"sentinel": true}', encoding="utf-8")
+
+            proc = run_cli("run", str(cap), "--state", str(state), "{}", check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("уже существует", proc.stderr)
+            self.assertEqual(state.read_text(encoding="utf-8"), '{"sentinel": true}')
+
+    def test_land_ticket_stale_head_after_new_commit_rejects_merge_and_keeps_worktree(self) -> None:
+        """После падения run_checks новый коммит в ticket_wt делает HEAD stale: continue обязан отказать до merge."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "feature.txt").write_text("v1\n", encoding="utf-8")
+            git(ticket_wt, "add", "feature.txt")
+            git(ticket_wt, "commit", "-m", "add feature")
+            effort_head_before = git(effort_wt, "rev-parse", "HEAD")
+
+            flag_file = base / "check_ready.flag"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": f"test -f '{flag_file}' || {{ echo 'test failed' >&2; exit 1; }}",
+                "cleanup": True,
+            }
+
+            r1 = json.loads(run_cli("run", str(LAND_CAPSULE), json.dumps(payload)).stdout)
+            self.assertEqual(r1["status"], "your_steps")
+            self.assertEqual(r1["steps"][0]["id"], "run_checks")
+            self.assertTrue(r1["steps"][0]["program_failed"])
+            old_rebased_head = r1["completed"][0]["result"]["rebased_head"]
+
+            (ticket_wt / "feature.txt").write_text("v2\n", encoding="utf-8")
+            git(ticket_wt, "add", "feature.txt")
+            git(ticket_wt, "commit", "-m", "fix feature")
+            new_head = git(ticket_wt, "rev-parse", "HEAD")
+            self.assertNotEqual(new_head, old_rebased_head)
+            flag_file.write_text("ok\n", encoding="utf-8")
+
+            r2 = json.loads(run_cli("continue", "--state", r1["state_path"], "{}").stdout)
+            self.assertEqual(r2["status"], "your_steps")
+            self.assertEqual(r2["steps"][0]["id"], "ff_merge_and_cleanup")
+            self.assertTrue(r2["steps"][0]["program_failed"])
+            self.assertIn(
+                "HEAD изменился относительно rebased_head. Повтори land-ticket с начала.",
+                r2["steps"][0]["diagnostics"],
+            )
+            self.assertEqual(r2["resume_command"], f"skillcache-run continue --state {r2['state_path']}")
+            self.assertTrue(ticket_wt.exists())
+            self.assertEqual(git(ticket_wt, "rev-parse", "HEAD"), new_head)
+            self.assertEqual(git(effort_wt, "rev-parse", "HEAD"), effort_head_before)
+            self.assertFalse((effort_wt / "feature.txt").exists())
+
+    def test_land_ticket_flock_blocks_concurrent_run_on_same_ticket_worktree(self) -> None:
+        """Два параллельных land-ticket на одном ticket_wt: второй падает на flock."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "f.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "f.txt")
+            git(ticket_wt, "commit", "-m", "add f")
+
+            started = base / "started.flag"
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": f"touch '{started}' && sleep 2 && true",
+                "cleanup": True,
+            }
+            first = subprocess.Popen(
+                ["python3", str(RUNNER), "run", str(LAND_CAPSULE), json.dumps(payload)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not started.exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started.exists(), "первый land-ticket не дошёл до run_checks")
+
+                second = run_cli("run", str(LAND_CAPSULE), json.dumps(payload), check=False)
+                self.assertNotEqual(second.returncode, 0)
+                self.assertIn("уже выполняется", second.stderr)
+            finally:
+                out, err = first.communicate(timeout=30)
+            self.assertEqual(first.returncode, 0, f"stdout:\n{out}\nstderr:\n{err}")
+            report = json.loads(out)
+            self.assertEqual(report["status"], "complete")
+
+    def test_land_ticket_cleanup_without_force_reports_dirty_worktree(self) -> None:
+        """ff_merge_and_cleanup не использует --force: неотслеживаемый файл блокирует удаление worktree."""
+        source = (LAND_CAPSULE / "programs" / "ff_merge_and_cleanup.py").read_text(encoding="utf-8")
+        self.assertNotIn("--force", source)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, effort_wt, ticket_wt = init_test_repo(base)
+
+            (ticket_wt / "t.txt").write_text("ok\n", encoding="utf-8")
+            git(ticket_wt, "add", "t.txt")
+            git(ticket_wt, "commit", "-m", "add t")
+
+            payload = {
+                "effort_worktree": str(effort_wt),
+                "effort_branch": "effort/demo",
+                "ticket_worktree": str(ticket_wt),
+                "check_command": "touch leftover.tmp && true",
+                "cleanup": True,
+            }
+            report = json.loads(run_cli("run", str(LAND_CAPSULE), json.dumps(payload)).stdout)
+            self.assertEqual(report["status"], "your_steps")
+            self.assertEqual(report["steps"][0]["id"], "ff_merge_and_cleanup")
+            self.assertTrue(report["steps"][0]["program_failed"])
+            diagnostics = report["steps"][0]["diagnostics"]
+            self.assertIn("worktree", diagnostics)
+            self.assertTrue(ticket_wt.exists())
+            self.assertTrue((ticket_wt / "leftover.tmp").exists())
 
 
 if __name__ == "__main__":

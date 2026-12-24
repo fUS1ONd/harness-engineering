@@ -63,7 +63,7 @@
     "verify_land": {
       "command": ["python3", "programs/verify_land.py"],
       "check": ["python3", "-m", "py_compile", "programs/verify_land.py"],
-      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "merged_head", "merge_mode", "cleanup"],
+      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "rebased_head", "merged_head", "merge_mode", "cleanup"],
       "outputs": ["verified"],
       "timeout_sec": 60,
       "retries": 0
@@ -74,13 +74,13 @@
       "id": "preflight_and_rebase",
       "type": "program",
       "program": "preflight_and_rebase",
-      "instruction": "Проверить чистоту effort_worktree и ticket_worktree (и границы hunter_worktree/hunter_test_file, если заданы), подтянуть effort_branch и сделать rebase ветки тикета поверх effort_branch (при конфликте разрешить вручную в ticket_worktree и передать rebased_head, ticket_branch, effort_head_before, commits_count)."
+      "instruction": "Проверить чистоту effort_worktree и ticket_worktree (и границы hunter_worktree/hunter_test_file, если заданы), подтянуть effort_branch и сделать rebase ветки тикета поверх effort_branch. При падении устрани первопричину: при неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручная подмена output-биндингов запрещена."
     },
     {
       "id": "run_checks",
       "type": "program",
       "program": "run_checks",
-      "instruction": "Запустить обязательную непустую check_command в ticket_worktree без silent skip; при падении устранить первопричину (max 2 раунда ремонта, иначе эскалация), закоммитить фикс и передать checks_passed=true и check_duration_sec."
+      "instruction": "Запустить обязательную непустую check_command в ticket_worktree без silent skip; при падении устрани первопричину (max 2 раунда ремонта, иначе эскалация). При неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручной проброс checks_passed и check_duration_sec запрещён."
     },
     {
       "id": "ff_merge_and_cleanup",

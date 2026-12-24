@@ -12,21 +12,23 @@
 Использование:
   skillcache-run qualify <capsule_dir> [--examples '<json>'] [--replay]
   skillcache-run prompt  <capsule_dir>
-  skillcache-run run     <capsule_dir> --state <state.json> ['<bindings_json>']
+  skillcache-run run     <capsule_dir> [--state <state.json>] ['<bindings_json>']
   skillcache-run continue --state <state.json> ['<bindings_json>']
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 SECRET_ENV_SUBSTRINGS = (
@@ -340,6 +342,7 @@ def advance_plan(
     bindings: dict[str, Any] = state["bindings"]
     apply_default_bindings(capsule, bindings)
 
+    state_path_str = str(state_path.resolve())
     completed_this_turn: list[dict[str, Any]] = []
     pos: int = state["position"]
 
@@ -368,6 +371,7 @@ def advance_plan(
                 save_state(state_path, state)
                 return {
                     "status": "complete",
+                    "state_path": state_path_str,
                     "completed": completed_this_turn,
                     "steps": nl_batch,
                     "bindings": bindings,
@@ -378,6 +382,7 @@ def advance_plan(
             save_state(state_path, state)
             return {
                 "status": "your_steps",
+                "state_path": state_path_str,
                 "completed": completed_this_turn,
                 "steps": nl_batch,
                 "bindings_needed": next_needed,
@@ -392,6 +397,7 @@ def advance_plan(
             save_state(state_path, state)
             return {
                 "status": "needs_bindings",
+                "state_path": state_path_str,
                 "completed": completed_this_turn,
                 "bindings_needed": needed,
             }
@@ -448,6 +454,8 @@ def advance_plan(
         save_state(state_path, state)
         return {
             "status": "your_steps",
+            "state_path": state_path_str,
+            "resume_command": f"skillcache-run continue --state {state_path_str}",
             "completed": completed_this_turn,
             "steps": [failed_item],
             "bindings_needed": {},
@@ -459,10 +467,107 @@ def advance_plan(
     save_state(state_path, state)
     return {
         "status": "complete",
+        "state_path": state_path_str,
         "completed": completed_this_turn,
         "steps": [],
         "bindings": bindings,
     }
+
+
+class LockError(RuntimeError):
+    pass
+
+
+def safe_branch_slug(effort_branch: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", effort_branch).strip("-")
+    return slug or "effort"
+
+
+def read_ticket_head(ticket_worktree: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", ticket_worktree, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return "unknown"
+    if proc.returncode != 0:
+        return "unknown"
+    return proc.stdout.strip() or "unknown"
+
+
+def reserve_state_file(capsule_name: str, bindings: dict[str, Any]) -> Path:
+    effort_wt = bindings.get("effort_worktree")
+    effort_branch = bindings.get("effort_branch")
+    ticket_wt = bindings.get("ticket_worktree")
+    has_land_bindings = all(
+        isinstance(v, str) and v.strip() for v in (effort_wt, effort_branch, ticket_wt)
+    )
+    if has_land_bindings:
+        scratch_dir = Path(effort_wt).resolve() / ".scratch" / safe_branch_slug(effort_branch)
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        ticket_name = Path(ticket_wt).name or "ticket"
+        head = read_ticket_head(ticket_wt)
+        fd, raw_path = tempfile.mkstemp(
+            dir=str(scratch_dir),
+            prefix=f"land-{ticket_name}-{head[:12]}-",
+            suffix=".json",
+        )
+        os.close(fd)
+        return Path(raw_path).resolve()
+
+    fd, raw_path = tempfile.mkstemp(prefix=f"{capsule_name}-", suffix=".json")
+    os.close(fd)
+    return Path(raw_path).resolve()
+
+
+def reserve_explicit_state_file(raw_path: str) -> Path:
+    state_path = Path(raw_path).resolve()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(state_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    return state_path
+
+
+def acquire_ticket_lock(bindings: dict[str, Any]) -> TextIO | None:
+    ticket_wt = bindings.get("ticket_worktree")
+    if not isinstance(ticket_wt, str) or not ticket_wt.strip() or not Path(ticket_wt).is_dir():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", ticket_wt, "rev-parse", "--git-path", "skillcache-land.lock"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    lock_path = Path(raw)
+    if not lock_path.is_absolute():
+        lock_path = (Path(ticket_wt).resolve() / lock_path).resolve()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise LockError(
+            f"land-ticket уже выполняется для ticket_worktree {Path(ticket_wt).resolve()} "
+            f"(блокировка {lock_path})"
+        )
+    return handle
+
+
+def release_ticket_lock(handle: TextIO | None) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
 
 
 def render_executor_prompt(capsule_dir: Path, capsule: dict[str, Any]) -> str:
@@ -512,12 +617,13 @@ def render_executor_prompt(capsule_dir: Path, capsule: dict[str, Any]) -> str:
         [
             "",
             "### Протокол запуска (executor-driven)",
-            f"Запусти план один раз: `skillcache-run run {capsule_dir.resolve()} --state <path/to/state.json> '<JSON биндингов>'`.",
+            f"Запусти план один раз: `skillcache-run run {capsule_dir.resolve()} '<JSON биндингов>'`.",
+            "Раннер сам зарезервирует уникальный файл состояния, напечатает `state_path` в stderr и вернёт его в JSON. При явном `--state <path>` файл создаётся эксклюзивно (`O_EXCL`) и не перезаписывается.",
             "Раннер сам выполнит все смежные программы и вернёт JSON со статусом:",
             "- `complete`: все программы выполнены; выполни оставшиеся `steps` (если есть) и заверши задачу.",
-            "- `needs_bindings`: передай недостающие `bindings_needed` через `skillcache-run continue --state <state.json> '<JSON>'`.",
-            "- `your_steps`: выполни перечисленные `steps` по порядку и вызови `skillcache-run continue --state <state.json> '<JSON>'`.",
-            "  Если шаг помечен `program_failed: true`, устрани первопричину (исходник указан в `program_source`) и вызови `skillcache-run continue --state <state.json> '{}'` для повторного запуска программы (ручная подмена выходных биндингов для `program`-шага запрещена).",
+            "- `needs_bindings`: передай недостающие `bindings_needed` через `skillcache-run continue --state <state_path> '<JSON>'`.",
+            "- `your_steps`: выполни перечисленные `steps` по порядку и вызови `skillcache-run continue --state <state_path> '<JSON>'`.",
+            "  Если шаг помечен `program_failed: true`, устрани первопричину (исходник указан в `program_source`): при неизменном HEAD выполни готовую команду `resume_command` (`skillcache-run continue --state <state_path>`); после нового коммита в worktree повтори land-ticket с начала (новый `run` с новым `state_path`). Ручная подмена выходных биндингов для `program`-шага запрещена.",
         ]
     )
     return "\n".join(lines)
@@ -631,26 +737,56 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     bindings = parse_json_arg(args.bindings_opt if args.bindings_opt is not None else args.bindings)
-    state_path = Path(args.state).resolve()
-    state: dict[str, Any] = {
-        "capsule_dir": str(capsule_dir),
-        "capsule_name": capsule["name"],
-        "position": 0,
-        "awaiting": 0,
-        "bindings": bindings,
-        "completed": [],
-        "failed": [],
-        "status": "running",
-    }
-    report = advance_plan(capsule_dir, capsule, state, state_path)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    lock = acquire_ticket_lock(bindings)
+    try:
+        if args.state is None:
+            state_path = reserve_state_file(capsule["name"], bindings)
+        else:
+            try:
+                state_path = reserve_explicit_state_file(args.state)
+            except FileExistsError:
+                print(
+                    json.dumps(
+                        {
+                            "error": (
+                                f"Файл состояния уже существует: {Path(args.state).resolve()}. "
+                                "Укажи новый уникальный --state или запусти run без --state для автогенерации."
+                            ),
+                            "state_path": str(Path(args.state).resolve()),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+        print(f"state_path: {state_path}", file=sys.stderr, flush=True)
+        state: dict[str, Any] = {
+            "capsule_dir": str(capsule_dir),
+            "capsule_name": capsule["name"],
+            "position": 0,
+            "awaiting": 0,
+            "bindings": bindings,
+            "completed": [],
+            "failed": [],
+            "status": "running",
+        }
+        report = advance_plan(capsule_dir, capsule, state, state_path)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        release_ticket_lock(lock)
 
 
 def cmd_continue(args: argparse.Namespace) -> int:
     state_path = Path(args.state).resolve()
     if not state_path.is_file():
-        print(json.dumps({"error": f"Не найден файл состояния: {state_path}"}, ensure_ascii=False), file=sys.stderr)
+        print(
+            json.dumps(
+                {"error": f"Не найден файл состояния: {state_path}", "state_path": str(state_path)},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
         return 1
 
     with state_path.open("r", encoding="utf-8") as f:
@@ -661,35 +797,42 @@ def cmd_continue(args: argparse.Namespace) -> int:
 
     new_bindings = parse_json_arg(args.bindings_opt if args.bindings_opt is not None else args.bindings)
 
-    retry_info = state.get("awaiting_program_retry")
-    if isinstance(retry_info, dict):
-        forbidden_outputs = set(retry_info.get("outputs", []))
-        prog_meta = capsule.get("programs", {}).get(retry_info.get("program", ""), {})
-        if isinstance(prog_meta, dict):
-            forbidden_outputs.update(prog_meta.get("outputs", []))
-        spoofed = sorted(forbidden_outputs & set(new_bindings.keys()))
-        if spoofed:
-            print(
-                json.dumps(
-                    {
-                        "error": (
-                            f"Запрещена ручная подмена выходных биндингов {spoofed} "
-                            f"для упавшего program-шага '{retry_info.get('id')}': "
-                            f"устрани первопричину и вызови continue без outputs для повторного запуска программы."
-                        )
-                    },
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
-            return 1
+    lock_bindings = dict(state.get("bindings") or {})
+    lock_bindings.update(new_bindings)
+    lock = acquire_ticket_lock(lock_bindings)
+    try:
+        retry_info = state.get("awaiting_program_retry")
+        if isinstance(retry_info, dict):
+            forbidden_outputs = set(retry_info.get("outputs", []))
+            prog_meta = capsule.get("programs", {}).get(retry_info.get("program", ""), {})
+            if isinstance(prog_meta, dict):
+                forbidden_outputs.update(prog_meta.get("outputs", []))
+            spoofed = sorted(forbidden_outputs & set(new_bindings.keys()))
+            if spoofed:
+                print(
+                    json.dumps(
+                        {
+                            "error": (
+                                f"Запрещена ручная подмена выходных биндингов {spoofed} "
+                                f"для упавшего program-шага '{retry_info.get('id')}': "
+                                f"устрани первопричину и вызови continue без outputs для повторного запуска программы."
+                            ),
+                            "state_path": str(state_path),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
 
-    state["bindings"].update(new_bindings)
-    state["position"] = state["awaiting"]
+        state["bindings"].update(new_bindings)
+        state["position"] = state["awaiting"]
 
-    report = advance_plan(capsule_dir, capsule, state, state_path)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+        report = advance_plan(capsule_dir, capsule, state, state_path)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        release_ticket_lock(lock)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -711,7 +854,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Запустить капсулу с начала")
     p_run.add_argument("capsule_dir", help="Путь к каталогу капсулы")
-    p_run.add_argument("--state", required=True, help="Путь к файлу состояния плана")
+    p_run.add_argument(
+        "--state",
+        default=None,
+        help="Путь к новому файлу состояния (создаётся с O_EXCL); без флага путь генерируется автоматически",
+    )
     p_run.add_argument("--bindings", dest="bindings_opt", default=None, help="JSON-объект начальных биндингов")
     p_run.add_argument("bindings", nargs="?", default=None, help="JSON-объект начальных биндингов")
     p_run.set_defaults(func=cmd_run)
