@@ -53,7 +53,25 @@ def load_policy(harness_dir: Path, policy_arg: str | None) -> tuple[dict[str, An
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"Файл политики должен содержать JSON-объект: {policy_path}")
+    validate_policy_schema(data, policy_path)
     return data, policy_path
+
+
+def validate_policy_schema(data: dict[str, Any], policy_path: Path) -> None:
+    if "land_checks" in data:
+        land_checks = data["land_checks"]
+        if not isinstance(land_checks, dict):
+            raise ValueError(f"{policy_path}: land_checks должен быть объектом str -> non-empty str")
+        for key, value in land_checks.items():
+            if (
+                not isinstance(key, str)
+                or not key.strip()
+                or not isinstance(value, str)
+                or not value.strip()
+            ):
+                raise ValueError(
+                    f"{policy_path}: land_checks[{key!r}] должен быть непустой строкой (str -> non-empty str)"
+                )
 
 
 def check_harness_freshness(harness_dir: Path, skip_fetch: bool) -> dict[str, Any]:

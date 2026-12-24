@@ -381,7 +381,7 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertTrue((effort_wt / "feature.txt").is_file())
 
     def test_land_ticket_rejects_empty_check_command(self) -> None:
-        """Пустой check_command запрещён: шаг run_checks обязан упасть."""
+        """Пустой check_command без пресета land_checks запрещён: шаг run_checks обязан упасть."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             _, effort_wt, ticket_wt = init_test_repo(base)
@@ -404,7 +404,7 @@ class SkillCacheRunnerTests(unittest.TestCase):
             self.assertEqual(r["status"], "your_steps")
             self.assertEqual(r["steps"][0]["id"], "run_checks")
             self.assertTrue(r["steps"][0]["program_failed"])
-            self.assertIn("не может быть пустым", r["steps"][0]["diagnostics"])
+            self.assertIn("Не задан check_command и не найден пресет land_checks", r["steps"][0]["diagnostics"])
 
     def test_land_ticket_rejects_silent_skipped_tests(self) -> None:
         """Вывод с skipped-тестами (pytest/go test) валит run_checks при forbid_skipped=True."""
