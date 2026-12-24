@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -267,6 +268,18 @@ def check_repo_agents_policy(repo_dir: Path, policy: dict[str, Any]) -> dict[str
     }
 
 
+def check_worktree_audit_report() -> dict[str, Any] | None:
+    state_home = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+    report_path = state_home / "harness-engineering" / "worktree-audit.json"
+    if not report_path.is_file():
+        return None
+    try:
+        count = len(json.loads(report_path.read_text(encoding="utf-8")).get("candidates", []))
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+        return {"name": "worktree_audit_report", "status": "WARN", "blocking": False, "details": f"нечитаемый отчёт {report_path}: {exc}"}
+    return {"name": "worktree_audit_report", "status": "WARN" if count else "PASS", "blocking": False, "details": f"кандидатов worktree к разбору: {count} ({report_path})"}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orchestration-preflight.py",
@@ -328,8 +341,11 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.repo_dir is not None:
         checks.append(check_repo_agents_policy(Path(args.repo_dir).resolve(), policy))
+    audit_check = check_worktree_audit_report()
+    if audit_check is not None:
+        checks.append(audit_check)
 
-    ok = all(c["status"] == "PASS" for c in checks)
+    ok = all(c["status"] == "PASS" for c in checks if c.get("blocking", True))
 
     if args.as_json:
         print(

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -25,11 +26,15 @@ def git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def run_preflight(*args: str) -> subprocess.CompletedProcess[str]:
+def run_preflight(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
     return subprocess.run(
         ["python3", str(PREFLIGHT), *args],
         capture_output=True,
         text=True,
+        env=full_env,
     )
 
 
@@ -257,6 +262,53 @@ class OrchestrationPreflightTests(unittest.TestCase):
             repo_check = next(c for c in report["checks"] if c["name"] == "repo_agents_policy")
             self.assertEqual(repo_check["status"], "FAIL")
             self.assertIn(":1:", repo_check["details"])
+
+    def test_worktree_audit_report_is_informational_and_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, harness, skills_dirs, _ = make_fixture(base)
+            state_home = base / "state"
+            report_path = state_home / "harness-engineering" / "worktree-audit.json"
+            report_path.parent.mkdir(parents=True)
+            report_path.write_text(
+                json.dumps({"candidates": [{"path": "/managed/wt"}], "skipped": [], "errors": []}),
+                encoding="utf-8",
+            )
+            proc = run_preflight(
+                "--harness-dir",
+                str(harness),
+                "--skills-dirs",
+                str(skills_dirs[0]),
+                str(skills_dirs[1]),
+                "--skip-fetch",
+                "--json",
+                env={"XDG_STATE_HOME": str(state_home)},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["ok"])
+            audit_check = next(c for c in report["checks"] if c["name"] == "worktree_audit_report")
+            self.assertEqual(audit_check["status"], "WARN")
+            self.assertFalse(audit_check["blocking"])
+            self.assertIn("1", audit_check["details"])
+
+    def test_worktree_audit_report_absent_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, harness, skills_dirs, _ = make_fixture(base)
+            proc = run_preflight(
+                "--harness-dir",
+                str(harness),
+                "--skills-dirs",
+                str(skills_dirs[0]),
+                str(skills_dirs[1]),
+                "--skip-fetch",
+                "--json",
+                env={"XDG_STATE_HOME": str(base / "empty-state")},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertFalse(any(c["name"] == "worktree_audit_report" for c in report["checks"]))
 
 
 if __name__ == "__main__":
