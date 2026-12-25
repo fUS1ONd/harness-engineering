@@ -23,6 +23,7 @@
 
 - **Оркестрация и делегаты T3 Code:** [workflow/orchestration.md](workflow/orchestration.md)
 - **Трекер задач и спеки (`.scratch/`):** [workflow/issue-tracker.md](workflow/issue-tracker.md)
+- **Тикеты `rumap` (Linear `RUM`):** в `rumap`, `rumap-core` и `rumap-android` работаем с тикетами в **Linear** (команда `RUM`, доступ через Linear MCP) с меткой репозитория (`repo › rumap`, `repo › rumap-core`, `repo › rumap-android`). Перед взятием задачи читай `ISSUE_TRACKER.md` целевого репозитория (условия старта, резервирование, статусы). В PR указывай `Fixes RUM-XX` (завершающий) или `Part of RUM-XX` (промежуточный). GitHub Issues остаются для старых задач и авто-триажа багов Benny (`Closes #N` / `Fixes #N`).
 - **Макеты и экраны до кода (`html_render`):** [workflow/ui-preview.md](workflow/ui-preview.md)
 - **E2E-стенд проверки VPN-подписок (`ssh home`):** [workflow/vpn-e2e-stand.md](workflow/vpn-e2e-stand.md) (`scripts/vpn-e2e-stand.py`)
 - **Агентская верификация приложений (`ssh home`):** [workflow/app-verification.md](workflow/app-verification.md) (`scripts/app-verify.py`)
