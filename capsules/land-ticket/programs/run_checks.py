@@ -132,6 +132,26 @@ def resolve_check_command(
     return command, extra_env
 
 
+def ensure_toolchain_path(env: dict[str, str]) -> None:
+    """Дописывает существующие каталоги тулчейнов в конец PATH, не перекрывая overrides."""
+    current = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    seen = {os.path.normpath(p) for p in current}
+    gopath = env.get("GOPATH") or os.environ.get("GOPATH") or str(Path.home() / "go")
+    candidates = (
+        Path("/usr/local/go/bin"),
+        Path(gopath) / "bin",
+        Path.home() / ".cargo" / "bin",
+        Path.home() / ".local" / "bin",
+    )
+    for candidate in candidates:
+        cand_str = str(candidate)
+        norm = os.path.normpath(cand_str)
+        if candidate.is_dir() and norm not in seen:
+            current.append(cand_str)
+            seen.add(norm)
+    env["PATH"] = os.pathsep.join(current)
+
+
 def main() -> int:
     input_path = sys.argv[1] if len(sys.argv) > 1 else os.environ["SKILLCACHE_INPUT"]
     with open(input_path, "r", encoding="utf-8") as f:
@@ -145,10 +165,11 @@ def main() -> int:
     check_command, extra_env = resolve_check_command(ticket_wt, check_command, effort_head_before)
     env = os.environ.copy()
     env.update(extra_env)
+    ensure_toolchain_path(env)
 
     start = time.monotonic()
     proc = subprocess.run(
-        ["bash", "-lc", check_command],
+        ["bash", "-c", check_command],
         cwd=ticket_wt,
         env=env,
         capture_output=True,

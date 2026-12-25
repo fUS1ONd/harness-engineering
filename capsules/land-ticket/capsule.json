@@ -3,7 +3,8 @@
   "description": "Подготовка и слияние готового тикета из временного worktree исполнителя в интеграционную ветку усилия: проверка чистоты и границ edge-case-hunter, rebase на ветку усилия, обязательные полные проверки (без silent skip) и либо подготовка ветки к PR в ветку усилия (merge_mode=pr_ready), либо локальный git merge --ff-only с очисткой (merge_mode=local_ff).",
   "bindings": {
     "effort_worktree": {
-      "description": "Абсолютный путь к worktree ветки усилия"
+      "description": "Абсолютный путь к worktree ветки усилия (обязателен для local_ff; в pr_ready опционален — при наличии origin база берётся с origin/<effort_branch>)",
+      "default": ""
     },
     "effort_branch": {
       "description": "Имя интеграционной ветки усилия (например, feat/my-effort)"
@@ -40,7 +41,7 @@
     "preflight_and_rebase": {
       "command": ["python3", "programs/preflight_and_rebase.py"],
       "check": ["python3", "-m", "py_compile", "programs/preflight_and_rebase.py"],
-      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "hunter_worktree", "hunter_test_file"],
+      "inputs": ["effort_worktree", "effort_branch", "ticket_worktree", "hunter_worktree", "hunter_test_file", "merge_mode"],
       "outputs": ["ticket_branch", "rebased_head", "effort_head_before", "commits_count"],
       "timeout_sec": 120,
       "retries": 0
@@ -75,13 +76,13 @@
       "id": "preflight_and_rebase",
       "type": "program",
       "program": "preflight_and_rebase",
-      "instruction": "Проверить чистоту effort_worktree и ticket_worktree (и границы hunter_worktree/hunter_test_file, если заданы), подтянуть effort_branch и сделать rebase ветки тикета поверх effort_branch. При падении устрани первопричину: при неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручная подмена output-биндингов запрещена."
+      "instruction": "Проверить чистоту ticket_worktree (и effort_worktree в local_ff или при отсутствии origin, а также границы hunter_worktree/hunter_test_file, если заданы), подтянуть effort_branch (в pr_ready при наличии origin — с origin/<effort_branch>, без локального effort_worktree) и сделать rebase ветки тикета поверх effort_branch. При падении устрани первопричину: при неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручная подмена output-биндингов запрещена."
     },
     {
       "id": "run_checks",
       "type": "program",
       "program": "run_checks",
-      "instruction": "Запустить обязательную непустую check_command в ticket_worktree без silent skip; при падении устрани первопричину (max 2 раунда ремонта, иначе эскалация). При неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручной проброс checks_passed и check_duration_sec запрещён."
+      "instruction": "Запустить обязательную проверку в ticket_worktree (явная check_command или пресет land_checks из orchestration-policy.json по origin-репо) без silent skip; при падении устрани первопричину (max 2 раунда ремонта, иначе эскалация). При неизменном HEAD выполни `skillcache-run continue --state <state_path>`; после нового коммита в ticket_worktree повтори land-ticket с начала. Ручной проброс checks_passed и check_duration_sec запрещён."
     },
     {
       "id": "ff_merge_and_cleanup",
@@ -100,7 +101,7 @@
     {
       "id": "settle_and_mark_done",
       "type": "nl",
-      "instruction": "Закрыть дочерний тред исполнителя через t3_thread_organize{action: \"settle\"}, прогнать live-verifier и при merge_mode=pr_ready открыть и влить PR тикета в effort_branch (затем подтянуть effort_worktree, удалить ticket_worktree и отметить Status: done)."
+      "instruction": "Закрыть дочерний тред исполнителя через t3_thread_organize{action: \"settle\"}, прогнать live-verifier и при merge_mode=pr_ready открыть и влить PR тикета в effort_branch (после мержа PR удалить ticket_worktree командой git worktree remove <ticket_wt> без --force, при наличии effort_worktree подтянуть его и отметить Status: done)."
     }
   ]
 }

@@ -20,6 +20,8 @@
     }
   ],
   "land_checks": {
-    "rumap/rumap": "make land-check"
+    "rumap/rumap": "make land-check",
+    "rumap/rumap-node": "make ci",
+    "rumap/rumap-core": "make fmt-check check race lint vuln"
   }
 }
