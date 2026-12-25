@@ -29,8 +29,6 @@ def main() -> int:
     with open(input_path, "r", encoding="utf-8") as f:
         inp = json.load(f)
 
-    effort_wt = str(Path(inp["effort_worktree"]).resolve())
-    effort_branch = inp["effort_branch"]
     ticket_wt = str(Path(inp["ticket_worktree"]).resolve())
     ticket_branch = inp["ticket_branch"]
     rebased_head = inp["rebased_head"]
@@ -59,6 +57,12 @@ def main() -> int:
             )
         )
         return 0
+
+    effort_wt_raw = (inp.get("effort_worktree") or "").strip()
+    if not effort_wt_raw:
+        raise RuntimeError("effort_worktree обязателен в режиме local_ff")
+    effort_wt = str(Path(effort_wt_raw).resolve())
+    effort_branch = inp["effort_branch"]
 
     current_branch = run_git(effort_wt, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
     if current_branch != effort_branch:

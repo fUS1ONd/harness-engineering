@@ -498,25 +498,71 @@ def read_ticket_head(ticket_worktree: str) -> str:
     return proc.stdout.strip() or "unknown"
 
 
+def resolve_git_common_dir(ticket_worktree: str) -> Path | None:
+    if not Path(ticket_worktree).is_dir():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", ticket_worktree, "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    common = Path(raw)
+    if not common.is_absolute():
+        common = Path(ticket_worktree).resolve() / common
+    return common.resolve()
+
+
 def reserve_state_file(capsule_name: str, bindings: dict[str, Any]) -> Path:
     effort_wt = bindings.get("effort_worktree")
     effort_branch = bindings.get("effort_branch")
     ticket_wt = bindings.get("ticket_worktree")
-    has_land_bindings = all(
-        isinstance(v, str) and v.strip() for v in (effort_wt, effort_branch, ticket_wt)
-    )
-    if has_land_bindings:
-        scratch_dir = Path(effort_wt).resolve() / ".scratch" / safe_branch_slug(effort_branch)
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        ticket_name = Path(ticket_wt).name or "ticket"
-        head = read_ticket_head(ticket_wt)
-        fd, raw_path = tempfile.mkstemp(
-            dir=str(scratch_dir),
-            prefix=f"land-{ticket_name}-{head[:12]}-",
-            suffix=".json",
+
+    effort_wt_str = effort_wt.strip() if isinstance(effort_wt, str) else ""
+    effort_branch_str = effort_branch.strip() if isinstance(effort_branch, str) else ""
+    ticket_wt_str = ticket_wt.strip() if isinstance(ticket_wt, str) else ""
+
+    if effort_branch_str and ticket_wt_str:
+        branch_for_slug = (
+            effort_branch_str[len("origin/"):]
+            if effort_branch_str.startswith("origin/")
+            else effort_branch_str
         )
-        os.close(fd)
-        return Path(raw_path).resolve()
+        branch_slug = safe_branch_slug(branch_for_slug)
+        ticket_name = Path(ticket_wt_str).name or "ticket"
+        head = read_ticket_head(ticket_wt_str)
+
+        if effort_wt_str and Path(effort_wt_str).is_dir():
+            scratch_dir = Path(effort_wt_str).resolve() / ".scratch" / branch_slug
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            fd, raw_path = tempfile.mkstemp(
+                dir=str(scratch_dir),
+                prefix=f"land-{ticket_name}-{head[:12]}-",
+                suffix=".json",
+            )
+            os.close(fd)
+            return Path(raw_path).resolve()
+
+        if not effort_wt_str:
+            common_dir = resolve_git_common_dir(ticket_wt_str)
+            if common_dir is not None:
+                state_dir = common_dir / "skillcache" / branch_slug
+                state_dir.mkdir(parents=True, exist_ok=True)
+                fd, raw_path = tempfile.mkstemp(
+                    dir=str(state_dir),
+                    prefix=f"land-{ticket_name}-{head[:12]}-",
+                    suffix=".json",
+                )
+                os.close(fd)
+                return Path(raw_path).resolve()
 
     fd, raw_path = tempfile.mkstemp(prefix=f"{capsule_name}-", suffix=".json")
     os.close(fd)

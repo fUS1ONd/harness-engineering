@@ -25,13 +25,14 @@ def main() -> int:
     with open(input_path, "r", encoding="utf-8") as f:
         inp = json.load(f)
 
-    effort_wt = str(Path(inp["effort_worktree"]).resolve())
-    effort_branch = inp["effort_branch"]
     ticket_wt = str(Path(inp["ticket_worktree"]).resolve())
     merged_head = inp["merged_head"]
     rebased_head = inp["rebased_head"]
     merge_mode = (inp.get("merge_mode") or "local_ff").strip()
     cleanup = bool(inp.get("cleanup", True))
+
+    if merge_mode not in ("local_ff", "pr_ready"):
+        raise RuntimeError(f"Неизвестный merge_mode='{merge_mode}' (ожидалось 'local_ff' или 'pr_ready')")
 
     if merge_mode == "pr_ready":
         head = run_git(ticket_wt, ["rev-parse", "HEAD"])
@@ -50,6 +51,12 @@ def main() -> int:
             raise RuntimeError("ticket_worktree содержит незакоммиченные правки tracked-файлов:\n" + "\n".join(tracked_dirty))
         print(json.dumps({"verified": True}, ensure_ascii=False))
         return 0
+
+    effort_wt_raw = (inp.get("effort_worktree") or "").strip()
+    if not effort_wt_raw:
+        raise RuntimeError("effort_worktree обязателен в режиме local_ff")
+    effort_wt = str(Path(effort_wt_raw).resolve())
+    effort_branch = inp["effort_branch"]
 
     if Path(ticket_wt).is_dir():
         ticket_head = run_git(ticket_wt, ["rev-parse", "HEAD"])
