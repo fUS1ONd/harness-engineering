@@ -27,6 +27,8 @@ GIT_OPERATION_MARKERS = (
     "CHERRY_PICK_HEAD",
     "BISECT_LOG",
 )
+CACHEDIR_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
+MAX_VALUABLE_IGNORED = 20
 
 
 def run_git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -206,6 +208,28 @@ def is_allowed_ignored(rel_path: str) -> bool:
     return Path(cleaned).name.endswith(".pyc")
 
 
+def is_safe_cargo_target(worktree: Path) -> bool:
+    if not (worktree / "Cargo.toml").is_file():
+        return False
+    target_dir = worktree / "target"
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return False
+    tag = target_dir / "CACHEDIR.TAG"
+    if tag.is_symlink() or not tag.is_file():
+        return False
+    try:
+        with tag.open("rb") as handle:
+            head = handle.read(len(CACHEDIR_TAG_SIGNATURE)).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not head.startswith(CACHEDIR_TAG_SIGNATURE):
+        return False
+    criterion = target_dir / "criterion"
+    if criterion.is_symlink() or criterion.exists():
+        return False
+    return True
+
+
 def git_dir_of(worktree: Path) -> Path | None:
     proc = run_git(worktree, "rev-parse", "--absolute-git-dir")
     if proc.returncode == 0 and proc.stdout.strip():
@@ -253,10 +277,10 @@ def git_cherry_info(repo: Path, base_branch: str, head: str) -> dict[str, Any]:
     }
 
 
-def status_info(worktree: Path) -> tuple[list[str], list[str], str | None]:
+def status_info(worktree: Path) -> tuple[list[str], list[str], bool, str | None]:
     dirty_proc = run_git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if dirty_proc.returncode != 0:
-        return [], [], (dirty_proc.stderr or dirty_proc.stdout).strip() or "git status failed"
+        return [], [], False, (dirty_proc.stderr or dirty_proc.stdout).strip() or "git status failed"
     dirty_records = [rec for rec in dirty_proc.stdout.split("\0") if rec]
 
     ignored_proc = run_git(
@@ -264,19 +288,71 @@ def status_info(worktree: Path) -> tuple[list[str], list[str], str | None]:
         "status",
         "--porcelain=v1",
         "-z",
-        "--ignored",
+        "--ignored=matching",
         "--untracked-files=all",
     )
     if ignored_proc.returncode != 0:
-        return [], [], (ignored_proc.stderr or ignored_proc.stdout).strip() or "git status --ignored failed"
+        return (
+            [],
+            [],
+            False,
+            (ignored_proc.stderr or ignored_proc.stdout).strip() or "git status --ignored failed",
+        )
+
     valuable_ignored: list[str] = []
+    truncated = False
+
+    def record_valuable(rel_path: str) -> bool:
+        nonlocal truncated
+        if len(valuable_ignored) < MAX_VALUABLE_IGNORED:
+            valuable_ignored.append(rel_path)
+            return True
+        truncated = True
+        return False
+
     for rec in ignored_proc.stdout.split("\0"):
         if not rec or not rec.startswith("!! "):
             continue
         path = rec[3:]
-        if not is_allowed_ignored(path):
-            valuable_ignored.append(path)
-    return dirty_records, valuable_ignored, None
+        if path.rstrip("/") == "target" and is_safe_cargo_target(worktree):
+            continue
+        if is_allowed_ignored(path):
+            continue
+        if path.endswith("/"):
+            dir_rel = path.rstrip("/")
+            full_dir = worktree / dir_rel
+            if full_dir.is_symlink():
+                if not record_valuable(dir_rel):
+                    break
+                continue
+            for dirpath, dirnames, filenames in os.walk(full_dir, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                for d in list(dirnames):
+                    sub_path = Path(dirpath) / d
+                    if sub_path.is_symlink():
+                        rel = sub_path.relative_to(worktree).as_posix()
+                        if not record_valuable(rel):
+                            break
+                        dirnames.remove(d)
+                    elif d in ("__pycache__", ".pytest_cache"):
+                        dirnames.remove(d)
+                if truncated:
+                    break
+                for fn in filenames:
+                    rel = (Path(dirpath) / fn).relative_to(worktree).as_posix()
+                    if not is_allowed_ignored(rel):
+                        if not record_valuable(rel):
+                            break
+                if truncated:
+                    break
+            if truncated:
+                break
+        else:
+            if not record_valuable(path):
+                break
+
+    return dirty_records, valuable_ignored, truncated, None
 
 
 def active_git_operations(git_dir: Path | None) -> list[str]:
@@ -330,7 +406,7 @@ def evaluate_worktree(
         reasons.append("missing_path")
         return reasons, extra
 
-    dirty, valuable_ignored, status_error = status_info(path)
+    dirty, valuable_ignored, valuable_ignored_truncated, status_error = status_info(path)
     if status_error:
         reasons.append("status_failed")
         extra["status_error"] = status_error
@@ -338,9 +414,11 @@ def evaluate_worktree(
         if dirty:
             reasons.append("dirty_worktree")
             extra["dirty_entries"] = len(dirty)
-        if valuable_ignored:
+        if valuable_ignored or valuable_ignored_truncated:
             reasons.append("valuable_ignored_files")
             extra["valuable_ignored"] = valuable_ignored
+            if valuable_ignored_truncated:
+                extra["valuable_ignored_truncated"] = True
 
     git_dir = git_dir_of(path)
     operations = active_git_operations(git_dir)
