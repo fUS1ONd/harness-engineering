@@ -33,16 +33,17 @@ scripts/worktree-audit.sh <путь_к_репо> --apply \
    как справка и **не** является основанием для удаления.
 4. Нет tracked/staged/untracked изменений и незавершённых Git-операций (`rebase-merge`,
    `rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `BISECT_LOG`).
-5. Среди ignored-файлов нет ценных данных: запрещено всё, кроме узкого allowlist
-   (`__pycache__/`, `.pytest_cache/`, `*.pyc`). `.scratch/`, `.env`, `*.local`, `*.pem`, `*.key`
-   и прочие секреты/черновики блокируют удаление.
+5. Среди ignored-файлов нет ценных данных. **Важно:** `git worktree remove` без `--force` в Git 2.43 молча удаляет ignored-файлы, поэтому аудит сам проверяет ignored-пути до вызова `git worktree remove` (через `git status --porcelain=v1 -z --ignored=matching --untracked-files=all` и обход `os.walk(..., followlinks=False)`). Запрещено всё, кроме узкого allowlist:
+   - Python-кеши: `__pycache__/`, `.pytest_cache/`, `*.pyc`.
+   - Cargo `target/` — **только** при одновременном выполнении всех условий: в корне worktree есть файл `Cargo.toml`, `target/` является обычным каталогом (не симлинком), внутри есть обычный файл `target/CACHEDIR.TAG` (не симлинк) с валидной сигнатурой `Signature: 8a477f597d28d172789f06886806bc55`, и отсутствует `target/criterion` (ни каталога/файла, ни симлинка — базовые замеры `criterion` защищены).
+   - `.scratch/` (включая `.scratch/land-*.json`), `.env`, `*.local`, `*.pem`, `*.key` и прочие секреты/черновики **никогда** не попадают в allowlist и всегда блокируют удаление. Симлинки внутри ignored-каталогов не разыменовываются и безопасно блокируют удаление.
 6. Worktree не `locked`.
 7. Возраст worktree не меньше `--min-age-hours`.
 8. Есть подтверждение `owner_settled` из `--settled-threads-json`; без него в `--apply`
    кандидат пропускается с причиной `owner_settled_unknown`. Автоудаление веток отключено:
    удаляется только worktree, локальная ветка остаётся.
 
-Удаление выполняется строго командой `git worktree remove <path>` **без `--force`**.
+Удаление выполняется строго командой `git worktree remove <path>` **без `--force`** (поскольку в Git 2.43 она молча стирает ignored-файлы, защита ценных ignored-путей целиком лежит на пункте 5 выше).
 
 ## Формат `--settled-threads-json`
 
@@ -63,8 +64,10 @@ scripts/worktree-audit.sh <путь_к_репо> --apply \
 Поля: `repo`, `base_branch`, `timestamp`, `candidates`, `skipped`, `errors`, `summary`.
 `candidates` — worktree, прошедшие механические защиты (в dry-run туда попадают и кандидаты с
 `owner_settled: false`; в `--apply` без подтверждения они уходят в `skipped` с причиной
-`owner_settled_unknown`). `summary` содержит `mode`, `total_worktrees`, `candidates`, `skipped`,
-`removed`, `errors`.
+`owner_settled_unknown`). В записях `skipped` список `valuable_ignored` ограничен первыми **20**
+путями (`MAX_VALUABLE_IGNORED = 20`); если ценных ignored-файлов больше 20, обход каталога
+останавливается досрочно и выставляется флаг `"valuable_ignored_truncated": true`. `summary`
+содержит `mode`, `total_worktrees`, `candidates`, `skipped`, `removed`, `errors`.
 
 ## Ежедневный read-only прогон через systemd
 

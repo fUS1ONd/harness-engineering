@@ -14,7 +14,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AUDIT = REPO_ROOT / "scripts" / "worktree-audit.sh"
-GITIGNORE = ".scratch/\n.env\n.env.*\n__pycache__/\n*.pyc\n.pytest_cache/\n"
+GITIGNORE = ".scratch/\n.env\n.env.*\n__pycache__/\n*.pyc\n.pytest_cache/\n/target\n"
+CACHEDIR_TAG_CONTENT = (
+    "Signature: 8a477f597d28d172789f06886806bc55\n"
+    "# This file is a cache directory tag created by cargo.\n"
+)
 
 
 def git(cwd: Path, *args: str, check: bool = True) -> str:
@@ -406,6 +410,190 @@ class WorktreeAuditTests(unittest.TestCase):
             self.assertEqual(len(report["candidates"]), 1)
             self.assertEqual(report["candidates"][0]["merge_proof"]["merged_pr"], 77)
             self.assertEqual(report["candidates"][0]["merge_proof"]["merged_pr_base"], "main")
+
+    def test_safe_cargo_target_allowed_and_removed_without_force(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo, _ = init_repo(base)
+            (repo / "Cargo.toml").write_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n", encoding="utf-8")
+            git(repo, "add", "Cargo.toml")
+            git(repo, "commit", "-m", "add Cargo.toml")
+            git(repo, "push", "origin", "main")
+
+            managed = base / "managed"
+            managed.mkdir()
+            wt = add_worktree(repo, managed, "wt-cargo-ok", branch="t3/cargo-ok")
+            age_worktree(wt)
+            target_dir = wt / "target"
+            (target_dir / "debug").mkdir(parents=True)
+            (target_dir / "CACHEDIR.TAG").write_text(CACHEDIR_TAG_CONTENT, encoding="utf-8")
+            (target_dir / "debug" / "a.o").write_bytes(b"\x7fELF")
+            settled = write_settled(base / "settled.json", [{"worktree": str(wt), "settled": True}])
+
+            dry = run_audit(repo, "--managed-root", str(managed), "--json")
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_report = json.loads(dry.stdout)
+            self.assertEqual(len(dry_report["candidates"]), 1)
+            self.assertEqual(dry_report["candidates"][0]["path"], str(wt.resolve()))
+
+            proc = run_audit(
+                repo,
+                "--managed-root",
+                str(managed),
+                "--settled-threads-json",
+                str(settled),
+                "--apply",
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertFalse(wt.exists())
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(report["summary"]["removed"], 1)
+            self.assertEqual(len(report["candidates"]), 1)
+            self.assertEqual(report["candidates"][0]["action"], "removed")
+
+    def test_unsafe_cargo_target_variants_block_apply(self) -> None:
+        cases = (
+            "no_cargo_toml",
+            "no_cachedir_tag",
+            "invalid_cachedir_tag",
+            "cachedir_tag_symlink",
+            "target_symlink",
+            "has_criterion_baseline",
+            "has_criterion_broken_symlink",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                repo, _ = init_repo(base)
+                if case != "no_cargo_toml":
+                    (repo / "Cargo.toml").write_text(
+                        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                        encoding="utf-8",
+                    )
+                    git(repo, "add", "Cargo.toml")
+                    git(repo, "commit", "-m", "add Cargo.toml")
+                    git(repo, "push", "origin", "main")
+
+                managed = base / "managed"
+                managed.mkdir()
+                wt = add_worktree(repo, managed, f"wt-{case}", branch=f"t3/{case}")
+                age_worktree(wt)
+
+                if case == "target_symlink":
+                    ext_target = base / "external-target"
+                    (ext_target / "debug").mkdir(parents=True)
+                    (ext_target / "CACHEDIR.TAG").write_text(CACHEDIR_TAG_CONTENT, encoding="utf-8")
+                    (ext_target / "debug" / "a.o").write_bytes(b"\x7fELF")
+                    os.symlink(ext_target, wt / "target")
+                else:
+                    target_dir = wt / "target"
+                    (target_dir / "debug").mkdir(parents=True)
+                    (target_dir / "debug" / "a.o").write_bytes(b"\x7fELF")
+                    if case == "no_cachedir_tag":
+                        pass
+                    elif case == "invalid_cachedir_tag":
+                        (target_dir / "CACHEDIR.TAG").write_text("not a valid signature\n", encoding="utf-8")
+                    elif case == "cachedir_tag_symlink":
+                        real_tag = base / "real-tag"
+                        real_tag.write_text(CACHEDIR_TAG_CONTENT, encoding="utf-8")
+                        os.symlink(real_tag, target_dir / "CACHEDIR.TAG")
+                    else:
+                        (target_dir / "CACHEDIR.TAG").write_text(CACHEDIR_TAG_CONTENT, encoding="utf-8")
+                        if case == "has_criterion_baseline":
+                            (target_dir / "criterion").mkdir()
+                            (target_dir / "criterion" / "base.json").write_text("{}", encoding="utf-8")
+                        elif case == "has_criterion_broken_symlink":
+                            os.symlink(base / "missing-criterion", target_dir / "criterion")
+
+                settled = write_settled(base / "settled.json", [{"worktree": str(wt), "settled": True}])
+                proc = run_audit(
+                    repo,
+                    "--managed-root",
+                    str(managed),
+                    "--settled-threads-json",
+                    str(settled),
+                    "--apply",
+                    "--json",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                report = json.loads(proc.stdout)
+                self.assertTrue(wt.is_dir())
+                self.assertEqual(report["candidates"], [])
+                self.assertEqual(report["summary"]["removed"], 0)
+                skipped = next(item for item in report["skipped"] if item["path"] == str(wt.resolve()))
+                self.assertIn("valuable_ignored_files", skipped["reasons"])
+                self.assertTrue(skipped.get("valuable_ignored"))
+
+    def test_valuable_ignored_truncated_at_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo, _ = init_repo(base)
+            managed = base / "managed"
+            managed.mkdir()
+            wt = add_worktree(repo, managed, "wt-many-ignored", branch="t3/many-ignored")
+            age_worktree(wt)
+
+            nested = wt / ".scratch" / "nested"
+            nested.mkdir(parents=True)
+            for idx in range(35):
+                (nested / f"file-{idx:02d}.txt").write_text(f"payload {idx}\n", encoding="utf-8")
+            (wt / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            settled = write_settled(base / "settled.json", [{"worktree": str(wt), "settled": True}])
+
+            proc = run_audit(
+                repo,
+                "--managed-root",
+                str(managed),
+                "--settled-threads-json",
+                str(settled),
+                "--apply",
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(wt.is_dir())
+            self.assertEqual(report["summary"]["removed"], 0)
+            skipped = next(item for item in report["skipped"] if item["path"] == str(wt.resolve()))
+            self.assertIn("valuable_ignored_files", skipped["reasons"])
+            self.assertEqual(len(skipped["valuable_ignored"]), 20)
+            self.assertTrue(skipped.get("valuable_ignored_truncated"))
+
+    def test_symlinks_inside_scratch_do_not_loop_and_block_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo, _ = init_repo(base)
+            managed = base / "managed"
+            managed.mkdir()
+            wt = add_worktree(repo, managed, "wt-symlinks", branch="t3/symlinks")
+            age_worktree(wt)
+
+            scratch = wt / ".scratch"
+            scratch.mkdir()
+            outside_file = base / "outside.txt"
+            outside_file.write_text("external\n", encoding="utf-8")
+            os.symlink(outside_file, scratch / "file-link")
+            os.symlink(scratch, scratch / "loop-dir")
+            settled = write_settled(base / "settled.json", [{"worktree": str(wt), "settled": True}])
+
+            proc = run_audit(
+                repo,
+                "--managed-root",
+                str(managed),
+                "--settled-threads-json",
+                str(settled),
+                "--apply",
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(wt.is_dir())
+            self.assertEqual(report["summary"]["removed"], 0)
+            skipped = next(item for item in report["skipped"] if item["path"] == str(wt.resolve()))
+            self.assertIn("valuable_ignored_files", skipped["reasons"])
+            self.assertIn(".scratch/file-link", skipped["valuable_ignored"])
+            self.assertIn(".scratch/loop-dir", skipped["valuable_ignored"])
 
 
 if __name__ == "__main__":
