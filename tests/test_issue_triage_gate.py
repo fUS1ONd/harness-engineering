@@ -956,7 +956,7 @@ class FixerSlotTest(GateTestCase):
         self.add_fixer("rumap/rumap", 20)
         self.add_fixer("rumap/rumap-core", 21)
 
-        self.scan(repos=("rumap/rumap", "rumap/rumap-android", "rumap/rumap-core"))
+        self.scan(repos=("rumap/rumap", "rumap/rumap-android", "rumap/rumap-core", "rumap/rumap-node"))
         in_progress_calls = [
             call for call in self.gh.calls
             if call[1:3] == ["issue", "list"] and "--label" in call
@@ -970,7 +970,10 @@ class FixerSlotTest(GateTestCase):
             for call in self.gh.calls
             if call[1:3] == ["issue", "list"] and "--label" in call
         ]
-        self.assertEqual(sorted(in_progress_repos), ["rumap/rumap-android", "rumap/rumap-core"])
+        self.assertEqual(
+            sorted(in_progress_repos),
+            ["rumap/rumap-android", "rumap/rumap-core", "rumap/rumap-node"],
+        )
 
 
 class ItemContextTest(GateTestCase):

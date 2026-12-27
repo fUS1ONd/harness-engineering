@@ -19,11 +19,13 @@ LOCAL_REPOS = {
     "rumap/rumap": "/root/rumap",
     "rumap/rumap-core": "/root/rumap-core",
     "rumap/rumap-android": "/root/rumap-android",
+    "rumap/rumap-node": "/root/rumap-node",
 }
 REPO_LINEAR_LABELS = {
     "rumap/rumap": "repo › rumap",
     "rumap/rumap-core": "repo › rumap-core",
     "rumap/rumap-android": "repo › rumap-android",
+    "rumap/rumap-node": "repo › rumap-node",
 }
 LINEAR_TEAM_KEY = "RUM"
 LOCK_DIR = Path("/tmp/pr-review-gate-locks")
@@ -79,7 +81,15 @@ NON_PROD_EXTS = {
 }
 SKIP_DIR_PARTS = {"docs", "doc", "research", ".github", "adr", "testdata"}
 SKIP_FILENAMES = {"license", "changelog", "readme", "codeowners", "go.sum", "package-lock.json", "yarn.lock"}
-AUTO_FILENAMES = {"go.mod", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "dockerfile"}
+AUTO_FILENAMES = {
+    "go.mod",
+    "cargo.toml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "dockerfile",
+}
 
 CRITICAL_PATH_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "rumap/rumap": (
@@ -102,6 +112,9 @@ CRITICAL_PATH_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
             r"(?i)(?:^|/)(?:jni|bridge|net|network|meter|store|db|dao|sync|auth|crypto|"
             r"tls|vpn|proxy|worker|service|scheduler|parser|protocol)(?:/|_|\.|$)"
         ),
+    ),
+    "rumap/rumap-node": (
+        re.compile(r"^crates/(?:node-core|node-platform|rumap-probe|rumap-wire|rumap-block)/src(?:/|$)"),
     ),
 }
 
@@ -136,6 +149,7 @@ REPO_TEST_HINTS = {
     "rumap/rumap": "go test ./... (по затронутым пакетам: go test -race ./path/...)",
     "rumap/rumap-core": "go test -race ./...",
     "rumap/rumap-android": "go test ./go/... && ./gradlew testDebugUnitTest",
+    "rumap/rumap-node": "cargo test --workspace",
 }
 
 
@@ -362,6 +376,8 @@ def is_test_or_generated_path(path: str) -> bool:
     if name in SKIP_FILENAMES or name.startswith("license"):
         return True
     if lower.endswith(("_test.go", ".pb.go", ".gen.go", ".generated.kt", ".generated.java")):
+        return True
+    if lower.endswith(".rs") and "tests" in parts[:-1]:
         return True
     if "/src/test/" in f"/{lower}" or "/src/androidtest/" in f"/{lower}":
         return True

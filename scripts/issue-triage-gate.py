@@ -14,6 +14,7 @@ LOCAL_REPOS = {
     "rumap/rumap": "/root/rumap",
     "rumap/rumap-android": "/root/rumap-android",
     "rumap/rumap-core": "/root/rumap-core",
+    "rumap/rumap-node": "/root/rumap-node",
 }
 
 MARKER = "<!-- benny-triage -->"

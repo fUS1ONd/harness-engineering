@@ -41,7 +41,7 @@ Benny запускает отдельный worktree-тред авто-фикс�
 
 ## Единый словарь меток `area:*`
 
-Во всех трёх репозиториях (`rumap/rumap`, `rumap/rumap-android`, `rumap/rumap-core`) заведён одинаковый набор:
+Во всех четырёх репозиториях (`rumap/rumap`, `rumap/rumap-android`, `rumap/rumap-core`, `rumap/rumap-node`) заведён одинаковый набор:
 
 | Метка | Цвет | Описание |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Benny запускает отдельный worktree-тред авто-фикс�
 Создание (идемпотентно, `--force` обновляет цвет и описание):
 
 ```bash
-for repo in rumap/rumap rumap/rumap-android rumap/rumap-core; do
+for repo in rumap/rumap rumap/rumap-android rumap/rumap-core rumap/rumap-node; do
   gh label create "area:ui"      --repo "$repo" --color 1d76db --description "UI / frontend / Compose screens" --force
   gh label create "area:android" --repo "$repo" --color 0e8a16 --description "Android app, JNI, platform integration" --force
   gh label create "area:backend" --repo "$repo" --color 5319e7 --description "Backend services, center, bot, workers" --force
@@ -66,7 +66,7 @@ done
 Проверка:
 
 ```bash
-for repo in rumap/rumap rumap/rumap-android rumap/rumap-core; do
+for repo in rumap/rumap rumap/rumap-android rumap/rumap-core rumap/rumap-node; do
   echo "=== $repo ==="
   gh label list --repo "$repo" --limit 100 --json name -q '.[].name' \
     | grep -E '^area:(ui|android|backend|core|vpn)$' | sort
@@ -81,7 +81,7 @@ done
 1. **Проставить repository-level секреты** (значения — из T3 Code webhook-задачи `Benny Issue Triage Gate`):
 
    ```bash
-   for repo in rumap/rumap rumap/rumap-android rumap/rumap-core; do
+   for repo in rumap/rumap rumap/rumap-android rumap/rumap-core rumap/rumap-node; do
      gh secret set T3_ISSUE_TRIAGE_WEBHOOK_URL    --repo "$repo" --body "<webhook_url>"
      gh secret set T3_ISSUE_TRIAGE_WEBHOOK_SECRET --repo "$repo" --body "<hmac_secret>"
    done
@@ -90,7 +90,7 @@ done
    Проверка:
 
    ```bash
-   for repo in rumap/rumap rumap/rumap-android rumap/rumap-core; do
+   for repo in rumap/rumap rumap/rumap-android rumap/rumap-core rumap/rumap-node; do
      echo "=== $repo ==="
      gh secret list --repo "$repo" | grep -E '^T3_ISSUE_TRIAGE_WEBHOOK_(URL|SECRET)'
    done
