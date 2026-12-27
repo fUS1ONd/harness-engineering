@@ -29,9 +29,9 @@
 3. Прошлый доверенный `edge-hunter:v1` завершился `fail` или `blocked` → `required` (`previous_edge_hunter_<result>`).
 4. Только документация, ассеты, тесты (`_test.go`, `src/test/`, `src/androidTest/`), codegen/lock-файлы → `skip` (`docs_tests_assets_only`).
 5. `.sql` / миграции → `required` (`migration_or_sql`).
-6. Критичные модули репозитория (в `rumap`: расчёты/БД/API/замер/воркеры/миграции; в `rumap-core`: пакеты ядра; в `rumap-android`: `go/*` и JNI/net/store/auth/worker/protocol в Kotlin) → `required` (`critical_module`).
+6. Критичные модули репозитория (в `rumap`: расчёты/БД/API/замер/воркеры/миграции; в `rumap-core`: пакеты ядра; в `rumap-android`: `go/*` и JNI/net/store/auth/worker/protocol в Kotlin; в `rumap-node`: `crates/*/src/*`) → `required` (`critical_module`).
 7. Не-критичные прод-файлы с рискованными конструкциями в добавленных строках (конкурентность/локи, SQL/транзакции, парсинг/крипто/HTTP/JNI, retry/deadline/lease/panic/recover или ≥5 строк ветвлений) → `required` (`risky_branching`).
-8. Остальные прод-файлы (UI-вёрстка, инструменты, `go.mod`, `build.gradle*`, `Dockerfile`) → `auto` (`non_critical_prod_change`). В режиме `auto` охотник вправе вернуть быстрый `SKIP` с причиной в теле ревью.
+8. Остальные прод-файлы (UI-вёрстка, инструменты, `go.mod`, `Cargo.toml`, `build.gradle*`, `Dockerfile`) → `auto` (`non_critical_prod_change`). В режиме `auto` охотник вправе вернуть быстрый `SKIP` с причиной в теле ревью.
 
 ## Формат секции `## Edge Cases` в GitHub review
 
@@ -121,6 +121,7 @@
        "rumap/rumap": "/root/rumap",
        "rumap/rumap-core": "/root/rumap-core",
        "rumap/rumap-android": "/root/rumap-android",
+       "rumap/rumap-node": "/root/rumap-node",
        "<org>/<repo>": "/root/<repo>",
    }
    ```

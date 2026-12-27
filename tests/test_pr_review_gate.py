@@ -242,6 +242,26 @@ class TestEdgeHunterClassifier(unittest.TestCase):
         self.assertEqual(res["edge_hunter_mode"], "auto")
         res2 = gate.classify_edge_hunter("rumap/rumap-core", ["go.mod"], "+require x v1.0.0")
         self.assertEqual(res2["edge_hunter_mode"], "auto")
+        res3 = gate.classify_edge_hunter("rumap/rumap-node", ["Cargo.toml"], "+tokio = \"1\"")
+        self.assertEqual(res3["edge_hunter_mode"], "auto")
+
+    def test_rumap_node_src_required_and_tests_skip(self):
+        res_src = gate.classify_edge_hunter(
+            "rumap/rumap-node",
+            ["crates/node-core/src/aimd.rs"],
+            "+let x = 1;",
+        )
+        self.assertEqual(res_src["edge_hunter_mode"], "required")
+        self.assertEqual(res_src["edge_hunter_reason"], "critical_module")
+        self.assertEqual(res_src["test_hint"], "cargo test --workspace")
+        res_tests = gate.classify_edge_hunter(
+            "rumap/rumap-node",
+            ["crates/rumap-block/tests/cli_and_check.rs", "Cargo.lock", "README.md"],
+            "+#[test] fn foo() {}",
+        )
+        self.assertEqual(res_tests["edge_hunter_mode"], "skip")
+        self.assertEqual(res_tests["edge_hunter_reason"], "docs_tests_assets_only")
+        self.assertEqual(gate.REPO_LINEAR_LABELS["rumap/rumap-node"], "repo › rumap-node")
 
     def test_diff_error_never_skips(self):
         res = gate.classify_edge_hunter(
