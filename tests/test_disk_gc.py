@@ -587,3 +587,22 @@ def test_worktree_audit_all_compatible_with_orchestration_preflight(tmp_path: Pa
     assert check is not None
     assert check["name"] == "worktree_audit_report"
     assert check["status"] == "PASS"
+
+
+def test_proc_scan_cache_throttles_rescans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def fake_scan(_proc_root: Path) -> set[str]:
+        nonlocal calls
+        calls += 1
+        return {f"/live/{calls}"}
+
+    monkeypatch.setattr(disk_gc, "scan_proc", fake_scan)
+    cache = disk_gc.ProcScanCache(tmp_path, initial={"/live/0"}, ttl_sec=10.0)
+    assert cache.get() == {"/live/0"}
+    assert cache.get() == {"/live/0"}
+    assert calls == 0
+    assert cache.get(force=True) == {"/live/1"}
+    assert calls == 1
+    assert cache.get() == {"/live/1"}
+    assert calls == 1
