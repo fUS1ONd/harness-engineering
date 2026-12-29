@@ -440,6 +440,21 @@ def _new_stats() -> dict[str, Any]:
     }
 
 
+class ProcScanCache:
+    def __init__(self, proc_root: Path, initial: set[str] | None = None, ttl_sec: float = 1.0) -> None:
+        self.proc_root = proc_root
+        self.ttl_sec = ttl_sec
+        self._paths = initial if initial is not None else scan_proc(proc_root)
+        self._scanned_at = time.monotonic()
+
+    def get(self, *, force: bool = False) -> set[str]:
+        now_m = time.monotonic()
+        if force or (now_m - self._scanned_at) >= self.ttl_sec:
+            self._paths = scan_proc(self.proc_root)
+            self._scanned_at = now_m
+        return self._paths
+
+
 def _act_on_entry(
     path: Path,
     *,
@@ -451,6 +466,8 @@ def _act_on_entry(
     stats: dict[str, Any],
     extra_live_paths: tuple[Path, ...] = (),
     extra_live_check: Callable[[], bool] | None = None,
+    proc_cache: ProcScanCache | None = None,
+    force_rescan: bool = False,
 ) -> bool:
     stats["candidates"] += 1
     stats["candidate_bytes"] += size_bytes
@@ -471,8 +488,8 @@ def _act_on_entry(
         stats["items"].append(item)
         return False
 
-    # Повторный скан /proc непосредственно перед удалением.
-    live_now = scan_proc(proc_root)
+    # Повторный скан /proc (кэшируемый для массовых циклов go/antigravity).
+    live_now = proc_cache.get(force=force_rescan) if proc_cache is not None else scan_proc(proc_root)
     if is_path_live(path, live_now) or any(is_path_live(p, live_now) for p in extra_live_paths):
         item["action"] = "skipped_live"
         stats["skipped_live"] += 1
@@ -510,7 +527,12 @@ def _extract_runner_name(cargo_target: Path, runner_root: Path) -> str | None:
     return rel.parts[0]
 
 
-def clean_rust_targets(cfg: GCConfig, live_paths: set[str], now: float) -> dict[str, Any]:
+def clean_rust_targets(
+    cfg: GCConfig,
+    live_paths: set[str],
+    now: float,
+    proc_cache: ProcScanCache | None = None,
+) -> dict[str, Any]:
     stats = _new_stats()
     seen: set[str] = set()
     entries: list[tuple[str, Path, str | None]] = []
@@ -602,11 +624,18 @@ def clean_rust_targets(cfg: GCConfig, live_paths: set[str], now: float) -> dict[
                 proc_root=cfg.proc_root,
                 stats=stats,
                 extra_live_check=busy_check,
+                proc_cache=proc_cache,
+                force_rescan=True,
             )
     return stats
 
 
-def clean_go_build_cache(cfg: GCConfig, live_paths: set[str], now: float) -> dict[str, Any]:
+def clean_go_build_cache(
+    cfg: GCConfig,
+    live_paths: set[str],
+    now: float,
+    proc_cache: ProcScanCache | None = None,
+) -> dict[str, Any]:
     stats = _new_stats()
     policy = (cfg.go_policy_override or GO_BUILD_POLICY)[cfg.pressure]
     high_gib, target_gib, min_age_h = policy
@@ -660,13 +689,20 @@ def clean_go_build_cache(cfg: GCConfig, live_paths: set[str], now: float) -> dic
                 apply=cfg.apply,
                 proc_root=cfg.proc_root,
                 stats=stats,
+                proc_cache=proc_cache,
+                force_rescan=False,
             )
             if removed or not cfg.apply:
                 projected -= size_bytes
     return stats
 
 
-def clean_tmp_allowlist(cfg: GCConfig, live_paths: set[str], now: float) -> dict[str, Any]:
+def clean_tmp_allowlist(
+    cfg: GCConfig,
+    live_paths: set[str],
+    now: float,
+    proc_cache: ProcScanCache | None = None,
+) -> dict[str, Any]:
     stats = _new_stats()
     if cfg.tmp_dir.is_symlink() or not cfg.tmp_dir.is_dir():
         return stats
@@ -700,6 +736,8 @@ def clean_tmp_allowlist(cfg: GCConfig, live_paths: set[str], now: float) -> dict
             apply=cfg.apply,
             proc_root=cfg.proc_root,
             stats=stats,
+            proc_cache=proc_cache,
+            force_rescan=True,
         )
     return stats
 
@@ -727,7 +765,12 @@ def _parse_docker_size(raw: str) -> int:
     return int(val * factors.get(unit, 1))
 
 
-def clean_docker(cfg: GCConfig, _live_paths: set[str], _now: float) -> dict[str, Any]:
+def clean_docker(
+    cfg: GCConfig,
+    _live_paths: set[str],
+    _now: float,
+    _proc_cache: ProcScanCache | None = None,
+) -> dict[str, Any]:
     stats = _new_stats()
     docker = cfg.docker_bin or shutil.which("docker")
     if not docker:
@@ -811,7 +854,12 @@ def clean_docker(cfg: GCConfig, _live_paths: set[str], _now: float) -> dict[str,
     return stats
 
 
-def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[str, Any]:
+def clean_antigravity(
+    cfg: GCConfig,
+    live_paths: set[str],
+    now: float,
+    proc_cache: ProcScanCache | None = None,
+) -> dict[str, Any]:
     stats = _new_stats()
     policy = AGY_POLICY[cfg.pressure]
     session_ttl_h = float(policy["session_h"] or 168.0)
@@ -917,6 +965,8 @@ def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[s
                         proc_root=cfg.proc_root,
                         stats=stats,
                         extra_live_paths=extras,
+                        proc_cache=proc_cache,
+                        force_rescan=False,
                     )
                 if sbrain is not None:
                     extras = tuple(conv_files)
@@ -929,6 +979,8 @@ def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[s
                         proc_root=cfg.proc_root,
                         stats=stats,
                         extra_live_paths=extras,
+                        proc_cache=proc_cache,
+                        force_rescan=False,
                     )
             elif artifact_ttl_h is not None and sbrain is not None:
                 cleaned_any = False
@@ -966,6 +1018,8 @@ def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[s
                         proc_root=cfg.proc_root,
                         stats=stats,
                         extra_live_paths=tuple(conv_files),
+                        proc_cache=proc_cache,
+                        force_rescan=False,
                     )
                     if removed:
                         # Не даём собственному удалению подкаталога омолодить mtime сессии.
@@ -1022,6 +1076,8 @@ def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[s
                     apply=cfg.apply,
                     proc_root=cfg.proc_root,
                     stats=stats,
+                    proc_cache=proc_cache,
+                    force_rescan=False,
                 )
     return stats
 
@@ -1040,6 +1096,7 @@ def _execute_cleaners(cfg: GCConfig) -> dict[str, Any]:
     now = cfg.now if cfg.now is not None else time.time()
     disk_before = disk_usage_stats(cfg.mount)
     live_paths = scan_proc(cfg.proc_root)
+    proc_cache = ProcScanCache(cfg.proc_root, initial=live_paths, ttl_sec=1.0)
 
     by_cleaner: dict[str, Any] = {}
     total_candidate_bytes = 0
@@ -1049,7 +1106,7 @@ def _execute_cleaners(cfg: GCConfig) -> dict[str, Any]:
     all_errors: list[str] = []
 
     for name in cfg.cleaners:
-        res = CLEANER_DISPATCH[name](cfg, live_paths, now)
+        res = CLEANER_DISPATCH[name](cfg, live_paths, now, proc_cache)
         by_cleaner[name] = res
         total_candidate_bytes += res["candidate_bytes"]
         total_reclaimed_bytes += res["reclaimed_bytes"]
