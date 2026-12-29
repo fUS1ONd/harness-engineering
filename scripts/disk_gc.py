@@ -890,6 +890,11 @@ def clean_antigravity(cfg: GCConfig, live_paths: set[str], now: float) -> dict[s
                 except OSError:
                     continue
                 conv_sizes[cf] = st.st_size
+                # SQLite обновляет .db-shm и пустой .db-wal даже при read-only сканировании.
+                if cf.name.endswith(".db-shm"):
+                    continue
+                if cf.name.endswith(".db-wal") and st.st_size == 0:
+                    continue
                 mtimes.append(st.st_mtime)
             brain_size = 0
             if sbrain is not None:

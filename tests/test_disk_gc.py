@@ -387,6 +387,21 @@ def test_antigravity_retention_7d_4d_2d_and_protects_metadata_and_live_sessions(
     _write_sized_file(brain / id_split / "notes.md", 256, now - 3600)
     _set_tree_mtime(brain / id_split, now - 3600)
 
+    # Read-only открытие SQLite трогает .db-shm и 0-байтный .db-wal — не должно омолаживать сессию
+    id_shm = "55555555-5555-5555-5555-555555555555"
+    _write_sized_file(conv / f"{id_shm}.db", 1024, now - 10 * 86400)
+    _write_sized_file(conv / f"{id_shm}.db-shm", 32768, now - 3600)
+    _write_sized_file(conv / f"{id_shm}.db-wal", 0, now - 3600)
+    _write_sized_file(brain / id_shm / "notes.md", 256, now - 10 * 86400)
+    _set_tree_mtime(brain / id_shm, now - 10 * 86400)
+
+    # Непустой свежий .db-wal — реальная незавершённая запись, защищаем сессию
+    id_wal = "66666666-6666-6666-6666-666666666666"
+    _write_sized_file(conv / f"{id_wal}.db", 1024, now - 10 * 86400)
+    _write_sized_file(conv / f"{id_wal}.db-wal", 4096, now - 3600)
+    _write_sized_file(brain / id_wal / "notes.md", 256, now - 10 * 86400)
+    _set_tree_mtime(brain / id_wal, now - 10 * 86400)
+
     # Метаданные и токены
     meta = agy / "conversation_summaries.db"
     tok = agy / "antigravity-oauth-token"
@@ -424,6 +439,12 @@ def test_antigravity_retention_7d_4d_2d_and_protects_metadata_and_live_sessions(
     assert (conv / f"{id_live}.db").exists()
     assert (brain / id_live).exists()
     assert (conv / f"{id_split}.db").exists()
+    assert not (conv / f"{id_shm}.db").exists()
+    assert not (conv / f"{id_shm}.db-shm").exists()
+    assert not (conv / f"{id_shm}.db-wal").exists()
+    assert not (brain / id_shm).exists()
+    assert (conv / f"{id_wal}.db").exists()
+    assert (brain / id_wal).exists()
     assert meta.exists() and tok.exists() and acp_tok.exists()
     assert cli_target.exists()
 
@@ -442,6 +463,12 @@ def test_antigravity_retention_7d_4d_2d_and_protects_metadata_and_live_sessions(
     assert not (brain / id_3d).exists()
     assert (conv / f"{id_live}.db").exists()
     assert (conv / f"{id_split}.db").exists()
+    assert not (conv / f"{id_shm}.db").exists()
+    assert not (conv / f"{id_shm}.db-shm").exists()
+    assert not (conv / f"{id_shm}.db-wal").exists()
+    assert not (brain / id_shm).exists()
+    assert (conv / f"{id_wal}.db").exists()
+    assert (brain / id_wal).exists()
     assert meta.exists() and tok.exists() and acp_tok.exists()
 
 
