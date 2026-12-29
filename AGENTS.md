@@ -11,10 +11,12 @@
   - Трекер и метки (Linear `RUM`, legacy GitHub Issues): `/root/rumap/ISSUE_TRACKER.md`
 - **`/root/rumap-core`** (`rumap/rumap-core`) — общее platform-independent Go-ядро (`AGENTS.md`, `CODING_STANDARDS.md`, `Makefile`).
   - Трекер и метки (Linear `RUM`, legacy GitHub Issues): `/root/rumap-core/ISSUE_TRACKER.md`
-- **`/root/rumap-node`** (`rumap/rumap-node`) — лёгкие клиентские Rust-узлы (`probe`, `wire`, далее `block`).
+- **`/root/rumap-node`** (`rumap/rumap-node`) — лёгкие клиентские Rust-узлы (`rumap-probe`, `rumap-wire`, `rumap-block`).
+  - Бинарники: `/root/rumap-node/crates/rumap-probe`, `/root/rumap-node/crates/rumap-wire`, `/root/rumap-node/crates/rumap-block` (общие крейты: `crates/node-core`, `crates/node-platform`)
   - Архитектура и команды: `/root/rumap-node/ARCHITECTURE.md`
   - Домен и словарь: `/root/rumap-node/GLOSSARY.md`
   - Стандарты Rust-кода и храповик комментариев: `/root/rumap-node/CODING_STANDARDS.md`
+  - Развёртывание и CI: `/root/rumap-node/deploy/README.md`, `/root/rumap-node/docs/ci.md`
   - Трекер и метки (Linear `RUM`, legacy GitHub Issues): `/root/rumap-node/ISSUE_TRACKER.md`
 - **`/root/rumap-android`** (`rumap/rumap-android`) — мобильная точка наблюдения Android (Go JNI + Kotlin/Compose).
   - Архитектура и карта модулей: `/root/rumap-android/ARCHITECTURE.md`
@@ -39,7 +41,7 @@
 
 ## Глобальные правила коммитов и контекста
 
-- Политика комментариев задаётся целевым репозиторием: в репозиториях `rumap`, `rumap-core` и `rumap-android` комментарии в коде запрещены AST-храповиками (кроме машинных директив компилятора/линтера и CGo-преамбулы), а архитектурные решения фиксируются в `docs/adr/`. В остальных проектах комментарии пиши на принятом в репо языке (если не задано — на русском) и только про неочевидное «почему».
+- Политика комментариев задаётся целевым репозиторием: в репозиториях `rumap`, `rumap-core`, `rumap-android` и `rumap-node` комментарии в коде запрещены храповиками (в Go/Kotlin — AST-проверками, кроме машинных директив компилятора/линтера и CGo-преамбулы; в Rust `rumap-node` — `scripts/check_comments.py` без исключений), а архитектурные решения фиксируются в `docs/adr/`. В остальных проектах комментарии пиши на принятом в репо языке (если не задано — на русском) и только про неочевидное «почему».
 - Никогда не указывать авторство ИИ в коммитах, комментариях и PR. Автора коммита не задавать флагами (берётся из `git config`).
 - Следить за контекстным окном и 5-часовыми / недельными лимитами через CLI `ctx` (`ctx` — окно текущей сессии + пулы `5h`/`7d`, `ctx -n` — точное число токенов, `ctx <id>` — контекст сабагента/треда). При достижении лимита окна (например, ~200k у оркестратора) передавать работу в новый тред; отработавшие дочерние треды T3 сразу закрывать через `t3_thread_organize{action: "settle"}`.
 - Вопросы владельцу по развилкам и интервью (`/grilling`, `/grill-me`, согласование плана/спеки) задавать через `ask_question`: 2–4 лаконичных варианта, первым — рекомендуемый с префиксом `(Recommended) `, без нумерации и без ручного пункта «Другое / напишу в Other» (поле свободного ввода встроено в карточку T3 Code). Тривиальные «да/нет» — коротким текстом в чате.
