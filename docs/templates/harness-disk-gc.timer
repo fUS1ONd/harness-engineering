@@ -1,0 +1,10 @@
+[Unit]
+Description=Запуск harness-disk-gc каждые 2 часа
+
+[Timer]
+OnCalendar=00/2:00:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

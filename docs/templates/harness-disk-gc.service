@@ -1,0 +1,9 @@
+[Unit]
+Description=Плановая очистка сборочных кешей и артефактов (harness-disk-gc)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+EnvironmentFile=-/etc/default/harness-disk-gc
+ExecStart=/bin/bash -c 'exec /root/harness-engineering/scripts/disk-gc.sh gc ${GC_MODE:---dry-run} --pressure normal --state-out /var/lib/harness-disk-gc/last-gc.json --log-out /var/log/harness-disk-gc.jsonl'

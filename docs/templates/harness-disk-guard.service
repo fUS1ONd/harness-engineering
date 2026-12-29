@@ -1,0 +1,9 @@
+[Unit]
+Description=Предохранитель диска (auto-GC при >=85%%, аварийный при >=90%%)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+EnvironmentFile=-/etc/default/harness-disk-gc
+ExecStart=/bin/bash -c 'exec /root/harness-engineering/scripts/disk-gc.sh guard ${GUARD_MODE:---apply} --warn-pct 75 --high-pct 85 --emergency-pct 90 --state-out /var/lib/harness-disk-gc/last-status.json --log-out /var/log/harness-disk-gc.jsonl'
