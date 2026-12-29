@@ -1,6 +1,7 @@
 [Unit]
-Description=Read-only аудит временных worktree harness-engineering
+Description=Read-only аудит временных worktree harness-engineering (5 репозиториев)
 
 [Service]
 Type=oneshot
-ExecStart=/root/harness-engineering/scripts/worktree-audit.sh /root/rumap --json --report-out %h/.local/state/harness-engineering/worktree-audit.json
+Environment=HOME=/root
+ExecStart=/root/harness-engineering/scripts/worktree-audit-all.sh --report-out /root/.local/state/harness-engineering/worktree-audit.json
