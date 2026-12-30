@@ -16,10 +16,12 @@ from app_verify.core import StandError
 from app_verify.debug_hooks import (
     ACTION_VERIFICATION_COMMAND,
     COMMAND_SET_CENTER_URL,
+    COMMAND_SIMULATE_RUNTIME,
     DEFAULT_DEBUG_PACKAGE,
     DEBUG_RECEIVER_CLASS,
     MOCK_PRESETS,
     NAVIGATE_TARGETS,
+    SIMULATE_RUNTIME_ACTIONS,
     WIRE_COMMANDS,
     DebugHooksClient,
     build_broadcast_command,
@@ -199,17 +201,10 @@ class BroadcastCommandTests(unittest.TestCase):
                 {
                     "home",
                     "main",
-                    "check",
                     "settings",
                     "region",
-                    "anchors",
                     "diaglog",
-                    "benchmark",
-                    "calibration",
-                    "calibration_advanced",
                     "update",
-                    "advanced",
-                    "help",
                     "battery_onboarding",
                     "region_onboarding",
                     "mandatory_update",
@@ -223,13 +218,54 @@ class BroadcastCommandTests(unittest.TestCase):
                     "clear",
                     "none",
                     "offline",
+                    "degraded",
                     "degraded_cellular",
                     "vpn_active",
+                    "care_pause",
                     "center_sync_error",
+                    "disabled_protocols",
                 }
             ),
         )
+        self.assertEqual(
+            SIMULATE_RUNTIME_ACTIONS,
+            frozenset({"complete_onboarding", "set_context", "set_channel", "set_power"}),
+        )
+        self.assertIn(COMMAND_SIMULATE_RUNTIME, WIRE_COMMANDS)
         self.assertEqual(ACTION_VERIFICATION_COMMAND, "ru.rumap.android.debug.VERIFICATION_COMMAND")
+
+    def test_removed_legacy_targets_are_rejected(self) -> None:
+        for removed in ("check", "anchors", "benchmark", "calibration", "calibration_advanced", "advanced", "help"):
+            with self.subTest(target=removed):
+                with self.assertRaises(StandError):
+                    build_broadcast_command("navigate", adb_bin="adb", target=removed)
+
+    def test_simulate_runtime_builds_extras_and_rejects_unknown_action_or_extra(self) -> None:
+        cmd = build_broadcast_command(
+            "simulate-runtime",
+            adb_bin="adb",
+            action="set_context",
+            runtime_extras={"region_iso": "RU-MOW", "roaming": False},
+        )
+        remote = shlex.split(cmd[-1])
+        self.assertEqual(
+            remote[-12:],
+            [
+                "--es", "command", "simulate_runtime",
+                "--es", "action", "set_context",
+                "--es", "region_iso", "RU-MOW",
+                "--es", "roaming", "false",
+            ],
+        )
+        with self.assertRaises(StandError):
+            build_broadcast_command("simulate_runtime", adb_bin="adb", action="unknown_action")
+        with self.assertRaises(StandError):
+            build_broadcast_command(
+                "simulate_runtime",
+                adb_bin="adb",
+                action="set_power",
+                runtime_extras={"unknown_key": "1"},
+            )
 
 
 class BroadcastParsingTests(unittest.TestCase):
@@ -280,17 +316,32 @@ class DebugHooksClientTests(unittest.TestCase):
         runner = _FakeRunner(
             CommandResult(
                 returncode=0,
-                stdout=_broadcast_stdout({"ok": True, "command": "navigate", "detail": "check"}).encode(),
+                stdout=_broadcast_stdout({"ok": True, "command": "navigate", "detail": "settings"}).encode(),
             )
         )
         client = DebugHooksClient(adb_bin="adb", device="emulator-5554", runner=runner)
-        res = client.navigate("check")
+        res = client.navigate("settings")
         self.assertTrue(res.ok)
         self.assertEqual(res.command, "navigate")
-        self.assertEqual(res.detail, "check")
+        self.assertEqual(res.detail, "settings")
         self.assertEqual(res.broadcast_result, -1)
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(runner.calls[0][:2], ["adb", "-s"])
+
+    def test_simulate_runtime_client_and_cli(self) -> None:
+        runner = _FakeRunner(
+            CommandResult(
+                returncode=0,
+                stdout=_broadcast_stdout({"ok": True, "command": "simulate_runtime", "detail": "complete_onboarding"}).encode(),
+            )
+        )
+        client = DebugHooksClient(adb_bin="adb", device="emulator-5554", runner=runner)
+        res = client.simulate_runtime("complete_onboarding", region_iso="RU-MOW")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.command, "simulate_runtime")
+        remote = shlex.split(runner.calls[0][-1])
+        self.assertIn("complete_onboarding", remote)
+        self.assertIn("RU-MOW", remote)
 
     def test_mock_state_returns_diagnostics(self) -> None:
         diagnostics = {"mock_preset": "vpn_active", "screen": {"active_screen": "home"}}

@@ -31,10 +31,12 @@ from .vpn_clients import HappSigillError, SUBSCRIPTION_URL_ENV, VpnClientsManage
 
 PACKAGE = DEFAULT_DEBUG_PACKAGE
 SCENARIOS = (
-    "cellular-phases", "wifi-cellular", "wifi-toggle", "manual-check",
+    "cellular-phases", "wifi-cellular", "wifi-toggle", "two-tab-ui",
     "koala-accept-all", "koala-excluded", "doze-resume", "cold-start", "happ",
 )
-PRERELEASE_SCENARIOS = ("profile-matrix", "calibration-yota-rst", "calibration-cgnat-cap")
+PRERELEASE_SCENARIOS = (
+    "profile-matrix", "pps-pacer", "frame-discard", "sync-overhead", "store-v5-migration",
+)
 ALL_SCENARIOS = (*SCENARIOS, *PRERELEASE_SCENARIOS)
 PROFILE_MATRIX_CHAIN = ("off", "soft", "yota-rst", "tls-reset", "half-bs", "hard", "down", "off")
 _POLICY_CANONICAL = {
@@ -92,36 +94,54 @@ VALID_POINTS_FAILURE_KINDS = frozenset(
     {"none", "silent_timeout", "fast_reject", "intercepted", "local_error", ""}
 )
 VPN_CONFLICTS = {"VPN_BLOCKED", "VPN_LEAK"}
-RECHECK = "Проверить статус сети"
-HOME_RECHECK = "Проверить снова"
-ROUND_MESSAGE = "раунд проверки ориентиров"
-MANUAL_CLASSES = ("Широкая", "Точечная", "Нет в белых списках")
-MANUAL_ERRORS = (
-    "наблюдение не запущено",
-    "Не удалось запустить ручную проверку",
-    "резолв доменов разрешён только через честный Wi-Fi",
-    "Достигнут временный лимит проверок",
-    "Режим сети изменился во время проверки",
-    "Время ожидания проверки истекло",
+VPN_CONFLICT_LABELS = (
+    "Конфликт VPN",
+    "Сотовая сеть перекрыта VPN",
+    "Обнаружена утечка в VPN",
+    "Настройки VPN",
 )
-MANUAL_ATTEMPTS = 4
-MANUAL_IN_PROGRESS_LABELS = ("Проверяем…", "Отменить")
-MANUAL_IN_PROGRESS_TIMEOUT_S = 330.0
-MANUAL_RETAP_INTERVAL_S = 6.0
-MANUAL_MAX_SUBMIT_TAPS = 3
+RECHECK = "Проверить сеть снова"
+HOME_RECHECK = "Проверить сеть снова"
+RECHECK_LABELS = ("Проверить сеть снова", "Проверить снова", "Проверить статус сети")
+HOME_RECHECK_LABELS = ("Проверить сеть снова", "Проверить снова")
+REGION_SEARCH_LABELS = ("Поиск региона", "Поиск региона или округа")
+ROUND_MESSAGE = "раунд проверки ориентиров"
 START = "Запустить"
-STOP_CALIBRATION = "Остановить"
-CALIBRATION_START_LABELS = ("Подобрать скорость", "Запустить калибровку", "Повторить")
-_CALIBRATION_RUNNING_STATES = frozenset({"running", "in_progress", "active", "started"})
-_CALIBRATION_OUTCOME_ALIASES = {
-    "ceilingreached": "CeilingReached",
-    "thresholdfound": "ThresholdFound",
-    "failed": "Failed",
-    "aborted": "Aborted",
-    "cancelled": "Cancelled",
-    "canceled": "Cancelled",
-}
-AIMD_LOAD_KEYS = ("effective_cap", "current_rate", "rate", "pacing_rps", "concurrency", "tcp_cap")
+START_LABELS = ("Возобновить наблюдение", "Возобновить замеры", "Запустить")
+TWO_TAB_NAV_LABELS = ("Главная", "Настройки")
+REMOVED_UI_MARKERS = (
+    "Автокалибровка",
+    "Бенчмарк",
+    "Ручные ориентиры",
+    "Кошелёк",
+    "fd_fuse",
+)
+REMOVED_EXACT_TAB_LABELS = frozenset({"Проверка", "Калибровка", "Бенчмарк", "Ориентиры"})
+TWO_TAB_MOCK_PRESETS = (
+    "offline",
+    "degraded",
+    "vpn_active",
+    "care_pause",
+    "center_sync_error",
+    "disabled_protocols",
+)
+PPS_MAX_RATE_CEILING = 20.0
+STORE_V6_REQUIRED_TABLES = frozenset({
+    "store_meta",
+    "node_tasks",
+    "node_tasks_meta",
+    "observation_outbox",
+    "anchors_cache",
+})
+STORE_V6_FORBIDDEN_LEGACY_TABLES = frozenset({
+    "wallet_state",
+    "operator_profiles",
+    "calibration_targets_pool",
+    "candidates_cache",
+    "scan_state",
+    "scan_contexts",
+})
+AIMD_LOAD_KEYS = ("pps", "effective_cap", "current_rate", "rate", "pacing_rps", "concurrency", "max_rate")
 DEFAULT_CGNAT_PRESSURE = CgnatCapOptions(
     cgnat_max_tuples=4,
     cgnat_over_action="delay",
@@ -458,15 +478,17 @@ class Matrix:
         return {row["ts"] for row in self.rounds()}
 
     def nudge_recheck(self) -> bool:
-        """Ручной recheck обходит 30-секундный дебаунс OFF-фазы; жмём не чаще NUDGE_INTERVAL_S."""
+        """Ручной recheck на главном экране, если доступна кнопка повторной проверки."""
         now = time.monotonic()
         if self.last_nudge_at is not None and now - self.last_nudge_at < NUDGE_INTERVAL_S:
             return False
         self.last_nudge_at = now
-        position = self.ui_element(self.screen(), RECHECK)
+        tree = self.screen()
+        position = next((pos for label in RECHECK_LABELS if (pos := self.ui_element(tree, label)) is not None), None)
         if position is None:
-            self.debug.navigate("check")
-            position = self.ui_element(self.screen(), RECHECK)
+            self.debug.navigate("home")
+            tree = self.screen()
+            position = next((pos for label in RECHECK_LABELS if (pos := self.ui_element(tree, label)) is not None), None)
         if position is None:
             self.metrics["recheck_nudge_missed"] = self.metrics.get("recheck_nudge_missed", 0) + 1
             return False
@@ -493,7 +515,7 @@ class Matrix:
             if clear_cellular and runtime.get("network_conflict") == "CELLULAR_UNAVAILABLE" and cellular_clears < 2:
                 cellular_clears += 1
                 self.clear_conflict()
-                self.debug.navigate("check")
+                self.debug.navigate("home")
                 runtime = self.diagnostics()
             if (
                 nudge and "OFF" not in allowed and runtime.get("phase") == "OFF"
@@ -567,9 +589,15 @@ class Matrix:
         self.metrics.setdefault("networks", []).append(self.metrics["last_network"])
 
     def recheck(self) -> None:
-        self.tap(RECHECK)
-        self.last_nudge_at = time.monotonic()
-        self.metrics["recheck_button"] = RECHECK
+        tree = self.screen()
+        for label in RECHECK_LABELS:
+            position = self.ui_element(tree, label)
+            if position is not None:
+                self.tap_at(position)
+                self.last_nudge_at = time.monotonic()
+                self.metrics["recheck_button"] = label
+                return
+        self.metrics["recheck_skipped"] = True
 
     def clear_conflict(self) -> None:
         runtime = self.diagnostics()
@@ -578,7 +606,7 @@ class Matrix:
             return
         self.metrics.setdefault("cleared_conflicts", []).append(conflict)
         self.debug.navigate("home")
-        self.tap(HOME_RECHECK)
+        self.tap_any(*HOME_RECHECK_LABELS)
         self.wait(
             lambda: self.diagnostics().get("network_conflict") == "NONE",
             f"«{HOME_RECHECK}» не снял конфликт {conflict}",
@@ -588,7 +616,7 @@ class Matrix:
         self.profile("off", wifi)
         self.clear_conflict()
         before = self.cursor()
-        self.debug.navigate("check")
+        self.debug.navigate("home")
         runtime = self.diagnostics()
         if runtime.get("phase") == "OFF" and runtime.get("network_conflict") == "NONE":
             self.recheck()
@@ -659,115 +687,67 @@ class Matrix:
             self.network("soft", wifi)
             self.phase("SOFT", before, timeout=toggle_timeout, nudge=True)
 
-    def manual_allowed(self) -> bool:
-        runtime = self.diagnostics()
-        if not (
-            runtime.get("work_status") == "RUNNING" and runtime.get("phase") in ("SOFT", "HARD")
-            and runtime.get("network_conflict") == "NONE"
-        ):
-            return False
-        tree = self.screen()
-        return self.ui_element(tree, RECHECK) is None and self.ui_element(tree, "Проверить") is not None
+    def _assert_no_removed_ui(self, screen_name: str, tree: str) -> None:
+        texts = self._ui_texts(tree)
+        for text in texts:
+            stripped = text.strip()
+            require(
+                stripped not in REMOVED_EXACT_TAB_LABELS,
+                f"Экран {screen_name}: обнаружен вырезанный элемент UI «{stripped}»",
+            )
+            for marker in REMOVED_UI_MARKERS:
+                require(
+                    marker.lower() not in stripped.lower(),
+                    f"Экран {screen_name}: обнаружен вырезанный маркер UI «{marker}» в «{stripped}»",
+                )
 
-    def manual_outcome_from_tree(self, tree: str) -> tuple[str, str] | None:
-        if f'text="{self.manual_target}"' in tree:
-            label = next((label for label in MANUAL_CLASSES if f'text="{label}"' in tree), None)
-            if label:
-                return "result", label
-        error = next((line for line in tree.splitlines() if any(marker in line for marker in MANUAL_ERRORS)), None)
-        if error:
-            match = re.search(r'text=("(?:[^"\\]|\\.)*")', error)
-            return "error", json.loads(match.group(1)) if match else error
-        return None
-
-    def manual_outcome(self) -> tuple[str, str] | None:
-        return self.manual_outcome_from_tree(self.screen())
-
-    def wait_manual_outcome(self) -> tuple[str, str]:
-        base_timeout = self.phase_timeout
-        progress_timeout = max(base_timeout, MANUAL_IN_PROGRESS_TIMEOUT_S) if base_timeout >= 30 else base_timeout
-        retap_interval = min(MANUAL_RETAP_INTERVAL_S, base_timeout / 3)
-        started_at = time.monotonic()
-        last_tap_at = started_at
-        submit_taps = 1
-        seen_progress = False
-        while True:
-            tree = self.screen()
-            outcome = self.manual_outcome_from_tree(tree)
-            if outcome is not None:
-                return outcome
-            if any(f'text="{label}"' in tree for label in MANUAL_IN_PROGRESS_LABELS):
-                seen_progress = True
-            now = time.monotonic()
-            deadline = started_at + (progress_timeout if seen_progress else base_timeout)
-            if now >= deadline:
-                raise StandError(f"Нет завершённого результата ручной проверки {self.manual_target}")
-            if not seen_progress and submit_taps < MANUAL_MAX_SUBMIT_TAPS and now - last_tap_at >= retap_interval:
-                position = self.ui_element(tree, "Проверить")
-                if position is not None:
-                    self.tap_at(position)
-                    submit_taps += 1
-                    last_tap_at = time.monotonic()
-                    self.metrics["manual_submit_retaps"] = self.metrics.get("manual_submit_retaps", 0) + 1
-            remaining = max(0.0, deadline - time.monotonic())
-            step = min(2.0, remaining)
-            if not seen_progress and submit_taps < MANUAL_MAX_SUBMIT_TAPS:
-                step = min(step, max(0.0, retap_interval - (time.monotonic() - last_tap_at)))
-            time.sleep(step)
-
-    def stop_calibration_if_running(self) -> bool:
-        """Останавливает фоновую автокалибровку, если она временно поставила orchestrator на паузу."""
-        self.debug.navigate("calibration")
+    def two_tab_ui(self) -> None:
+        self.baseline()
+        checked_targets: list[str] = []
+        checked_presets: list[str] = []
         try:
-            position = self.ui_element(self.screen(), STOP_CALIBRATION)
-            if position is None:
-                return False
-            self.tap_at(position)
-            self.metrics["stopped_calibration"] = self.metrics.get("stopped_calibration", 0) + 1
-            return True
-        finally:
-            self.debug.navigate("check")
+            self.debug.navigate("home")
+            home_tree = self.screen()
+            require(bool(home_tree.strip()), "Экран home вернул пустой UI dump")
+            home_texts = self._ui_texts(home_tree)
+            for tab_label in TWO_TAB_NAV_LABELS:
+                require(
+                    any(tab_label in val for val in home_texts),
+                    f"На экране home отсутствует вкладка 2-вкладочного UI «{tab_label}»",
+                )
+            self._assert_no_removed_ui("home", home_tree)
+            checked_targets.append("home")
 
-    def manual_check(self) -> None:
-        wifi = "on" if is_domain_target(self.manual_target) else "off"
-        self.metrics["manual_wifi"] = wifi
-        self.baseline(wifi)
-        before = self.cursor()
-        self.profile("soft", wifi)
-        self.recheck()
-        self.phase("SOFT", before, nudge=True)
-        self.stop_calibration_if_running()
-        self.debug.navigate("check")
-        self.wait(self.manual_allowed, "Ручная проверка не стала доступна в фазе SOFT")
-        self.tap("77.73.236.0/24, IP или домен")
-        self.type_text(self.manual_target)
-        self.press("BACK")
-        errors = []
-        for attempt in range(1, MANUAL_ATTEMPTS + 1):
-            self.wait(self.manual_allowed, "Ручная проверка не стала доступна в фазе SOFT")
-            if f'text="{self.manual_target}"' not in self.screen():
-                self.tap("77.73.236.0/24, IP или домен")
-                self.type_text(self.manual_target)
-                self.press("BACK")
-            self.metrics["manual_attempts"] = attempt
-            self.tap("Проверить")
-            if attempt > 1:
-                time.sleep(min(1.0, self.phase_timeout))
-            kind, value = self.wait_manual_outcome()
-            if kind == "result":
-                self.metrics["manual_result"] = {"target": self.manual_target, "class": value}
-                return
-            errors.append({"attempt": attempt, "error": value, "diag_tail": self.diag_tail()})
-            self.metrics["manual_errors"] = errors
-            if attempt < MANUAL_ATTEMPTS:
-                if "наблюдение не запущено" in value:
-                    before = self.cursor()
-                    self.stop_calibration_if_running()
-                    self.phase("SOFT", before, nudge=True)
-                elif self.diagnostics().get("phase") != "SOFT":
-                    before = self.cursor()
-                    self.phase("SOFT", before, nudge=True)
-        raise StandError(f"Ручная проверка {self.manual_target} вернула ошибку: {errors[-1]['error']}")
+            self.debug.navigate("settings")
+            settings_tree = self.screen()
+            require(bool(settings_tree.strip()), "Экран settings вернул пустой UI dump")
+            self._assert_no_removed_ui("settings", settings_tree)
+            checked_targets.append("settings")
+
+            for target in ("region", "diaglog", "update"):
+                self.debug.navigate(target)
+                checked_targets.append(target)
+
+            self.debug.navigate("home")
+            for preset in TWO_TAB_MOCK_PRESETS:
+                self.debug.mock_state(preset)
+                snapshot = self.debug.dump_diagnostics().diagnostics
+                require(
+                    isinstance(snapshot, dict) and snapshot.get("mock_preset") == preset,
+                    f"Debug mock-пресет {preset!r} не отразился в dump-diagnostics",
+                )
+                checked_presets.append(preset)
+        finally:
+            try:
+                self.debug.mock_state("clear")
+            except Exception as exc:
+                self.metrics["mock_clear_error"] = str(exc)
+            try:
+                self.debug.navigate("home")
+            except Exception as exc:
+                self.metrics["navigate_home_error"] = str(exc)
+        self.metrics["checked_targets"] = checked_targets
+        self.metrics["checked_presets"] = checked_presets
 
     def subscription(self) -> str:
         if not self.url:
@@ -809,7 +789,7 @@ class Matrix:
         self.koala(excluded=False)
         self.profile("soft", "off", vpn=True)
         self.adapter.launch(PACKAGE)
-        self.debug.navigate("check")
+        self.debug.navigate("home")
 
         def conflict() -> str | None:
             runtime = self.diagnostics()
@@ -820,7 +800,7 @@ class Matrix:
 
         code = self.wait(conflict, "Приложение не зафиксировало VPN_BLOCKED или VPN_LEAK")
         self.metrics["conflict"] = code
-        self.require_visible("Настройки VPN")
+        self.require_visible_any(*VPN_CONFLICT_LABELS)
         fresh = [row for row in self.rounds() if row["ts"] not in before]
         self.metrics["rounds"] = fresh[-5:]
         blocked = [row for row in fresh if row["fields"].get("blocked_by") == f"network_conflict:{code}"]
@@ -828,6 +808,17 @@ class Matrix:
 
     def require_visible(self, label: str) -> None:
         self.wait(lambda: self.ui_element(self.screen(), label), f"На экране нет «{label}»", timeout=20)
+
+    def require_visible_any(self, *labels: str) -> str:
+        def find() -> str | None:
+            tree = self.screen()
+            for label in labels:
+                if self.ui_element(tree, label) is not None:
+                    return label
+            return None
+
+        joined = " / ".join(f"«{label}»" for label in labels)
+        return self.wait(find, f"На экране нет {joined}", timeout=20)
 
     def koala_excluded(self) -> None:
         self.baseline("on")
@@ -888,9 +879,9 @@ class Matrix:
         if not restored:
             # Продукт не восстанавливает наблюдение при запуске Activity после force-stop: запускаем вручную.
             self.debug.navigate("home")
-            self.tap(START)
-            self.metrics["start_button"] = START
-            self.wait(lambda: self.diagnostics().get("work_status") == "RUNNING", "Наблюдение не запустилось после «Запустить»", timeout=30)
+            button = self.tap_any(*START_LABELS)
+            self.metrics["start_button"] = button
+            self.wait(lambda: self.diagnostics().get("work_status") == "RUNNING", "Наблюдение не запустилось после запуска", timeout=30)
         self.require_landmarks(self.phase("SOFT", before, nudge=True))
 
     def happ(self) -> None:
@@ -909,7 +900,7 @@ class Matrix:
         before = self.cursor()
         self.profile("soft", "off", vpn=True)
         self.adapter.launch(PACKAGE)
-        self.debug.navigate("check")
+        self.debug.navigate("home")
         self.wait(
             lambda: self.diagnostics().get("network_conflict") in VPN_CONFLICTS,
             "Happ без исключения: отсутствует VPN-конфликт",
@@ -1249,8 +1240,9 @@ class Matrix:
                     events_before = len(fetch_events())
                     self.profile(prof, "off")
                     if step_idx == 0 or prev_prof == "off":
-                        self.debug.navigate("check")
-                        if self.ui_element(self.screen(), RECHECK) is not None:
+                        self.debug.navigate("home")
+                        tree = self.screen()
+                        if any(self.ui_element(tree, lbl) is not None for lbl in RECHECK_LABELS):
                             self.recheck()
 
                     last_mismatch: str | None = None
@@ -1375,98 +1367,6 @@ class Matrix:
         return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
     @staticmethod
-    def _normalize_calibration_outcome(value: Any) -> str | None:
-        if not isinstance(value, str):
-            return None
-        stripped = value.strip()
-        if not stripped:
-            return None
-        compact = re.sub(r"[\s_-]+", "", stripped).lower()
-        return _CALIBRATION_OUTCOME_ALIASES.get(compact, stripped)
-
-    @staticmethod
-    def _is_calibration_running(runtime: dict[str, Any]) -> bool:
-        cal = runtime.get("calibration")
-        if isinstance(cal, dict):
-            if cal.get("running") is True:
-                return True
-            state = str(cal.get("status") or cal.get("state") or "").strip().lower()
-            if state in _CALIBRATION_RUNNING_STATES:
-                return True
-        if runtime.get("calibration_running") is True:
-            return True
-        top_state = str(runtime.get("calibration_status") or "").strip().lower()
-        return top_state in _CALIBRATION_RUNNING_STATES
-
-    @classmethod
-    def _extract_calibration_state(
-        cls,
-        runtime: dict[str, Any],
-        cal_rows: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        cal = runtime.get("calibration") if isinstance(runtime.get("calibration"), dict) else {}
-        outcome = cls._normalize_calibration_outcome(
-            cal.get("outcome")
-            or cal.get("calibration_outcome")
-            or cal.get("result")
-            or runtime.get("calibration_outcome")
-        )
-        load_profile = (
-            cal.get("load_profile")
-            or cal.get("loadProfile")
-            or runtime.get("load_profile")
-            or runtime.get("loadProfile")
-        )
-        fast_reject_as_pass = (
-            cal["fast_reject_as_pass"]
-            if "fast_reject_as_pass" in cal
-            else runtime.get("fast_reject_as_pass")
-        )
-        run_id = (
-            cal.get("run_id")
-            or cal.get("id")
-            or cal.get("completed_at")
-            or runtime.get("calibration_completed_at")
-        )
-
-        for row in reversed(cal_rows):
-            fields = row.get("fields") if isinstance(row.get("fields"), dict) else row
-            if outcome is None:
-                outcome = cls._normalize_calibration_outcome(
-                    fields.get("outcome")
-                    or fields.get("calibration_outcome")
-                    or fields.get("result")
-                    or row.get("outcome")
-                )
-            if load_profile is None:
-                load_profile = fields.get("load_profile") or fields.get("loadProfile")
-            if fast_reject_as_pass is None and "fast_reject_as_pass" in fields:
-                fast_reject_as_pass = fields.get("fast_reject_as_pass")
-            if run_id is None and row.get("ts") is not None:
-                run_id = row.get("ts")
-
-        return {
-            "outcome": outcome,
-            "load_profile": load_profile,
-            "fast_reject_as_pass": fast_reject_as_pass,
-            "run_id": run_id,
-            "cal": cal,
-        }
-
-    @classmethod
-    def _validate_load_profile(cls, load_profile: Any, *, scenario: str) -> int | float:
-        require(
-            isinstance(load_profile, dict),
-            f"Сценарий {scenario}: отсутствует валидный LoadProfile",
-        )
-        tcp_cap = load_profile["tcp_cap"] if "tcp_cap" in load_profile else load_profile.get("tcpCap")
-        require(
-            cls._is_numeric(tcp_cap) and tcp_cap > 0,
-            f"Сценарий {scenario}: невалидный LoadProfile.tcp_cap={tcp_cap!r} (ожидалось > 0)",
-        )
-        return tcp_cap
-
-    @staticmethod
     def _is_false_pass_probe(entry: dict[str, Any]) -> bool:
         fk = str(entry.get("failure_kind") or entry.get("failureKind") or "").strip().lower()
         if fk != "fast_reject":
@@ -1488,25 +1388,14 @@ class Matrix:
         *,
         scenario: str,
         runtime: dict[str, Any],
-        state: dict[str, Any],
         fresh_rows: list[dict[str, Any]],
-        fresh_points: list[dict[str, Any]],
+        fresh_points: list[dict[str, Any]] = (),
     ) -> int:
         counters: list[tuple[str, Any]] = []
-        if state.get("fast_reject_as_pass") is not None:
-            counters.append(("calibration.fast_reject_as_pass", state["fast_reject_as_pass"]))
         if "fast_reject_as_pass" in runtime:
             counters.append(("runtime.fast_reject_as_pass", runtime["fast_reject_as_pass"]))
 
         false_pass_sources: list[str] = []
-        cal = state.get("cal") if isinstance(state.get("cal"), dict) else {}
-        for list_key in ("probes", "samples", "events"):
-            items = cal.get(list_key)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict) and cls._is_false_pass_probe(item):
-                        false_pass_sources.append(f"calibration.{list_key}")
-
         for row in fresh_rows:
             fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
             if "fast_reject_as_pass" in fields:
@@ -1537,151 +1426,22 @@ class Matrix:
         )
         return max_counter
 
-    def _start_calibration_if_needed(self) -> bool:
-        """Запускает калибровку на экране `calibration`, если она ещё не выполняется."""
-        if self._is_calibration_running(self.diagnostics()):
-            return True
-
-        def find_or_running() -> tuple[str, tuple[int, int] | None] | None:
-            if self._is_calibration_running(self.diagnostics()):
-                return ("__already_running__", None)
-            tree = self.screen()
-            for label in CALIBRATION_START_LABELS:
-                position = self.ui_element(tree, label)
-                if position is not None:
-                    return (label, position)
-            return None
-
-        joined = " / ".join(f"«{label}»" for label in CALIBRATION_START_LABELS)
-        label, position = self.wait(find_or_running, f"На экране нет элемента {joined}", timeout=20)
-        if position is None:
-            return True
-        self.tap_at(position)
-        self.metrics["calibration_start_button"] = label
-        return False
-
-    def _run_calibration_and_validate(
-        self,
-        *,
-        scenario: str,
-        expected_outcome: str,
-        check_fast_reject: bool = False,
-    ) -> dict[str, Any]:
-        if self.stop_calibration_if_running():
-            self.wait(
-                lambda: not self._is_calibration_running(self.diagnostics()),
-                f"Сценарий {scenario}: предыдущая калибровка не остановилась",
-            )
-        before_ts, before_len = self._diag_cursor()
-        before_points_len = (
-            len(_fetch_points_v2_events(self.points_v2_url))
-            if (check_fast_reject and self.points_v2_url)
-            else 0
-        )
-        self.debug.navigate("calibration")
-        pre_runtime = self.diagnostics()
-        before_cal_rows = [
-            row for row in self._fresh_diag_rows(before_ts, before_len)
-            if row.get("category") == "calibration"
-        ]
-        before_state = self._extract_calibration_state(pre_runtime, before_cal_rows)
-        seen_running = self._start_calibration_if_needed()
-
-        last_error: str | None = None
-
-        def completed() -> dict[str, Any] | None:
-            nonlocal seen_running, last_error
-            runtime = self.diagnostics()
-            if self._is_calibration_running(runtime):
-                seen_running = True
-                return None
-            fresh_rows = self._fresh_diag_rows(before_ts, before_len)
-            cal_rows = [row for row in fresh_rows if row.get("category") == "calibration"]
-            state = self._extract_calibration_state(runtime, cal_rows)
-            if not state["outcome"]:
-                last_error = f"Сценарий {scenario}: калибровка завершилась без calibration_outcome"
-                return None
-            if (
-                not seen_running
-                and not cal_rows
-                and before_state["outcome"] is not None
-                and state == before_state
-            ):
-                return None
-            return {"runtime": runtime, "state": state, "fresh_rows": fresh_rows}
-
-        try:
-            result = self.wait(completed, f"Сценарий {scenario}: калибровка не завершилась в отведённое время")
-        except StandError as exc:
-            if last_error:
-                raise StandError(last_error) from exc
-            raise
-
-        state = result["state"]
-        outcome = state["outcome"]
+    @staticmethod
+    def _ensure_no_wallet_artifacts(scenario: str, fresh_rows: list[dict[str, Any]]) -> None:
+        wallet_hits: list[str] = []
+        for row in fresh_rows:
+            category = str(row.get("category") or "").strip().lower()
+            msg = str(row.get("msg") or "").strip().lower()
+            if "wallet" in category or "wallet" in msg:
+                wallet_hits.append(f"{category}:{msg}")
+            fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+            for key in fields:
+                if "wallet" in str(key).lower():
+                    wallet_hits.append(f"field:{key}")
         require(
-            outcome == expected_outcome,
-            f"Сценарий {scenario}: ожидался исход калибровки {expected_outcome}, получено {outcome!r}",
+            not wallet_hits,
+            f"Сценарий {scenario}: обнаружены устаревшие артефакты Wallet в diag.log ({', '.join(wallet_hits[:5])})",
         )
-        tcp_cap = self._validate_load_profile(state["load_profile"], scenario=scenario)
-        self.metrics["calibration_outcome"] = outcome
-        self.metrics["load_profile"] = state["load_profile"]
-        self.metrics["tcp_cap"] = tcp_cap
-
-        if check_fast_reject:
-            fresh_points = (
-                _fetch_points_v2_events(self.points_v2_url)[before_points_len:]
-                if self.points_v2_url
-                else []
-            )
-            self.metrics["fast_reject_as_pass"] = self._ensure_no_fast_reject_as_pass(
-                scenario=scenario,
-                runtime=result["runtime"],
-                state=state,
-                fresh_rows=result["fresh_rows"],
-                fresh_points=fresh_points,
-            )
-
-        return {
-            "runtime": result["runtime"],
-            "state": state,
-            "outcome": outcome,
-            "load_profile": state["load_profile"],
-            "tcp_cap": tcp_cap,
-            "fresh_rows": result["fresh_rows"],
-        }
-
-    def calibration_yota_rst(self) -> None:
-        step_label = "setup"
-        try:
-            self.clear_conflict()
-            self.profile("yota-rst", "off")
-            step_label = "calibration"
-            self._run_calibration_and_validate(
-                scenario="calibration-yota-rst",
-                expected_outcome="CeilingReached",
-                check_fast_reject=True,
-            )
-            step_label = "stability"
-            stability = self.collect_stability()
-            self.metrics["stability"] = stability
-            if stability["status"] != "pass":
-                raise StandError(
-                    f"Сценарий calibration-yota-rst: обнаружены crash/ANR "
-                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
-                )
-        except MatrixInterrupted:
-            raise
-        except Exception:
-            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
-                "calibration-yota-rst", step_label=step_label,
-            )
-            raise
-        finally:
-            try:
-                self.net.reset()
-            except Exception as exc:
-                self.metrics["calibration_yota_rst_reset_error"] = str(exc)
 
     @classmethod
     def _extract_channel_health(
@@ -1703,18 +1463,19 @@ class Matrix:
     def _extract_aimd_snapshot(
         cls,
         runtime: dict[str, Any],
-        cal_state: dict[str, Any],
         fresh_rows: list[dict[str, Any]],
     ) -> dict[str, Any]:
         aimd = runtime.get("aimd") if isinstance(runtime.get("aimd"), dict) else {}
-        aimd_rows = [row for row in fresh_rows if row.get("category") == "aimd"]
-        latest_aimd_fields: dict[str, Any] = {}
-        if aimd_rows:
-            last = aimd_rows[-1]
-            latest_aimd_fields = last.get("fields") if isinstance(last.get("fields"), dict) else last
-        load_profile = cal_state.get("load_profile") if isinstance(cal_state.get("load_profile"), dict) else {}
+        pacer_rows = [
+            row for row in fresh_rows
+            if row.get("category") == "aimd" or row.get("msg") == "pacer_rate"
+        ]
+        latest_pacer_fields: dict[str, Any] = {}
+        if pacer_rows:
+            last = pacer_rows[-1]
+            latest_pacer_fields = last.get("fields") if isinstance(last.get("fields"), dict) else last
 
-        sources = (aimd, latest_aimd_fields, runtime, load_profile)
+        sources = (latest_pacer_fields, aimd, runtime)
         rates: dict[str, float] = {}
         for key in AIMD_LOAD_KEYS:
             for src in sources:
@@ -1723,7 +1484,7 @@ class Matrix:
                     break
 
         backoff_count: int | None = None
-        for src in (aimd, latest_aimd_fields):
+        for src in (aimd, latest_pacer_fields):
             if "backoff_count" in src and cls._is_numeric(src["backoff_count"]):
                 backoff_count = int(src["backoff_count"])
                 break
@@ -1739,8 +1500,9 @@ class Matrix:
             "throttled",
             "reducing",
             "multiplicative_decrease",
+            "aimd_dec",
         })
-        degradation_keywords = ("degrad", "backoff", "throttl", "reduc", "decrease")
+        degradation_keywords = ("degrad", "backoff", "throttl", "reduc", "decrease", "aimd_dec")
 
         def is_degradation_label(value: Any) -> bool:
             if not isinstance(value, str):
@@ -1752,14 +1514,14 @@ class Matrix:
 
         row_degraded = False
         seen_max_rates: dict[str, float] = {}
-        for row in aimd_rows:
+        for row in pacer_rows:
             fields = row.get("fields") if isinstance(row.get("fields"), dict) else row
             if row.get("degraded") is True or fields.get("degraded") is True:
                 row_degraded = True
             row_backoff = fields.get("backoff_count", row.get("backoff_count"))
             if cls._is_numeric(row_backoff) and int(row_backoff) > 0:
                 row_degraded = True
-            for key in ("event", "action", "state"):
+            for key in ("reason", "event", "action", "state"):
                 if is_degradation_label(fields.get(key)) or is_degradation_label(row.get(key)):
                     row_degraded = True
             for key in AIMD_LOAD_KEYS:
@@ -1771,12 +1533,13 @@ class Matrix:
                         seen_max_rates[key] = max(seen_max_rates.get(key, val), val)
 
         state_str = str(
-            aimd.get("state")
+            latest_pacer_fields.get("reason")
+            or aimd.get("state")
             or aimd.get("event")
             or aimd.get("action")
-            or latest_aimd_fields.get("state")
-            or latest_aimd_fields.get("event")
-            or latest_aimd_fields.get("action")
+            or latest_pacer_fields.get("state")
+            or latest_pacer_fields.get("event")
+            or latest_pacer_fields.get("action")
             or ""
         ).strip().lower()
         aimd_degraded = (
@@ -1799,42 +1562,52 @@ class Matrix:
         for key in AIMD_LOAD_KEYS:
             if key in before_rates and key in after_rates and after_rates[key] < before_rates[key]:
                 return {"metric": key, "before": before_rates[key], "after": after_rates[key]}
-        if (
-            "effective_cap" in after_rates
-            and "tcp_cap" in before_rates
-            and after_rates["effective_cap"] < before_rates["tcp_cap"]
-        ):
-            return {
-                "metric": "effective_cap_vs_tcp_cap",
-                "before": before_rates["tcp_cap"],
-                "after": after_rates["effective_cap"],
-            }
         return None
 
-    def calibration_cgnat_cap(self, *, pressure_options: CgnatCapOptions | None = None) -> None:
+    def pps_pacer(self, *, pressure_options: CgnatCapOptions | None = None) -> None:
         step_label = "setup"
         try:
             self.clear_conflict()
-            self.profile("cgnat-cap", "off")
-            step_label = "calibration"
-            cal_result = self._run_calibration_and_validate(
-                scenario="calibration-cgnat-cap",
-                expected_outcome="ThresholdFound",
+            diag_ts, diag_len = self._diag_cursor()
+            self.profile("yota-rst", "off")
+            step_label = "yota-rst-pps"
+
+            def pacer_active() -> dict[str, Any] | None:
+                runtime = self.diagnostics()
+                fresh = self._fresh_diag_rows(diag_ts, diag_len)
+                pacer_rows = [row for row in fresh if row.get("msg") == "pacer_rate"]
+                if not pacer_rows:
+                    return None
+                return {"runtime": runtime, "fresh_rows": fresh, "pacer_rows": pacer_rows}
+
+            active = self.wait(
+                pacer_active,
+                "Сценарий pps-pacer: отсутствуют события pacer_rate в diag.log под yota-rst",
             )
-            self.wait(
-                lambda: self.diagnostics().get("work_status") == "RUNNING",
-                "Сценарий calibration-cgnat-cap: наблюдение не вернулось в RUNNING после калибровки",
+            self._ensure_no_wallet_artifacts("pps-pacer", active["fresh_rows"])
+            self._ensure_no_fast_reject_as_pass(
+                scenario="pps-pacer",
+                runtime=active["runtime"],
+                fresh_rows=active["fresh_rows"],
             )
-            before_runtime = self.diagnostics()
-            before_aimd = self._extract_aimd_snapshot(before_runtime, cal_result["state"], [])
+            for row in active["pacer_rows"]:
+                fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+                max_rate = fields.get("max_rate")
+                if self._is_numeric(max_rate):
+                    require(
+                        0 < float(max_rate) <= PPS_MAX_RATE_CEILING,
+                        f"Сценарий pps-pacer: max_rate={max_rate!r} вне допустимого (0, {PPS_MAX_RATE_CEILING}]",
+                    )
+
+            before_aimd = self._extract_aimd_snapshot(active["runtime"], active["fresh_rows"])
             require(
                 bool(before_aimd["rates"]),
-                "Сценарий calibration-cgnat-cap: не удалось зафиксировать исходную нагрузку/темп AIMD",
+                "Сценарий pps-pacer: не удалось зафиксировать исходный темп PPS/AIMD",
             )
             self.metrics["aimd_before"] = before_aimd
 
             step_label = "aimd-pressure"
-            diag_ts, diag_len = self._diag_cursor()
+            pressure_ts, pressure_len = self._diag_cursor()
             self.profile("cgnat-cap", "off", cgnat_cap=pressure_options or DEFAULT_CGNAT_PRESSURE)
 
             last_aimd_error: str | None = None
@@ -1842,28 +1615,26 @@ class Matrix:
             def aimd_reacted() -> dict[str, Any] | None:
                 nonlocal last_aimd_error
                 runtime = self.diagnostics()
-                fresh_rows = self._fresh_diag_rows(diag_ts, diag_len)
+                fresh_rows = self._fresh_diag_rows(pressure_ts, pressure_len)
                 fresh_rounds = [
                     row for row in fresh_rows
                     if row.get("category") == "phase" and row.get("msg") == ROUND_MESSAGE
                 ]
                 latest_round_fields = fresh_rounds[-1].get("fields") if fresh_rounds else None
                 channel_health = self._extract_channel_health(runtime, latest_round_fields)
-                after_aimd = self._extract_aimd_snapshot(runtime, cal_result["state"], fresh_rows)
+                after_aimd = self._extract_aimd_snapshot(runtime, fresh_rows)
                 backoff_increased = (
                     after_aimd["backoff_count"] is not None
                     and after_aimd["backoff_count"] > (before_aimd["backoff_count"] or 0)
                 )
                 degraded = channel_health == "Degraded" or after_aimd["aimd_degraded"] or backoff_increased
                 if not degraded:
-                    last_aimd_error = (
-                        "Сценарий calibration-cgnat-cap: не зафиксирована деградация белых канареек или событие AIMD"
-                    )
+                    last_aimd_error = "Сценарий pps-pacer: не зафиксирована деградация канала или aimd_dec"
                     return None
                 reduction = self._find_load_reduction(before_aimd["rates"], after_aimd["rates"])
                 if reduction is None:
                     last_aimd_error = (
-                        f"Сценарий calibration-cgnat-cap: AIMD не снизил нагрузку "
+                        f"Сценарий pps-pacer: AIMD не снизил темп "
                         f"(before={before_aimd['rates']}, after={after_aimd['rates']})"
                     )
                     return None
@@ -1877,7 +1648,7 @@ class Matrix:
             try:
                 backoff = self.wait(
                     aimd_reacted,
-                    "Сценарий calibration-cgnat-cap: AIMD не отреагировал на деградацию белых канареек",
+                    "Сценарий pps-pacer: AIMD не отреагировал на давление cgnat-cap",
                 )
             except StandError as exc:
                 if last_aimd_error:
@@ -1889,7 +1660,7 @@ class Matrix:
             work_status = backoff["runtime"].get("work_status")
             require(
                 work_status == "RUNNING",
-                f"Сценарий calibration-cgnat-cap: приложение ушло в паузу при деградации (work_status={work_status!r})",
+                f"Сценарий pps-pacer: приложение ушло в паузу при деградации (work_status={work_status!r})",
             )
 
             step_label = "aimd-recovery"
@@ -1904,19 +1675,15 @@ class Matrix:
                 runtime = self.diagnostics()
                 if runtime.get("network_conflict") != "NONE":
                     last_recovery_error = (
-                        f"Сценарий calibration-cgnat-cap: конфликт сети при восстановлении "
-                        f"({runtime.get('network_conflict')})"
+                        f"Сценарий pps-pacer: конфликт сети при восстановлении ({runtime.get('network_conflict')})"
                     )
                     return None
-                work_status_now = runtime.get("work_status")
-                if work_status_now != "RUNNING":
+                if runtime.get("work_status") != "RUNNING":
                     last_recovery_error = (
-                        f"Сценарий calibration-cgnat-cap: приложение ушло в паузу после ослабления давления "
-                        f"(work_status={work_status_now!r})"
+                        f"Сценарий pps-pacer: приложение ушло в паузу после восстановления "
+                        f"(work_status={runtime.get('work_status')!r})"
                     )
                     return None
-                if runtime.get("phase") == "OFF" and self.nudge_recheck():
-                    runtime = self.diagnostics()
                 fresh_rounds = [
                     row for row in self.rounds()
                     if row["ts"] not in recovery_rounds_before and not row.get("fields", {}).get("blocked_by")
@@ -1926,20 +1693,21 @@ class Matrix:
                 channel_health = self._extract_channel_health(runtime, latest_fields)
                 if channel_health != "Healthy":
                     last_recovery_error = (
-                        f"Сценарий calibration-cgnat-cap: канал не восстановился до Healthy (health={channel_health!r})"
+                        f"Сценарий pps-pacer: канал не восстановился до Healthy (health={channel_health!r})"
                     )
                     return None
-                if not fresh_rounds and not any(row.get("category") in {"phase", "aimd"} for row in fresh_rows):
-                    last_recovery_error = (
-                        "Сценарий calibration-cgnat-cap: промер/AIMD не продолжили работу после восстановления"
-                    )
+                if not fresh_rounds and not any(
+                    row.get("msg") == "pacer_rate" or row.get("category") in {"phase", "aimd"}
+                    for row in fresh_rows
+                ):
+                    last_recovery_error = "Сценарий pps-pacer: промер/пейсер не продолжили работу после восстановления"
                     return None
                 return {"runtime": runtime, "health": channel_health, "fresh_rounds": len(fresh_rounds)}
 
             try:
                 rec = self.wait(
                     recovered,
-                    "Сценарий calibration-cgnat-cap: канал не восстановился после ослабления давления",
+                    "Сценарий pps-pacer: канал не восстановился после ослабления давления",
                 )
             except StandError as exc:
                 if last_recovery_error:
@@ -1954,21 +1722,253 @@ class Matrix:
             self.metrics["stability"] = stability
             if stability["status"] != "pass":
                 raise StandError(
-                    f"Сценарий calibration-cgnat-cap: обнаружены crash/ANR "
+                    f"Сценарий pps-pacer: обнаружены crash/ANR "
                     f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
                 )
         except MatrixInterrupted:
             raise
         except Exception:
             self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
-                "calibration-cgnat-cap", step_label=step_label,
+                "pps-pacer", step_label=step_label,
             )
             raise
         finally:
             try:
                 self.net.reset()
             except Exception as exc:
-                self.metrics["calibration_cgnat_cap_reset_error"] = str(exc)
+                self.metrics["pps_pacer_reset_error"] = str(exc)
+
+    def frame_discard(self) -> None:
+        step_label = "setup"
+        try:
+            self.baseline()
+            before_soft = self.cursor()
+            self.profile("soft", "off")
+            self.phase("SOFT", before_soft, nudge=True)
+
+            step_label = "filtered-to-off"
+            diag_ts, diag_len = self._diag_cursor()
+            before_off = self.cursor()
+            self.profile("off", "off")
+            self.phase("OFF", before_off, nudge=True)
+
+            def discard_observed() -> dict[str, Any] | None:
+                fresh = self._fresh_diag_rows(diag_ts, diag_len)
+                discards = [
+                    row for row in fresh
+                    if row.get("category") == "phase" and row.get("msg") == "frame_discard"
+                ]
+                if not discards:
+                    return None
+                return {"fresh": fresh, "discards": discards}
+
+            res = self.wait(
+                discard_observed,
+                "Сценарий frame-discard: не зафиксировано событие frame_discard при переходе filtered → off",
+            )
+            discards = res["discards"]
+            policy_discards = [
+                row for row in discards
+                if str((row.get("fields") or {}).get("reason") or "").strip().lower() == "policy_changed"
+            ]
+            require(
+                bool(policy_discards),
+                "Сценарий frame-discard: среди событий frame_discard отсутствует reason=policy_changed",
+            )
+            last_discard_idx = max(
+                idx for idx, row in enumerate(res["fresh"])
+                if row.get("msg") == "frame_discard"
+            )
+            leaked_commits = [
+                row for row in res["fresh"][last_discard_idx + 1:]
+                if row.get("category") == "phase" and row.get("msg") == "frame_commit"
+            ]
+            require(
+                not leaked_commits,
+                f"Сценарий frame-discard: обнаружен frame_commit после сброса рамки в OFF ({len(leaked_commits)})",
+            )
+            self.metrics["frame_discards"] = [row.get("fields") or {} for row in policy_discards]
+            self.metrics["leaked_commits"] = len(leaked_commits)
+
+            step_label = "stability"
+            stability = self.collect_stability()
+            self.metrics["stability"] = stability
+            if stability["status"] != "pass":
+                raise StandError(
+                    f"Сценарий frame-discard: обнаружены crash/ANR "
+                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                )
+        except MatrixInterrupted:
+            raise
+        except Exception:
+            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                "frame-discard", step_label=step_label,
+            )
+            raise
+        finally:
+            try:
+                self.net.reset()
+            except Exception as exc:
+                self.metrics["frame_discard_reset_error"] = str(exc)
+
+    def sync_overhead(self) -> None:
+        step_label = "inspect-sync-steps"
+        try:
+            self.baseline("on")
+            rows = self.diag_rows()
+            sync_rows = [
+                row for row in rows
+                if row.get("category") == "sync" and row.get("msg") == "sync_step"
+            ]
+            self.metrics["sync_steps_total"] = len(sync_rows)
+
+            last_normal_tasks_count = 0
+            empty_outbox_posts = 0
+            rejected_total = 0
+            census_only_steps = 0
+
+            for row in sync_rows:
+                fields = row.get("fields") if isinstance(row.get("fields"), dict) else {}
+                step = str(fields.get("step") or "").strip().lower()
+                mode = str(fields.get("mode") or "").strip().lower()
+                rejected = fields.get("rejected") or 0
+                if self._is_numeric(rejected) and int(rejected) > 0:
+                    rejected_total += int(rejected)
+                if step == "observations":
+                    accepted = int(fields.get("accepted") or 0)
+                    dedup = int(fields.get("deduplicated") or 0)
+                    outbox_count = int(fields.get("outbox_count") or 0)
+                    if accepted == 0 and dedup == 0 and outbox_count == 0:
+                        empty_outbox_posts += 1
+                elif step == "tasks":
+                    tasks_count = int(fields.get("node_tasks_count") or 0)
+                    if mode == "normal":
+                        last_normal_tasks_count = max(last_normal_tasks_count, tasks_count)
+                    elif mode == "census_only":
+                        census_only_steps += 1
+                        if last_normal_tasks_count > 0:
+                            require(
+                                tasks_count > 0,
+                                "Сценарий sync-overhead: census_only обнулил запас recon-задач в node_tasks",
+                            )
+
+            require(
+                rejected_total == 0,
+                f"Сценарий sync-overhead: обнаружены rejected наблюдения ({rejected_total})",
+            )
+            require(
+                empty_outbox_posts == 0,
+                f"Сценарий sync-overhead: обнаружены пустые POST /nodes/v1/observations при пустом outbox ({empty_outbox_posts})",
+            )
+
+            step_label = "off-phase-quiet"
+            off_ts, off_len = self._diag_cursor()
+            before_off = self.cursor()
+            self.profile("off", "on")
+            self.phase("OFF", before_off, nudge=True)
+            fresh_off_sync = [
+                row for row in self._fresh_diag_rows(off_ts, off_len)
+                if row.get("category") == "sync" and row.get("msg") == "sync_step"
+            ]
+            off_census_polls = [
+                row for row in fresh_off_sync
+                if str((row.get("fields") or {}).get("mode") or "").strip().lower() == "census_only"
+            ]
+            require(
+                not off_census_polls,
+                f"Сценарий sync-overhead: обнаружен census_only поллинг в фазе OFF ({len(off_census_polls)})",
+            )
+            self.metrics["census_only_steps"] = census_only_steps
+            self.metrics["off_census_polls"] = len(off_census_polls)
+
+            step_label = "stability"
+            stability = self.collect_stability()
+            self.metrics["stability"] = stability
+            if stability["status"] != "pass":
+                raise StandError(
+                    f"Сценарий sync-overhead: обнаружены crash/ANR "
+                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                )
+        except MatrixInterrupted:
+            raise
+        except Exception:
+            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                "sync-overhead", step_label=step_label,
+            )
+            raise
+        finally:
+            try:
+                self.net.reset()
+            except Exception as exc:
+                self.metrics["sync_overhead_reset_error"] = str(exc)
+
+    def store_v5_migration(self) -> None:
+        step_label = "inspect-store"
+        try:
+            self.diagnostics()
+            snapshot = self.metrics.get("last_diagnostics") or {}
+            storage = snapshot.get("storage") if isinstance(snapshot.get("storage"), dict) else {}
+            db_files = storage.get("db_files") if isinstance(storage.get("db_files"), list) else []
+            self.metrics["db_files"] = db_files
+            require(
+                any(str(name) == "rumap.db" for name in db_files),
+                f"Сценарий store-v5-migration: rumap.db отсутствует в storage.db_files ({db_files})",
+            )
+
+            tables_raw = self.shell(
+                "run-as", PACKAGE, "sqlite3", "no_backup/rumap.db",
+                "SELECT name FROM sqlite_master WHERE type='table';",
+            )
+            tables = {line.strip() for line in tables_raw.splitlines() if line.strip()}
+            self.metrics["tables"] = sorted(tables)
+            missing = sorted(STORE_V6_REQUIRED_TABLES - tables)
+            require(
+                not missing,
+                f"Сценарий store-v5-migration: в rumap.db отсутствуют таблицы v6: {', '.join(missing)}",
+            )
+            legacy_left = sorted(STORE_V6_FORBIDDEN_LEGACY_TABLES & tables)
+            require(
+                not legacy_left,
+                f"Сценарий store-v5-migration: в rumap.db остались legacy-таблицы v5: {', '.join(legacy_left)}",
+            )
+
+            schema_ver = self.shell(
+                "run-as", PACKAGE, "sqlite3", "no_backup/rumap.db",
+                "SELECT value FROM store_meta WHERE key='schema_version';",
+            ).strip()
+            self.metrics["schema_version"] = schema_ver
+            require(
+                schema_ver == "6",
+                f"Сценарий store-v5-migration: ожидалась schema_version=6, получено {schema_ver!r}",
+            )
+
+            migration_rows = [
+                row for row in self.diag_rows()
+                if row.get("category") == "store" and row.get("msg") == "store_migration"
+            ]
+            if migration_rows:
+                last_mig = migration_rows[-1].get("fields") or {}
+                self.metrics["store_migration"] = last_mig
+                require(
+                    str(last_mig.get("to_version")) == "6",
+                    f"Сценарий store-v5-migration: store_migration.to_version={last_mig.get('to_version')!r}, ожидалось '6'",
+                )
+
+            step_label = "stability"
+            stability = self.collect_stability()
+            self.metrics["stability"] = stability
+            if stability["status"] != "pass":
+                raise StandError(
+                    f"Сценарий store-v5-migration: обнаружены crash/ANR "
+                    f"({stability['crash_count']} crash, {stability['anr_count']} ANR)"
+                )
+        except MatrixInterrupted:
+            raise
+        except Exception:
+            self.metrics["failure_artifacts"] = self.collect_failure_artifacts(
+                "store-v5-migration", step_label=step_label,
+            )
+            raise
 
     def disconnect(self, client: str) -> dict:
         status = self.vpn.status(client)
@@ -2020,17 +2020,16 @@ class Matrix:
         if runtime.get("battery_onboarding_required"):
             self.tap_any("Продолжить", "Настроить позже")
         if self.diagnostics().get("region_onboarding_required"):
-            self.tap("Поиск региона или округа")
+            self.tap_any(*REGION_SEARCH_LABELS)
             self.type_text("RU-MOW")
             self.press("BACK")
             self.tap("Москва")
-        self.debug.navigate("check")
+        self.debug.navigate("home")
         roaming = self.ui_element(self.screen(), "Разрешить в роуминге")
         if roaming:
             self.tap_at(roaming)
-        self.debug.navigate("home")
         if self.diagnostics().get("work_status") != "RUNNING":
-            self.tap("Запустить")
+            self.tap_any(*START_LABELS)
         self.wait(
             lambda: self.diagnostics().get("work_status") == "RUNNING", "Наблюдение не запустилось", timeout=30,
         )

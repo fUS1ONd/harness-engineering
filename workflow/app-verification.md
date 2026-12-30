@@ -27,8 +27,9 @@
   - `python3 scripts/app-verify.py ui-driver serve [--listen <host:port>]` — запустить `@mobilenext/mobile-mcp` в режиме `--stdio` (по умолчанию) или Streamable HTTP с гарантированным окружением.
   - `python3 scripts/app-verify.py --json ui-driver call <tool> [--args-json '<json>'] [--save-image <path>]` — выполнить одиночный вызов MCP-инструмента (автоматически подставляет `device=127.0.0.1:15565`, если он не указан явно; `--save-image` сохраняет PNG из ответа `mobile_take_screenshot`).
 - **White-box debug-хуки (`ru.rumap.android.debug`):** вызов `am broadcast` к `DebugVerificationReceiver` debug-сборки (в `release` физически отсутствует):
-  - `python3 scripts/app-verify.py --json debug navigate --target <target>` — перейти на экран/диалог (`home`, `main`, `check`, `settings`, `region`, `anchors`, `diaglog`, `benchmark`, `calibration`, `calibration_advanced`, `update`, `advanced`, `help`, `battery_onboarding`, `region_onboarding`, `mandatory_update`).
-  - `python3 scripts/app-verify.py --json debug mock-state --preset <preset> [--error-message <msg>]` — мок состояния (`clear`, `none`, `offline`, `degraded_cellular`, `vpn_active`, `center_sync_error`).
+  - `python3 scripts/app-verify.py --json debug navigate --target <target>` — перейти на экран/диалог (`home`, `main`, `settings`, `region`, `diaglog`, `update`, `battery_onboarding`, `region_onboarding`, `mandatory_update`).
+  - `python3 scripts/app-verify.py --json debug mock-state --preset <preset> [--error-message <msg>]` — мок состояния (`clear`, `none`, `offline`, `degraded`, `degraded_cellular`, `vpn_active`, `care_pause`, `center_sync_error`, `disabled_protocols`).
+  - `python3 scripts/app-verify.py --json debug simulate-runtime --action <action> [...]` — симулировать состояние runtime (`complete_onboarding`, `set_context`, `set_channel`, `set_power`).
   - `python3 scripts/app-verify.py --json debug reset-state` — сбросить локальную БД, настройки и debug-overlay.
   - `python3 scripts/app-verify.py --json debug dump-diagnostics [--output <local.json>] [--device-output-path <path>]` — read-only дамп диагностики приложения (локальное сохранение на VPS через `--output`; запись в `cacheDir` на устройстве через `--device-output-path`, алиас `--output-path`).
   - Все подкоманды принимают `--device <serial>` и `--package <pkg>` (по умолчанию `ru.rumap.android.debug`).
@@ -100,7 +101,7 @@
 | Пресет | TCP (`cap` / `lag` / `block` / `window`) | ICMP (`cap` / `window` / `quiet_recovery` / `mute_drop_rate`) | Назначение |
 | --- | --- | --- | --- |
 | `mts` | `1080` / `19s` / `140s` / `240s` | `1500` / `300s` / `30s` / `0.85` | Реалистичный профиль МТС по умолчанию в `soft`. |
-| `fast` | `120` / `3s` / `30s` / `150s` | `120` / `150s` / `10s` / `0.85` | Ускоренный прогон всех 3 фаз автокалибровки (`tcp_cap` → `cooldown` → `icmp_cap`). |
+| `fast` | `120` / `3s` / `30s` / `150s` | `120` / `150s` / `10s` / `0.85` | Ускоренный прогон оконных лимитов (`tcp_cap` → `cooldown` → `icmp_cap`) для нагрузочных и PPS/AIMD проверок. |
 | `off` | отключено | отключено | По умолчанию для `tls-reset`, `cgnat-cap`, `half-bs`, `yota-rst` (fallback); статическая DPI-фильтрация без оконных лимитов. |
 
 Любой параметр пресета можно переопределить точечными флагами в `net set` / `net profile`:
@@ -132,7 +133,7 @@
 python3 scripts/app-verify.py --json net set soft \
   --allow-ip 1.2.3.4 --allow-ip 5.6.7.8 --wifi off
 
-# Применить профиль soft с ускоренным пресетом fast для 3-фазной автокалибровки (с примером переопределения)
+# Применить профиль soft с ускоренным пресетом fast для нагрузочных проверок PPS/AIMD (с примером переопределения)
 python3 scripts/app-verify.py --json net set soft --rate-limit fast \
   --tcp-block 25s --wifi off
 
@@ -231,18 +232,30 @@ python3 scripts/app-verify.py --json bs-matrix \
 
 | `--scenario` | Проверка |
 | --- | --- |
-| `cellular-phases` | Foreground без VPN, Wi-Fi выключен. `OFF → SOFT → HARD → DOWN → OFF`. Кнопка «Проверить статус сети» запускает свежий раунд при переходе из `OFF`. |
+| `cellular-phases` | Foreground без VPN, Wi-Fi выключен. `OFF → SOFT → HARD → DOWN → OFF`. Переходы фаз и поориентирные ответы в `diag.log`. |
 | `wifi-cellular` | Обе сети подключены. Сотовый профиль `soft` виден приложению при активном Wi-Fi. |
 | `wifi-toggle` | Wi-Fi включается и выключается при действующем сотовом профиле `soft`. |
-| `manual-check` | В `SOFT` форма на вкладке «Проверка» выдаёт классификацию для домена. Цель можно задать через `--manual-target`. |
-| `koala-accept-all` | Активный `tun0`, режим `AcceptAll` и конфликт `VPN_BLOCKED` или `VPN_LEAK` в приложении. |
+| `two-tab-ui` | 2-вкладочный UI («Главная» + «Настройки», диалоги `region`, `diaglog`, `update`), отсутствие вырезанных сущностей («Проверка», калибровка, бенчмарк, ручные ориентиры, кошелёк) и проверка mock-пресетов (`offline`, `degraded`, `vpn_active`, `care_pause`, `center_sync_error`, `disabled_protocols`, `clear`). |
+| `koala-accept-all` | Активный `tun0`, режим `AcceptAll` и конфликт `VPN_BLOCKED` или `VPN_LEAK` на главном экране приложения. |
 | `koala-excluded` | Активный `tun0`, режим `DenySelected` и свежий сотовый раунд `SOFT` без конфликта. |
 | `doze-resume` | HOME и подтверждённый глубокий Doze, применение `soft` в фоне и свежий раунд после возврата. |
 | `cold-start` | Подтверждённый `force-stop`, холодный старт во время `soft`. |
 | `happ` | Подготовка, импорт, запуск реального клиента. ARM-only APK на x86_64 получает `skipped` при обнаруженном `SIGILL`. На ARM64 ветка с тем же клиентом проверяет туннель с исключением и без. |
-| `profile-matrix` *(prerelease)* | Последовательная матрица всех профилей БС (`off`, `soft`, `yota-rst`, `tls-reset`, `cgnat-cap`, `half-bs`, `hard`, `down`, `icmp-unreach`, возврат в `off`) с проверкой контракта `/points/v2` (`frame_policy`, `frame_health`, `reachability`, `failure_kind`). |
-| `calibration-yota-rst` *(prerelease)* | Калибровка реакции приложения в профиле `yota-rst`: проверка классификации L4-RST и отсутствия крашей/ANR. |
-| `calibration-cgnat-cap` *(prerelease)* | Калибровка AIMD в профиле `cgnat-cap`: проверка деградации/снижения нагрузки при насыщении CGNAT + шейпинге и восстановления после ослабления давления. |
+| `profile-matrix` *(prerelease)* | Последовательная матрица всех профилей БС (`off`, `soft`, `yota-rst`, `tls-reset`, `half-bs`, `hard`, `down`, возврат в `off`) с проверкой TCP/ICMP `Policy`/`Health`, главного экрана и `0 crash / 0 ANR`. |
+| `pps-pacer` *(prerelease)* | Удержание PPS без `Wallet` (`pacer_rate` в `diag.log`, `max_rate <= 20`, отсутствие артефактов `wallet`), отсутствие ложного `Pass` на `fast_reject` в `yota-rst`, снижение темпа AIMD под давлением `cgnat-cap` без паузы `work_status` и восстановление до `Healthy`. |
+| `frame-discard` *(prerelease)* | Инвариант рамки `PendingCommitWindow` (`ADR-0010`) при снятии БС `filtered → off`: фиксация `frame_discard` с `reason=policy_changed` и отсутствие `frame_commit` после перехода в `OFF`. |
+| `sync-overhead` *(prerelease)* | Инкрементальная `node_tasks` + `census_only` и низкий оверхед на Центр: отсутствие `rejected`, `0` пустых `POST /nodes/v1/observations` при пустом `outbox`, сохранение `recon`-запаса при `census_only`, отсутствие `census_only` поллинга в фазе `OFF`. |
+| `store-v5-migration` *(prerelease)* | Проверка схемы `rumap.db` v6 (`store_meta`, `node_tasks`, `node_tasks_meta`, `observation_outbox`, `anchors_cache`), `schema_version=6`, отсутствие 6 удалённых legacy-таблиц v5 и валидность события `store_migration` в `diag.log`. |
+
+## Регламент Gate 2 (живая верификация 2-вкладочного `rumap-android` на `ssh home`)
+
+Финальная живая приёмка (`Gate 2`) выполняется на стенде `ssh home` против `rumap-stage` (`--uplinks real`, реальные БС МТС; не подменять программным `tspu-sim` и не трогать боевой `api.sarvizza.com`):
+
+1. **2-вкладочный UI и визуальный осмотр:** прокликать все экраны и состояния («Главная», «Настройки», выбор региона, `diaglog`, плашка/экран обновления, автопауза `CarePolicy`, оффлайн, VPN-конфликт), лично осмотреть каждый снятый скриншот (вёрстка, тексты, отсутствие вырезанных сущностей: вкладка «Проверка», автокалибровка `A7`, бенчмарк, пресеты скорости, ручные ориентиры, кошелёк, технические `pps`/`fd_fuse`).
+2. **Ядро PPS и рамка `ADR-0010`:** проверить по `diag.log` события `pacer_rate` (без `Wallet`), карантин одиночной канарейки $W$, сброс рамки `frame_discard` (`reason=policy_changed`) при `filtered → off` без утечек в `outbox`.
+3. **Синхронизация, трафик и батарея:** проверить инкрементальную `node_tasks` (`recon` 24 ч / `census` 9 мин) + `census_only`, низкий оверхед на Центр (`0` HTTP в `OFF`/покое), накопление `observation_outbox` в оффлайне, слив после возврата Wi-Fi/VPN (Koala Clash `AcceptAll` → блокировка, `DenySelected` → прямые сотовые пробы), замерить трафик (`dumpsys netstats` по соте и Wi-Fi) и расход батареи/WakeLock (`dumpsys batterystats` в активе и OFF/Doze).
+4. **Миграция, дистанционные команды и Центр:** проверить апгрейд `store.db v5 → v6`, смену региона и ротацию `run_id`, дистанционный `disable-proto`, удалённую диагностику `/nodes/v1/diag`, `logcat --fail-on-error` (`0 crash / 0 ANR`) и `coord.db` (`is_debug=1`, per-node `decisions`, `rejected == 0`).
+5. **Обязательный `S6` teardown:** удалить временного пользователя Remnawave с проверкой `HTTP 404`, сбросить `disable-proto none` и `diag off`, выполнить `net reset` и `stop`.
 
 Повторяемый `--scenario` выбирает подмножество. `--allow-ip` расширяет белый список стенда,
 `--phase-timeout` задаёт предел ожидания нового раунда (90 секунд по умолчанию),

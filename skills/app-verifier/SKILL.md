@@ -13,8 +13,9 @@ description: "Запуск по требованию агентской UI/UX и
 
 - Владелец просит проверить свежую debug-сборку перед ручной проверкой.
 - Перед prod-релизом нужен независимый UI/UX и функциональный прогон.
-- Нужно воспроизвести сложное сетевое состояние (`offline`, `degraded_cellular`,
-  `vpn_active`, `center_sync_error`) без реального радиомодуля.
+- Нужно воспроизвести сложное сетевое или политическое состояние (`offline`, `degraded`,
+  `degraded_cellular`, `vpn_active`, `care_pause`, `center_sync_error`, `disabled_protocols`)
+  без реального радиомодуля.
 
 Не запускай живой прогон в pre-commit или в CI на каждый PR: только по требованию.
 
@@ -64,14 +65,18 @@ python3 scripts/app-verify.py --json ui-driver call mobile_press_button --args-j
 python3 scripts/app-verify.py --json ui-driver call mobile_save_screenshot --args-json '{"saveTo":"home.png"}'
 ```
 
-Минимальный чеклист сценариев и краевых состояний:
+Минимальный чеклист сценариев и краевых состояний (2-вкладочный UI и `rumap-core v0.16.0`):
 
 - Первый запуск, онбординг батареи и региона, пустые состояния.
-- Главный экран, вкладки «Проверка» и «Настройки», переходы назад.
-- Диалоги: регион, точки (anchors), журнал диагностики, бенчмарк, калибровка и
-  расширенная калибровка, обновление, расширенные настройки, помощь.
-- Моки сети/синхронизации: `offline`, `degraded_cellular`, `vpn_active`,
-  `center_sync_error`, сброс в `clear`.
+- 2-вкладочный UI: вкладки «Главная» и «Настройки», переходы назад; проверка отсутствия
+  вырезанных сущностей (вкладка «Проверка», автокалибровка `A7`, бенчмарк, пресеты скорости,
+  ручные ориентиры, кошелёк, технические `pps`/`fd_fuse`).
+- Диалоги: выбор региона (`region`), журнал диагностики (`diaglog`), обновление (`update`).
+- Моки сети/синхронизации/политик: `offline`, `degraded`, `degraded_cellular`, `vpn_active`,
+  `care_pause`, `center_sync_error`, `disabled_protocols`, сброс в `clear`.
+- Проверка ядра и хранилища по `diag.log` / `rumap.db`: удержание PPS без `Wallet` (`pacer_rate`),
+  инкрементальная `node_tasks` + `census_only` и низкий оверхед на Центр (`0` HTTP в `OFF`/покое),
+  сброс рамки `filtered → off` (`frame_discard`), схема `store.db v6` / миграция `v5 → v6`.
 - Сброс локального состояния и повторный первый запуск.
 
 White-box хуки debug-сборки (действуют только в `ru.rumap.android.debug`):
@@ -83,8 +88,12 @@ python3 scripts/app-verify.py --json debug navigate --target update
 
 # Мок сетевого/синхронизационного состояния
 python3 scripts/app-verify.py --json debug mock-state --preset offline
+python3 scripts/app-verify.py --json debug mock-state --preset care_pause
 python3 scripts/app-verify.py --json debug mock-state --preset center_sync_error --error-message "Центр недоступен"
 python3 scripts/app-verify.py --json debug mock-state --preset clear
+
+# Симуляция состояния runtime
+python3 scripts/app-verify.py --json debug simulate-runtime --action complete_onboarding --region-iso RU-MOW
 
 # Сброс локальной БД/настроек и debug-overlay
 python3 scripts/app-verify.py --json debug reset-state
@@ -95,11 +104,12 @@ python3 scripts/app-verify.py --json debug dump-diagnostics \
   --output .scratch/app-verify-<ts>/diag.json
 ```
 
-Допустимые `--target`: `home`, `main`, `check`, `settings`, `region`, `anchors`,
-`diaglog`, `benchmark`, `calibration`, `calibration_advanced`, `update`, `advanced`,
-`help`, `battery_onboarding`, `region_onboarding`, `mandatory_update`.
-Допустимые `--preset`: `clear`, `none`, `offline`, `degraded_cellular`, `vpn_active`,
-`center_sync_error`. Если команда `debug` завершилась с ненулевым exit code или
+Допустимые `--target`: `home`, `main`, `settings`, `region`, `diaglog`, `update`,
+`battery_onboarding`, `region_onboarding`, `mandatory_update`.
+Допустимые `--preset`: `clear`, `none`, `offline`, `degraded`, `degraded_cellular`,
+`vpn_active`, `care_pause`, `center_sync_error`, `disabled_protocols`.
+Допустимые `--action` для `simulate-runtime`: `complete_onboarding`, `set_context`,
+`set_channel`, `set_power`. Если команда `debug` завершилась с ненулевым exit code или
 `ok: false`, это дефект хука — зафиксируй его как находку.
 
 Для каждой находки сохраняй: экран, шаги воспроизведения, ожидаемое и фактическое
