@@ -124,7 +124,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_matrix.add_argument("--scenario", action="append", choices=ALL_SCENARIOS, help="Сценарий, можно указать несколько раз")
     p_matrix.add_argument("--allow-ip", action="append", help="Дополнительный IPv4 или CIDR-префикс в белом списке")
     p_matrix.add_argument("--phase-timeout", type=float, default=90, help="Таймаут ожидания фазы в секундах")
-    p_matrix.add_argument("--manual-target", default="ya.ru", help="IP, подсеть или домен для ручной проверки")
+    p_matrix.add_argument("--manual-target", default="ya.ru", help=argparse.SUPPRESS)
     p_matrix.add_argument("--artifacts-dir", type=Path, default=None, help="Каталог для сохранения артефактов при падении шага")
     p_matrix.add_argument("--points-v2-url", default=None, help="URL внешнего или тестового эндпоинта /points/v2")
 
@@ -195,17 +195,49 @@ def _build_parser() -> argparse.ArgumentParser:
     debug_sub = p_debug.add_subparsers(dest="debug_command", required=True)
 
     p_dbg_nav = debug_sub.add_parser("navigate", help="Перейти на экран/диалог приложения")
-    p_dbg_nav.add_argument("target", nargs="?", default=None, help="Целевой экран (например home/settings/update)")
+    p_dbg_nav.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Целевой экран (home|main|settings|region|diaglog|update|battery_onboarding|region_onboarding|mandatory_update)",
+    )
     p_dbg_nav.add_argument("--target", dest="target_opt", default=None, help="Целевой экран (альтернатива позиционному)")
     _add_debug_common_args(p_dbg_nav)
 
     p_dbg_mock = debug_sub.add_parser("mock-state", help="Применить мок сетевого/синхронизационного состояния")
-    p_dbg_mock.add_argument("--preset", required=True, help="Пресет: clear|none|offline|degraded_cellular|vpn_active|center_sync_error")
+    p_dbg_mock.add_argument(
+        "--preset",
+        required=True,
+        help="Пресет: clear|none|offline|degraded|degraded_cellular|vpn_active|care_pause|center_sync_error|disabled_protocols",
+    )
     p_dbg_mock.add_argument("--error-message", default=None, help="Кастомный текст ошибки для мока")
     _add_debug_common_args(p_dbg_mock)
 
     p_dbg_reset = debug_sub.add_parser("reset-state", help="Сбросить локальную БД, настройки и debug-overlay")
     _add_debug_common_args(p_dbg_reset)
+
+    p_dbg_sim = debug_sub.add_parser(
+        "simulate-runtime",
+        help="Симулировать состояние runtime (complete_onboarding|set_context|set_channel|set_power)",
+    )
+    p_dbg_sim.add_argument(
+        "--action",
+        required=True,
+        help="Действие: complete_onboarding|set_context|set_channel|set_power",
+    )
+    p_dbg_sim.add_argument("--region-iso", default=None, help="Код региона ISO (например RU-MOW)")
+    p_dbg_sim.add_argument("--operator-mcc-mnc", default=None, help="MCC/MNC оператора (например 25001)")
+    p_dbg_sim.add_argument("--operator-name", default=None, help="Имя оператора")
+    p_dbg_sim.add_argument("--roaming", default=None, help="Флаг роуминга (true|false)")
+    p_dbg_sim.add_argument("--phase", default=None, help="Фаза канала (off|soft|hard|down|unknown)")
+    p_dbg_sim.add_argument("--work-status", default=None, help="Статус наблюдения (running|paused|stopped)")
+    p_dbg_sim.add_argument("--cellular-available", default=None, help="Доступность сотовой сети (true|false)")
+    p_dbg_sim.add_argument("--vpn-active", default=None, help="Активность VPN (true|false)")
+    p_dbg_sim.add_argument("--network-conflict", default=None, help="Сетевой конфликт (none|vpn_blocked|vpn_leak|cellular_unavailable)")
+    p_dbg_sim.add_argument("--is-charging", default=None, help="Статус зарядки (true|false)")
+    p_dbg_sim.add_argument("--screen-active", default=None, help="Статус экрана (true|false)")
+    p_dbg_sim.add_argument("--policy-pause-reason", default=None, help="Причина автопаузы CarePolicy")
+    _add_debug_common_args(p_dbg_sim)
 
     p_dbg_dump = debug_sub.add_parser("dump-diagnostics", help="Снять read-only дамп диагностики приложения")
     p_dbg_dump.add_argument(
@@ -797,6 +829,22 @@ def _run_debug_cli(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int
             res = client.mock_state(args.preset, error_message=args.error_message)
         elif args.debug_command == "reset-state":
             res = client.reset_state()
+        elif args.debug_command == "simulate-runtime":
+            res = client.simulate_runtime(
+                args.action,
+                region_iso=args.region_iso,
+                operator_mcc_mnc=args.operator_mcc_mnc,
+                operator_name=args.operator_name,
+                roaming=args.roaming,
+                phase=args.phase,
+                work_status=args.work_status,
+                cellular_available=args.cellular_available,
+                vpn_active=args.vpn_active,
+                network_conflict=args.network_conflict,
+                is_charging=args.is_charging,
+                screen_active=args.screen_active,
+                policy_pause_reason=args.policy_pause_reason,
+            )
         elif args.debug_command == "dump-diagnostics":
             res = client.dump_diagnostics(
                 device_output_path=args.device_output_path,

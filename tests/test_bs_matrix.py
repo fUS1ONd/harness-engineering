@@ -27,7 +27,7 @@ from app_verify.bs_matrix import (
 )
 from app_verify.cli import run_cli
 from app_verify.core import LogAnomaly, LogReport, StandError, StandStatus
-from app_verify.net_emulation import DEFAULT_SNI_POLICY, CgnatCapOptions, NetStatus, TspuSimStatus
+from app_verify.net_emulation import DEFAULT_SNI_POLICY, NetStatus, TspuSimStatus
 from app_verify.remnawave import TemporarySubscription, _config as remnawave_config
 from app_verify.vpn_clients import HappSigillError, VpnClientStatus
 
@@ -60,14 +60,17 @@ class MatrixCliTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["artifacts_dir"], Path("/tmp/bs-artifacts"))
         self.assertEqual(run.call_args.kwargs["points_v2_url"], "http://127.0.0.1:18080/points/v2")
 
-    def test_bs_matrix_accepts_calibration_prerelease_scenarios(self):
+    def test_bs_matrix_accepts_v2_prerelease_scenarios(self):
         report = {"verdict": "pass", "exit_code": 0}
         cases = (
-            (["--scenario", "calibration-yota-rst"], ["calibration-yota-rst"]),
-            (["--scenario", "calibration-cgnat-cap"], ["calibration-cgnat-cap"]),
+            (["--scenario", "two-tab-ui"], ["two-tab-ui"]),
+            (["--scenario", "pps-pacer"], ["pps-pacer"]),
+            (["--scenario", "frame-discard"], ["frame-discard"]),
+            (["--scenario", "sync-overhead"], ["sync-overhead"]),
+            (["--scenario", "store-v5-migration"], ["store-v5-migration"]),
             (
-                ["--scenario", "calibration-yota-rst", "--scenario", "calibration-cgnat-cap"],
-                ["calibration-yota-rst", "calibration-cgnat-cap"],
+                ["--scenario", "pps-pacer", "--scenario", "frame-discard"],
+                ["pps-pacer", "frame-discard"],
             ),
         )
         for scenario_args, expected in cases:
@@ -76,10 +79,12 @@ class MatrixCliTests(unittest.TestCase):
                 code = run_cli(["bs-matrix", "--apk", "sample.apk", *scenario_args], stdout=out)
                 self.assertEqual(code, 0)
                 self.assertEqual(run.call_args.kwargs["scenarios"], expected)
-        for name in ("calibration-yota-rst", "calibration-cgnat-cap"):
+        for name in ("pps-pacer", "frame-discard", "sync-overhead", "store-v5-migration"):
             self.assertIn(name, PRERELEASE_SCENARIOS)
             self.assertIn(name, ALL_SCENARIOS)
             self.assertNotIn(name, SCENARIOS)
+        for removed in ("manual-check", "calibration-yota-rst", "calibration-cgnat-cap"):
+            self.assertNotIn(removed, ALL_SCENARIOS)
 
 
 class FakeStand:
@@ -108,15 +113,23 @@ class FakeStand:
         self.active = None
         self.abi = abi
         self.tab = "home"
+        self.mock_preset = "clear"
         self.elements = {}
-        self.check_result = False
-        self.manual_error = None
-        self.calibration_running = False
         self.pause_on_cold_launch = False
         self.work_status = "RUNNING"
         self.suppress_auto_round_transitions = set()
         self.target = ""
         self.battery_onboarding = False
+        self.db_files = ["rumap.db"]
+        self.db_tables = [
+            "store_meta",
+            "node_tasks",
+            "node_tasks_meta",
+            "observation_outbox",
+            "anchors_cache",
+        ]
+        self.db_schema_version = "6"
+        self.extra_screen_labels = []
 
     def start(self):
         self.actions.append("start")
@@ -222,35 +235,35 @@ class FakeStand:
         return self.net_status()
 
     def dump_diagnostics(self):
-        return SimpleNamespace(diagnostics={"mock_preset": "clear", "runtime": {
-            "phase": self.phase, "network_conflict": self.conflict, "runtime_present": True,
-            "work_status": self.work_status, "vpn_active": self.active is not None,
-            "battery_onboarding_required": self.battery_onboarding,
-        }})
+        return SimpleNamespace(diagnostics={
+            "mock_preset": self.mock_preset,
+            "runtime": {
+                "phase": self.phase, "network_conflict": self.conflict, "runtime_present": True,
+                "work_status": self.work_status, "vpn_active": self.active is not None,
+                "battery_onboarding_required": self.battery_onboarding,
+            },
+            "storage": {"prefs_keys_count": 4, "db_files": list(self.db_files)},
+        })
+
+    def mock_state(self, preset, error_message=None):
+        self.actions.append(("mock_state", preset))
+        self.mock_preset = "clear" if preset in ("clear", "none") else preset
+        return SimpleNamespace(ok=True, command="mock_state", detail=self.mock_preset)
 
     def navigate(self, tab):
         self.actions.append(("navigate", tab))
         self.tab = tab
-        if tab != "check":
-            self.check_result = False
 
     def screen_xml(self):
         if self.battery_onboarding:
             options = ["Продолжить"]
-        elif self.tab == "calibration":
-            options = ["Остановить"] if self.calibration_running else ["Подобрать скорость"]
         else:
-            options = ["77.73.236.0/24, IP или домен", "Проверить", "Настройки VPN", "Проверить снова"]
-            if self.phase == "OFF":
-                options.insert(0, "Проверить статус сети")
+            options = ["Главная", "Настройки", "Конфликт VPN", "Проверить сеть снова"]
             if self.work_status != "RUNNING":
-                options.append("Запустить")
+                options.append("Возобновить наблюдение")
             if self.target:
                 options.append(self.target)
-            if self.manual_error:
-                options.append(self.manual_error)
-            if self.check_result:
-                options.append("Точечная")
+            options.extend(self.extra_screen_labels)
         self.elements = {i * 10 + 5: label for i, label in enumerate(options, 1)}
         nodes = "".join(
             f'<node text="{xml_escape(label)}" enabled="true" bounds="[{i * 10},0][{i * 10 + 10},10]"/>'
@@ -270,23 +283,12 @@ class FakeStand:
             self.actions.append(("tap", label))
             if label in {"Продолжить", "Настроить позже"}:
                 self.battery_onboarding = False
-            if label == "Проверить статус сети":
+            if label in {"Проверить сеть снова", "Проверить снова", "Проверить статус сети"}:
+                if not self.sticky_conflict:
+                    self.conflict = "NONE"
                 self.round()
-            if label == "Запустить":
+            if label in {"Возобновить наблюдение", "Возобновить замеры", "Запустить"}:
                 self.work_status = "RUNNING"
-                self.round()
-            if label == "Остановить":
-                self.calibration_running = False
-                self.round()
-            if label == "Проверить":
-                if self.calibration_running:
-                    self.manual_error = "orchestrator: наблюдение не запущено"
-                    self.check_result = False
-                else:
-                    self.manual_error = None
-                    self.check_result = True
-            if label == "Проверить снова" and not self.sticky_conflict:
-                self.conflict = "NONE"
                 self.round()
         if args[:2] == ["input", "text"]:
             self.target = args[2]
@@ -294,6 +296,13 @@ class FakeStand:
             self.bg = True
             self.actions.append("HOME")
         if args[:1] == ["run-as"]:
+            if len(args) >= 4 and args[2] == "sqlite3":
+                sql = args[4] if len(args) >= 5 else ""
+                if "sqlite_master" in sql:
+                    return CommandResult(0, ("\n".join(self.db_tables) + "\n").encode())
+                if "schema_version" in sql:
+                    return CommandResult(0, (self.db_schema_version + "\n").encode())
+                return CommandResult(0, b"")
             return CommandResult(0, "\n".join(json.dumps(row) for row in self.entries).encode())
         if args[:2] == ["svc", "wifi"]:
             self.wifi = "on" if args[-1] == "enable" else "off"
@@ -355,7 +364,7 @@ class FakeStand:
         return {"deleted": True}
 
 
-class MatrixRunTests(unittest.TestCase):
+class _MatrixRunMixin:
     def run_matrix(self, stand, *, doze_guard=0.0, nudge_interval=0.0, **options):
         with ExitStack() as stack:
             for name, value in {
@@ -373,6 +382,9 @@ class MatrixRunTests(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ, {"APP_VERIFY_VPN_SUBSCRIPTION_URL": ""}))
             return run_bs_matrix(stand, apk=Path(__file__), phase_timeout=0.01, **options)
 
+
+class MatrixRunTests(_MatrixRunMixin, unittest.TestCase):
+
     def test_full_matrix_observes_transitions_real_actions_and_x86_happ_skip(self):
         stand = FakeStand()
         report = self.run_matrix(stand)
@@ -386,7 +398,8 @@ class MatrixRunTests(unittest.TestCase):
         phases = scenarios["cellular-phases"]["metrics"]["phases"]
         self.assertEqual([step["expected"] for step in phases], ["OFF", "SOFT", "HARD", "DOWN", "OFF"])
         self.assertEqual(phases[1]["round"]["fields"]["local_ip"], "10.0.2.15")
-        self.assertEqual(scenarios["manual-check"]["metrics"]["manual_result"]["class"], "Точечная")
+        self.assertIn("settings", scenarios["two-tab-ui"]["metrics"]["checked_targets"])
+        self.assertIn("care_pause", scenarios["two-tab-ui"]["metrics"]["checked_presets"])
         self.assertEqual(scenarios["koala-accept-all"]["metrics"]["conflict"], "VPN_BLOCKED")
         self.assertEqual(scenarios["koala-excluded"]["metrics"]["network_conflict"], "NONE")
         self.assertEqual(scenarios["doze-resume"]["metrics"]["deviceidle"], "IDLE")
@@ -449,8 +462,8 @@ class MatrixRunTests(unittest.TestCase):
         scenario = report["scenarios"]["cold-start"]
         self.assertEqual(scenario["status"], "pass", scenario)
         self.assertEqual(scenario["metrics"]["cleared_conflicts"], ["CELLULAR_UNAVAILABLE"])
-        self.assertIn(("tap", "Проверить снова"), stand.actions)
-        self.assertEqual(stand.tab, "check")
+        self.assertIn(("tap", "Проверить сеть снова"), stand.actions)
+        self.assertEqual(stand.tab, "home")
 
     def test_baseline_fails_when_home_recheck_cannot_clear_conflict(self):
         stand = FakeStand()
@@ -477,65 +490,6 @@ class MatrixRunTests(unittest.TestCase):
         self.assertEqual(scenario["status"], "pass", scenario)
         self.assertGreaterEqual(scenario["metrics"]["recheck_nudges"], 1)
 
-    def test_manual_check_stops_auto_calibration_and_retries_on_not_running(self):
-        stand = FakeStand()
-        stand.calibration_running = True
-        report = self.run_matrix(stand, scenarios=["manual-check"])
-        scenario = report["scenarios"]["manual-check"]
-        self.assertEqual(scenario["status"], "pass", scenario)
-        self.assertEqual(scenario["metrics"]["manual_attempts"], 1)
-        self.assertEqual(scenario["metrics"]["stopped_calibration"], 1)
-        self.assertEqual(scenario["metrics"]["manual_result"]["class"], "Точечная")
-        self.assertIn(("tap", "Остановить"), stand.actions)
-
-    def test_manual_check_retries_on_network_mode_changed_error(self):
-        stand = FakeStand()
-        orig_command = stand.command
-        submit_taps = 0
-
-        def network_changed_first_attempt(argv, **kwargs):
-            nonlocal submit_taps
-            args = shlex.split(argv[-1])
-            if args[:2] == ["input", "tap"] and stand.elements.get(int(args[2])) == "Проверить":
-                submit_taps += 1
-                if submit_taps == 1:
-                    stand.actions.append(("tap", "Проверить"))
-                    stand.manual_error = "Режим сети изменился во время проверки — результат не отправлен."
-                    return CommandResult(0, b"", b"")
-                stand.manual_error = None
-            return orig_command(argv, **kwargs)
-
-        stand.runner.run.side_effect = network_changed_first_attempt
-        report = self.run_matrix(stand, scenarios=["manual-check"])
-        scenario = report["scenarios"]["manual-check"]
-        self.assertEqual(scenario["status"], "pass", scenario)
-        self.assertEqual(scenario["metrics"]["manual_attempts"], 2)
-        self.assertEqual(scenario["metrics"]["manual_result"]["class"], "Точечная")
-
-    def test_manual_check_retries_on_timeout_error(self):
-        stand = FakeStand()
-        orig_command = stand.command
-        submit_taps = 0
-
-        def timeout_first_attempt(argv, **kwargs):
-            nonlocal submit_taps
-            args = shlex.split(argv[-1])
-            if args[:2] == ["input", "tap"] and stand.elements.get(int(args[2])) == "Проверить":
-                submit_taps += 1
-                if submit_taps == 1:
-                    stand.actions.append(("tap", "Проверить"))
-                    stand.manual_error = "Время ожидания проверки истекло — повторите попытку."
-                    return CommandResult(0, b"", b"")
-                stand.manual_error = None
-            return orig_command(argv, **kwargs)
-
-        stand.runner.run.side_effect = timeout_first_attempt
-        report = self.run_matrix(stand, scenarios=["manual-check"])
-        scenario = report["scenarios"]["manual-check"]
-        self.assertEqual(scenario["status"], "pass", scenario)
-        self.assertEqual(scenario["metrics"]["manual_attempts"], 2)
-        self.assertEqual(scenario["metrics"]["manual_result"]["class"], "Точечная")
-
     def test_doze_resume_holds_doze_past_debounce_window(self):
         stand = FakeStand()
         with patch("app_verify.bs_matrix.time.sleep") as sleep_mock:
@@ -553,7 +507,7 @@ class MatrixRunTests(unittest.TestCase):
         self.assertEqual(scenario["status"], "pass", scenario)
         self.assertFalse(scenario["metrics"]["observation_auto_restored"])
         self.assertEqual(scenario["metrics"]["work_status_after_launch"], "PAUSED")
-        self.assertEqual(scenario["metrics"]["start_button"], "Запустить")
+        self.assertEqual(scenario["metrics"]["start_button"], "Возобновить наблюдение")
 
     def test_cellular_phases_accepts_unknown_when_icmp_unprobed_and_tcp_silent(self):
         stand = FakeStand()
@@ -587,65 +541,6 @@ class MatrixRunTests(unittest.TestCase):
             [step["round"]["fields"]["phase"] for step in scenario["metrics"]["phases"]],
             ["OFF", "SOFT", "UNKNOWN", "UNKNOWN", "OFF"],
         )
-
-    def test_manual_check_uses_wifi_for_domain_and_cellular_only_for_ip(self):
-        stand_domain = FakeStand()
-        rep_domain = self.run_matrix(stand_domain, scenarios=["manual-check"], manual_target="ya.ru")
-        self.assertEqual(rep_domain["scenarios"]["manual-check"]["status"], "pass", rep_domain)
-        self.assertEqual(rep_domain["scenarios"]["manual-check"]["metrics"]["manual_wifi"], "on")
-        self.assertIn(("profile", "soft", "on"), stand_domain.actions)
-
-        stand_ip = FakeStand()
-        rep_ip = self.run_matrix(stand_ip, scenarios=["manual-check"], manual_target="77.88.55.242")
-        self.assertEqual(rep_ip["scenarios"]["manual-check"]["status"], "pass", rep_ip)
-        self.assertEqual(rep_ip["scenarios"]["manual-check"]["metrics"]["manual_wifi"], "off")
-        self.assertIn(("profile", "soft", "off"), stand_ip.actions)
-
-    def test_manual_check_retaps_submit_when_first_tap_is_swallowed(self):
-        stand = FakeStand()
-        orig_command = stand.command
-        submit_taps = 0
-
-        def swallow_first_submit(argv, **kwargs):
-            nonlocal submit_taps
-            args = shlex.split(argv[-1])
-            if args[:2] == ["input", "tap"] and stand.elements.get(int(args[2])) == "Проверить":
-                submit_taps += 1
-                if submit_taps == 1:
-                    stand.actions.append(("tap", "Проверить"))
-                    return CommandResult(0, b"", b"")
-            return orig_command(argv, **kwargs)
-
-        stand.runner.run.side_effect = swallow_first_submit
-        report = self.run_matrix(stand, scenarios=["manual-check"])
-        scenario = report["scenarios"]["manual-check"]
-        self.assertEqual(scenario["status"], "pass", scenario)
-        self.assertEqual(scenario["metrics"]["manual_submit_retaps"], 1)
-        self.assertEqual(scenario["metrics"]["manual_result"]["class"], "Точечная")
-
-    def test_manual_check_retries_after_temporary_wallet_limit_warning(self):
-        stand = FakeStand()
-        orig_command = stand.command
-        submit_taps = 0
-
-        def wallet_limit_first_attempt(argv, **kwargs):
-            nonlocal submit_taps
-            args = shlex.split(argv[-1])
-            if args[:2] == ["input", "tap"] and stand.elements.get(int(args[2])) == "Проверить":
-                submit_taps += 1
-                if submit_taps == 1:
-                    stand.actions.append(("tap", "Проверить"))
-                    stand.manual_error = "Достигнут временный лимит проверок — повторите попытку позже."
-                    return CommandResult(0, b"", b"")
-                stand.manual_error = None
-            return orig_command(argv, **kwargs)
-
-        stand.runner.run.side_effect = wallet_limit_first_attempt
-        report = self.run_matrix(stand, scenarios=["manual-check"])
-        scenario = report["scenarios"]["manual-check"]
-        self.assertEqual(scenario["status"], "pass", scenario)
-        self.assertEqual(scenario["metrics"]["manual_attempts"], 2)
-        self.assertEqual(scenario["metrics"]["manual_result"]["class"], "Точечная")
 
     def test_koala_excluded_recovers_from_transient_cellular_unavailable(self):
         stand = FakeStand()
@@ -1198,8 +1093,10 @@ class ProfileMatrixStand(FakeStand):
             options.append("Нет связи")
         elif health == "Degraded":
             options.append("Канал нестабилен")
+        if self.phase == "OFF":
+            options.append("Проверить сеть снова")
         if self.work_status != "RUNNING":
-            options.append("Запустить")
+            options.append("Возобновить наблюдение")
         return options
 
 
@@ -1245,7 +1142,7 @@ class ProfileMatrixTests(unittest.TestCase):
     def test_profile_matrix_fails_when_channel_marker_appears_on_healthy(self):
         stand = ProfileMatrixStand()
         stand.home_ui_override = lambda s: (
-            ["Белые списки", "Канал нестабилен"] if s.profile_name == "soft" else None
+            ["Белые списки", "Канал нестабилен"] if s.profile_name == "soft" and s.phase == "SOFT" else None
         )
         report = self.run_matrix(stand, scenarios=["profile-matrix"])
         self.assertEqual(report["verdict"], "fail")
@@ -1575,25 +1472,20 @@ class ProfileMatrixTests(unittest.TestCase):
         )
 
 
-class CalibrationStand(ProfileMatrixStand):
+class ThinProbeV2Stand(ProfileMatrixStand):
     EXPECTED_STATE = {
         **ProfileMatrixStand.EXPECTED_STATE,
         "cgnat-cap": (("Filtered", "Healthy"), ("Off", "Healthy"), "SOFT"),
     }
 
-    def __init__(self, *, abi="x86_64", points_v2_url=None):
-        super().__init__(abi=abi, points_v2_url=points_v2_url)
-        self.calibration_start_label = "Подобрать скорость"
-        self.calibration_result = None
-        self.calibration_top_level = False
-        self.calibration_diag_only = False
-        self.calibration_polls_until_done = 0
-        self.aimd_state = None
+    def __init__(self, *, abi="x86_64"):
+        super().__init__(abi=abi)
         self.cgnat_cap_calls = []
-        self.on_calibration_finish = None
+        self.pressure_applied = False
+        self.on_yota_rst = None
         self.on_pressure = None
         self.on_relax = None
-        self.pressure_applied = False
+        self.on_off_after_soft = None
 
     def apply_profile(
         self,
@@ -1605,499 +1497,363 @@ class CalibrationStand(ProfileMatrixStand):
         allow_sni=None,
         cgnat_cap=None,
     ):
+        prev = self.profile_name
         if profile == "cgnat-cap":
             self.cgnat_cap_calls.append(cgnat_cap)
         super().apply_profile(
-            profile,
-            allow_ips=allow_ips,
-            wifi=wifi,
-            sni_policy=sni_policy,
-            allow_sni=allow_sni,
+            profile, allow_ips=allow_ips, wifi=wifi, sni_policy=sni_policy, allow_sni=allow_sni,
         )
-        if profile == "cgnat-cap" and cgnat_cap is not None:
+        if profile == "yota-rst":
+            if self.on_yota_rst is not None:
+                self.on_yota_rst(self)
+            else:
+                self.entries.append({
+                    "ts": str(len(self.entries)),
+                    "category": "phase",
+                    "msg": "pacer_rate",
+                    "fields": {"protocol": "tcp", "pps": 10.0, "max_rate": 20.0, "reason": "aimd_inc"},
+                })
+        elif profile == "cgnat-cap" and cgnat_cap is not None:
             self.pressure_applied = True
             if self.on_pressure is not None:
-                self.on_pressure(self, cgnat_cap)
+                self.on_pressure(self)
             else:
-                self._default_apply_pressure()
-        elif self.pressure_applied and profile in {"cgnat-cap", "off"} and cgnat_cap is None:
+                self.overall_health = "Degraded"
+                self.entries.append({
+                    "ts": str(len(self.entries)),
+                    "category": "phase",
+                    "msg": "pacer_rate",
+                    "fields": {"protocol": "tcp", "pps": 5.0, "max_rate": 20.0, "reason": "aimd_dec"},
+                })
+        elif profile == "cgnat-cap" and cgnat_cap is None and self.pressure_applied:
             self.pressure_applied = False
             if self.on_relax is not None:
                 self.on_relax(self)
             else:
-                self._default_relax_pressure()
-
-    def _default_apply_pressure(self):
-        self.tcp_health = "Degraded"
-        self.overall_health = "Degraded"
-        if self.aimd_state is None:
-            self.aimd_state = {"effective_cap": 20, "current_rate": 20, "concurrency": 8, "backoff_count": 0}
-        self.aimd_state = {
-            **self.aimd_state,
-            "effective_cap": max(1, int(self.aimd_state.get("effective_cap", 20)) // 2),
-            "current_rate": max(1, int(self.aimd_state.get("current_rate", 20)) // 2),
-            "backoff_count": int(self.aimd_state.get("backoff_count", 0)) + 1,
-            "state": "backoff",
-        }
-        self.entries.append({
-            "ts": str(len(self.entries)),
-            "category": "aimd",
-            "msg": "aimd backoff",
-            "fields": dict(self.aimd_state),
-        })
-
-    def _default_relax_pressure(self):
-        self.tcp_health = "Healthy"
-        self.overall_health = "Healthy"
-        if self.aimd_state is not None:
-            self.aimd_state = {**self.aimd_state, "state": "healthy"}
-        self.round()
-
-    def _finish_calibration(self):
-        self.calibration_running = False
-        if self.on_calibration_finish is not None:
-            self.on_calibration_finish(self)
-            return
-        if self.profile_name == "yota-rst":
-            self.calibration_result = {
-                "outcome": "CeilingReached",
-                "load_profile": {"tcp_cap": 16, "concurrency": 8},
-                "fast_reject_as_pass": 0,
-            }
-            self.entries.append({
-                "ts": str(len(self.entries)),
-                "category": "calibration",
-                "msg": "calibration finished",
-                "fields": {
-                    "outcome": "CeilingReached",
-                    "load_profile": {"tcp_cap": 16, "concurrency": 8},
-                    "fast_reject_as_pass": 0,
-                    "probes": [
-                        {"target": "1.1.1.1", "failure_kind": "fast_reject", "reachability": "negative"},
-                    ],
-                },
-            })
-        elif self.profile_name == "cgnat-cap":
-            self.calibration_result = {
-                "outcome": "ThresholdFound",
-                "load_profile": {"tcp_cap": 20, "concurrency": 8},
-            }
-            self.aimd_state = {
-                "effective_cap": 20,
-                "current_rate": 20,
-                "concurrency": 8,
-                "backoff_count": 0,
-            }
-            self.entries.append({
-                "ts": str(len(self.entries)),
-                "category": "calibration",
-                "msg": "calibration finished",
-                "fields": dict(self.calibration_result),
-            })
-
-    def dump_diagnostics(self):
-        if self.calibration_running and self.calibration_polls_until_done > 0:
-            self.calibration_polls_until_done -= 1
-            if self.calibration_polls_until_done == 0:
-                self._finish_calibration()
-        base = super().dump_diagnostics()
-        runtime = base.diagnostics["runtime"]
-        if not self.calibration_diag_only:
-            if self.calibration_top_level:
-                runtime["calibration_running"] = self.calibration_running
-                if self.calibration_result:
-                    runtime["calibration_outcome"] = self.calibration_result.get("outcome")
-                    runtime["load_profile"] = self.calibration_result.get("load_profile")
-                    if "fast_reject_as_pass" in self.calibration_result:
-                        runtime["fast_reject_as_pass"] = self.calibration_result["fast_reject_as_pass"]
+                self.overall_health = "Healthy"
+                self.entries.append({
+                    "ts": str(len(self.entries)),
+                    "category": "phase",
+                    "msg": "pacer_rate",
+                    "fields": {"protocol": "tcp", "pps": 6.0, "max_rate": 20.0, "reason": "aimd_inc"},
+                })
+                self.round()
+        elif prev == "soft" and profile == "off":
+            if self.on_off_after_soft is not None:
+                self.on_off_after_soft(self)
             else:
-                cal = {"running": self.calibration_running}
-                if self.calibration_result:
-                    cal.update(self.calibration_result)
-                runtime["calibration"] = cal
-        if self.aimd_state is not None:
-            runtime["aimd"] = dict(self.aimd_state)
-        return base
-
-    def screen_xml(self):
-        if self.tab == "calibration" and not self.battery_onboarding:
-            options = ["Остановить"] if self.calibration_running else [self.calibration_start_label]
-            self.elements = {i * 10 + 5: label for i, label in enumerate(options, 1)}
-            nodes = "".join(
-                f'<node text="{xml_escape(label)}" enabled="true" bounds="[{i * 10},0][{i * 10 + 10},10]"/>'
-                for i, label in enumerate(options, 1)
-            )
-            return f'<?xml version="1.0" encoding="UTF-8"?><hierarchy>{nodes}</hierarchy>'
-        return super().screen_xml()
-
-    def command(self, argv, **_kwargs):
-        args = shlex.split(argv[-1])
-        if args[:2] == ["input", "tap"]:
-            label = self.elements[int(args[2])]
-            if label in {"Подобрать скорость", "Запустить калибровку", "Повторить"}:
-                self.actions.append(("tap", label))
-                self.calibration_running = True
-                if self.calibration_polls_until_done <= 0:
-                    self._finish_calibration()
-                return CommandResult(0)
-        return super().command(argv, **_kwargs)
+                self.entries.append({
+                    "ts": str(len(self.entries)),
+                    "category": "phase",
+                    "msg": "frame_discard",
+                    "fields": {
+                        "protocol": "tcp",
+                        "reason": "policy_changed",
+                        "dropped_count": 3,
+                        "returned_count": 3,
+                        "carried_over_count": 0,
+                    },
+                })
 
 
-class CalibrationYotaRstTests(unittest.TestCase):
-    run_matrix = MatrixRunTests.run_matrix
+class TwoTabUiTests(_MatrixRunMixin, unittest.TestCase):
+    def test_two_tab_ui_happy_path_checks_tabs_dialogs_and_mock_presets(self):
+        stand = FakeStand()
+        report = self.run_matrix(stand, scenarios=["two-tab-ui"])
+        scenario = report["scenarios"]["two-tab-ui"]
+        self.assertEqual(scenario["status"], "pass", scenario)
+        self.assertEqual(
+            scenario["metrics"]["checked_targets"],
+            ["home", "settings", "region", "diaglog", "update"],
+        )
+        self.assertIn("care_pause", scenario["metrics"]["checked_presets"])
+        self.assertIn("disabled_protocols", scenario["metrics"]["checked_presets"])
+        self.assertEqual(stand.mock_preset, "clear")
+        self.assertEqual(stand.tab, "home")
 
-    def test_yota_rst_calibration_happy_path(self):
-        for label in ("Подобрать скорость", "Запустить калибровку", "Повторить"):
-            with self.subTest(start_label=label):
-                stand = CalibrationStand()
-                stand.calibration_start_label = label
-                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-                self.assertEqual(report["verdict"], "pass", report)
-                self.assertEqual(report["exit_code"], 0)
-                entry = report["scenarios"]["calibration-yota-rst"]
-                self.assertEqual(entry["status"], "pass")
-                self.assertEqual(entry["metrics"]["calibration_outcome"], "CeilingReached")
-                self.assertEqual(entry["metrics"]["tcp_cap"], 16)
-                self.assertIn(("tap", label), stand.actions)
-                self.assertEqual(stand.profile_name, "off")
+    def test_two_tab_ui_fails_when_removed_legacy_ui_marker_appears(self):
+        for marker in ("Проверка", "Автокалибровка", "Бенчмарк", "Кошелёк", "fd_fuse"):
+            with self.subTest(marker=marker):
+                stand = FakeStand()
+                stand.extra_screen_labels = [marker]
+                report = self.run_matrix(stand, scenarios=["two-tab-ui"])
+                scenario = report["scenarios"]["two-tab-ui"]
+                self.assertEqual(scenario["status"], "fail")
+                self.assertIn("вырезанный", scenario["reason"])
+                self.assertEqual(stand.mock_preset, "clear")
 
-    def test_yota_rst_waits_if_calibration_already_running_in_diagnostics(self):
-        stand = CalibrationStand()
-        stand.calibration_running = True
-        stand.calibration_polls_until_done = 2
-        with patch.object(stand, "screen_xml", wraps=stand.screen_xml):
-            # Имитируем ситуацию, где на экране уже бежит калибровка (или stop не нашёл кнопку),
-            # и диагностика сообщает running=True до завершения.
-            orig_stop = Matrix.stop_calibration_if_running
-            with patch.object(Matrix, "stop_calibration_if_running", return_value=False):
-                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-        self.assertEqual(report["verdict"], "pass", report)
-        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["calibration_outcome"], "CeilingReached")
 
-    def test_yota_rst_supports_diag_rows_fallback_and_snake_case_outcome(self):
-        stand = CalibrationStand()
-        stand.calibration_diag_only = True
+class PpsPacerTests(_MatrixRunMixin, unittest.TestCase):
+    def test_pps_pacer_happy_path_verifies_no_wallet_aimd_decrease_and_recovery(self):
+        stand = ThinProbeV2Stand()
+        report = self.run_matrix(stand, scenarios=["pps-pacer"])
+        scenario = report["scenarios"]["pps-pacer"]
+        self.assertEqual(scenario["status"], "pass", scenario)
+        self.assertEqual(scenario["metrics"]["aimd_reduction"]["metric"], "pps")
+        self.assertEqual(scenario["metrics"]["recovery_health"], "Healthy")
+        self.assertEqual(scenario["metrics"]["recovery_work_status"], "RUNNING")
 
-        def finish_with_snake(s):
+    def test_pps_pacer_fails_on_wallet_artifact_in_diaglog(self):
+        stand = ThinProbeV2Stand()
+
+        def emit_wallet(s):
             s.entries.append({
                 "ts": str(len(s.entries)),
-                "category": "calibration",
-                "msg": "done",
-                "fields": {
-                    "calibration_outcome": "ceiling_reached",
-                    "load_profile": {"tcp_cap": 12},
-                },
+                "category": "phase",
+                "msg": "pacer_rate",
+                "fields": {"protocol": "tcp", "pps": 5.0, "max_rate": 20.0, "wallet_budget": 10},
             })
 
-        stand.on_calibration_finish = finish_with_snake
-        report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-        self.assertEqual(report["verdict"], "pass", report)
-        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["calibration_outcome"], "CeilingReached")
-        self.assertEqual(report["scenarios"]["calibration-yota-rst"]["metrics"]["tcp_cap"], 12)
+        stand.on_yota_rst = emit_wallet
+        report = self.run_matrix(stand, scenarios=["pps-pacer"])
+        scenario = report["scenarios"]["pps-pacer"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("Wallet", scenario["reason"])
 
-    def test_yota_rst_fails_when_tcp_cap_is_zero(self):
-        stand = CalibrationStand()
-        stand.on_calibration_finish = lambda s: setattr(
-            s, "calibration_result", {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 0}},
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts_dir = Path(tmpdir)
-            report = self.run_matrix(stand, scenarios=["calibration-yota-rst"], artifacts_dir=artifacts_dir)
-            self.assertEqual(report["verdict"], "fail")
-            self.assertEqual(report["exit_code"], 2)
-            entry = report["scenarios"]["calibration-yota-rst"]
-            self.assertEqual(entry["status"], "fail")
-            self.assertIn("tcp_cap", entry["reason"])
-            artifacts = entry["failure_artifacts"]
-            self.assertEqual(artifacts["net_status"]["profile"], "yota-rst")
-            self.assertTrue(artifacts["ui_dump"])
-            self.assertIn("sample log line", artifacts["logcat"])
-            self.assertTrue(artifacts["screenshot"]["valid"])
-            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
-        self.assertEqual(stand.profile_name, "off")
-        self.assertIn("reset", stand.actions)
+    def test_pps_pacer_fails_on_false_pass_for_fast_reject(self):
+        stand = ThinProbeV2Stand()
 
-    def test_yota_rst_fails_on_wrong_outcome(self):
-        for bad_outcome in ("ThresholdFound", "Failed"):
-            with self.subTest(outcome=bad_outcome):
-                stand = CalibrationStand()
-                stand.on_calibration_finish = lambda s, o=bad_outcome: setattr(
-                    s, "calibration_result", {"outcome": o, "load_profile": {"tcp_cap": 16}},
-                )
-                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-                self.assertEqual(report["verdict"], "fail")
-                self.assertEqual(report["exit_code"], 2)
-                self.assertIn("CeilingReached", report["scenarios"]["calibration-yota-rst"]["reason"])
-                self.assertEqual(stand.profile_name, "off")
-
-    def test_yota_rst_fails_on_false_pass_for_fast_reject(self):
-        def finish_with_false_pass_probe(s):
-            s.calibration_result = {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 16}}
+        def emit_false_pass(s):
             s.entries.append({
                 "ts": str(len(s.entries)),
-                "category": "calibration",
+                "category": "phase",
+                "msg": "pacer_rate",
+                "fields": {"protocol": "tcp", "pps": 5.0, "max_rate": 20.0, "reason": "aimd_inc"},
+            })
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "probe",
                 "msg": "probe",
-                "fields": {"failure_kind": "fast_reject", "reachability": "pass"},
+                "fields": {"reachability": "pass", "failure_kind": "fast_reject"},
             })
 
-        def finish_with_counter(s):
-            s.calibration_result = {
-                "outcome": "CeilingReached",
-                "load_profile": {"tcp_cap": 16},
-                "fast_reject_as_pass": 1,
-            }
+        stand.on_yota_rst = emit_false_pass
+        report = self.run_matrix(stand, scenarios=["pps-pacer"])
+        scenario = report["scenarios"]["pps-pacer"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("fast_reject", scenario["reason"])
 
-        for name, fn in (("probe_row", finish_with_false_pass_probe), ("counter", finish_with_counter)):
-            with self.subTest(case=name):
-                stand = CalibrationStand()
-                stand.on_calibration_finish = fn
-                report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-                self.assertEqual(report["verdict"], "fail")
-                self.assertEqual(report["exit_code"], 2)
-                self.assertIn("fast_reject", report["scenarios"]["calibration-yota-rst"]["reason"].lower())
-                self.assertEqual(stand.profile_name, "off")
+    def test_pps_pacer_fails_when_aimd_does_not_reduce_rate(self):
+        stand = ThinProbeV2Stand()
 
-    def test_yota_rst_fails_on_false_pass_in_points_v2(self):
-        with PointsV2MockServer() as server:
-            stand = CalibrationStand(points_v2_url=server.url)
-
-            def finish_and_post(s):
-                s.calibration_result = {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 16}}
-                req = urllib.request.Request(
-                    server.url,
-                    data=json.dumps({
-                        "events": [{
-                            "reachability": "pass",
-                            "failure_kind": "fast_reject",
-                            "frame_policy": "filtered",
-                            "frame_health": "healthy",
-                        }],
-                    }).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                    resp.read()
-
-            stand.on_calibration_finish = finish_and_post
-            report = self.run_matrix(stand, scenarios=["calibration-yota-rst"], points_v2_url=server.url)
-            self.assertEqual(report["verdict"], "fail")
-            self.assertEqual(report["exit_code"], 2)
-            self.assertIn("fast_reject", report["scenarios"]["calibration-yota-rst"]["reason"].lower())
-            self.assertEqual(stand.profile_name, "off")
-
-    def test_yota_rst_supports_top_level_diagnostics_and_fails_on_crash(self):
-        stand = CalibrationStand()
-        stand.calibration_top_level = True
-        report = self.run_matrix(stand, scenarios=["calibration-yota-rst"])
-        self.assertEqual(report["verdict"], "pass", report)
-
-        crash_stand = CalibrationStand()
-        crash_stand.logs.crashes.append(LogAnomaly("crash", "FATAL EXCEPTION", ["java.lang.RuntimeException"]))
-        crash_report = self.run_matrix(crash_stand, scenarios=["calibration-yota-rst"])
-        self.assertEqual(crash_report["verdict"], "fail")
-        self.assertEqual(crash_report["exit_code"], 2)
-        self.assertEqual(crash_stand.profile_name, "off")
-
-
-class CalibrationCgnatCapTests(unittest.TestCase):
-    run_matrix = MatrixRunTests.run_matrix
-
-    def test_cgnat_cap_happy_path_verifies_threshold_aimd_backoff_and_recovery(self):
-        stand = CalibrationStand()
-        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
-        self.assertEqual(report["verdict"], "pass", report)
-        self.assertEqual(report["exit_code"], 0)
-        entry = report["scenarios"]["calibration-cgnat-cap"]
-        self.assertEqual(entry["status"], "pass")
-        metrics = entry["metrics"]
-        self.assertEqual(metrics["calibration_outcome"], "ThresholdFound")
-        self.assertEqual(metrics["tcp_cap"], 20)
-        self.assertEqual(metrics["aimd_before"]["rates"]["effective_cap"], 20.0)
-        self.assertEqual(metrics["aimd_after"]["rates"]["effective_cap"], 10.0)
-        self.assertLess(metrics["aimd_reduction"]["after"], metrics["aimd_reduction"]["before"])
-        self.assertEqual(metrics["recovery_health"], "Healthy")
-        self.assertEqual(metrics["recovery_work_status"], "RUNNING")
-        self.assertEqual(len(stand.cgnat_cap_calls), 3)
-        self.assertIsNone(stand.cgnat_cap_calls[0])
-        self.assertIsInstance(stand.cgnat_cap_calls[1], CgnatCapOptions)
-        self.assertEqual(stand.cgnat_cap_calls[1].cgnat_max_tuples, 4)
-        self.assertEqual(stand.cgnat_cap_calls[1].cgnat_over_action, "delay")
-        self.assertIsNone(stand.cgnat_cap_calls[2])
-        self.assertEqual(stand.profile_name, "off")
-
-    def test_cgnat_cap_handles_mock_without_cgnat_cap_kwarg(self):
-        class LegacyApplyStand(CalibrationStand):
-            def apply_profile(self, profile, *, allow_ips, wifi, sni_policy=DEFAULT_SNI_POLICY, allow_sni=None):
-                ProfileMatrixStand.apply_profile(
-                    self, profile, allow_ips=allow_ips, wifi=wifi, sni_policy=sni_policy, allow_sni=allow_sni,
-                )
-                if profile == "cgnat-cap" and self.aimd_state is not None:
-                    if not self.pressure_applied:
-                        self.pressure_applied = True
-                        self._default_apply_pressure()
-                    else:
-                        self.pressure_applied = False
-                        self._default_relax_pressure()
-
-        stand = LegacyApplyStand()
-        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
-        self.assertEqual(report["verdict"], "pass", report)
-
-    def test_cgnat_cap_fails_on_wrong_calibration_outcome(self):
-        stand = CalibrationStand()
-        stand.on_calibration_finish = lambda s: setattr(
-            s, "calibration_result", {"outcome": "CeilingReached", "load_profile": {"tcp_cap": 20}},
-        )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts_dir = Path(tmpdir)
-            report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"], artifacts_dir=artifacts_dir)
-            self.assertEqual(report["verdict"], "fail")
-            self.assertEqual(report["exit_code"], 2)
-            entry = report["scenarios"]["calibration-cgnat-cap"]
-            self.assertEqual(entry["status"], "fail")
-            self.assertIn("ThresholdFound", entry["reason"])
-            artifacts = entry["failure_artifacts"]
-            self.assertEqual(artifacts["net_status"]["profile"], "cgnat-cap")
-            self.assertTrue(artifacts["ui_dump"])
-            self.assertIn("sample log line", artifacts["logcat"])
-            self.assertTrue(artifacts["screenshot"]["valid"])
-            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
-        self.assertEqual(stand.profile_name, "off")
-        self.assertIn("reset", stand.actions)
-
-    def test_cgnat_cap_fails_when_aimd_does_not_reduce_load(self):
-        stand = CalibrationStand()
-
-        def degrade_without_backoff(s, _opts):
-            s.tcp_health = "Degraded"
+        def no_reduction(s):
             s.overall_health = "Degraded"
-            s.aimd_state = {
-                "effective_cap": 20,
-                "current_rate": 20,
-                "concurrency": 8,
-                "backoff_count": 1,
-                "state": "degraded",
-            }
             s.entries.append({
                 "ts": str(len(s.entries)),
-                "category": "aimd",
-                "msg": "aimd no reduction",
-                "fields": dict(s.aimd_state),
+                "category": "phase",
+                "msg": "pacer_rate",
+                "fields": {"protocol": "tcp", "pps": 10.0, "max_rate": 20.0, "reason": "aimd_dec"},
             })
 
-        stand.on_pressure = degrade_without_backoff
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifacts_dir = Path(tmpdir)
-            report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"], artifacts_dir=artifacts_dir)
-            self.assertEqual(report["verdict"], "fail")
-            self.assertEqual(report["exit_code"], 2)
-            entry = report["scenarios"]["calibration-cgnat-cap"]
-            self.assertEqual(entry["status"], "fail")
-            self.assertIn("AIMD", entry["reason"])
-            artifacts = entry["failure_artifacts"]
-            self.assertEqual(artifacts["net_status"]["profile"], "cgnat-cap")
-            self.assertTrue(artifacts["ui_dump"])
-            self.assertIn("sample log line", artifacts["logcat"])
-            self.assertTrue(artifacts["screenshot"]["valid"])
-            self.assertTrue(Path(artifacts["screenshot"]["path"]).is_file())
-        self.assertEqual(stand.profile_name, "off")
-        self.assertIn("reset", stand.actions)
+        stand.on_pressure = no_reduction
+        report = self.run_matrix(stand, scenarios=["pps-pacer"])
+        scenario = report["scenarios"]["pps-pacer"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("не снизил темп", scenario["reason"])
 
-    def test_cgnat_cap_fails_when_app_enters_permanent_pause(self):
-        for pause_stage in ("pressure", "recovery"):
-            with self.subTest(stage=pause_stage):
-                stand = CalibrationStand()
-                if pause_stage == "pressure":
-                    def pause_on_pressure(s, _opts):
-                        s._default_apply_pressure()
-                        s.work_status = "PAUSED"
+    def test_pps_pacer_fails_when_app_pauses_under_pressure(self):
+        stand = ThinProbeV2Stand()
 
-                    stand.on_pressure = pause_on_pressure
-                else:
-                    def pause_on_recovery(s):
-                        s._default_relax_pressure()
-                        s.work_status = "STOPPED"
-
-                    stand.on_relax = pause_on_recovery
-
-                report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
-                self.assertEqual(report["verdict"], "fail")
-                self.assertEqual(report["exit_code"], 2)
-                entry = report["scenarios"]["calibration-cgnat-cap"]
-                self.assertEqual(entry["status"], "fail")
-                self.assertIn("пауз", entry["reason"].lower())
-                self.assertEqual(entry["failure_artifacts"]["net_status"]["profile"], "cgnat-cap")
-                self.assertEqual(stand.profile_name, "off")
-                self.assertIn("reset", stand.actions)
-
-    def test_cgnat_cap_fails_on_crash(self):
-        stand = CalibrationStand()
-        stand.on_relax = lambda s: (
-            s._default_relax_pressure(),
-            s.logs.crashes.append(LogAnomaly("crash", "FATAL EXCEPTION", ["java.lang.IllegalStateException"])),
-        )
-        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
-        self.assertEqual(report["verdict"], "fail")
-        self.assertEqual(report["exit_code"], 2)
-        self.assertIn("crash", report["scenarios"]["calibration-cgnat-cap"]["reason"].lower())
-        self.assertEqual(stand.profile_name, "off")
-
-    def test_cgnat_cap_does_not_treat_additive_increase_aimd_row_as_degradation(self):
-        stand = CalibrationStand()
-
-        def increase_without_degradation(s, _opts):
-            s.tcp_health = "Healthy"
-            s.overall_health = "Healthy"
-            s.aimd_state = {
-                "effective_cap": 10,
-                "current_rate": 10,
-                "concurrency": 8,
-                "backoff_count": 0,
-                "state": "additive_increase",
-            }
+        def pause_on_pressure(s):
+            s.overall_health = "Degraded"
+            s.work_status = "PAUSED"
             s.entries.append({
                 "ts": str(len(s.entries)),
-                "category": "aimd",
-                "msg": "aimd additive_increase",
-                "fields": {"event": "additive_increase", "effective_cap": 10, "backoff_count": 0},
+                "category": "phase",
+                "msg": "pacer_rate",
+                "fields": {"protocol": "tcp", "pps": 5.0, "max_rate": 20.0, "reason": "aimd_dec"},
             })
 
-        stand.on_pressure = increase_without_degradation
-        report = self.run_matrix(stand, scenarios=["calibration-cgnat-cap"])
-        self.assertEqual(report["verdict"], "fail")
-        self.assertEqual(report["exit_code"], 2)
-        self.assertIn("деградац", report["scenarios"]["calibration-cgnat-cap"]["reason"].lower())
+        stand.on_pressure = pause_on_pressure
+        report = self.run_matrix(stand, scenarios=["pps-pacer"])
+        scenario = report["scenarios"]["pps-pacer"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("ушло в паузу", scenario["reason"])
 
-        # Но явные признаки backoff/reduction/multiplicative_decrease детектируются корректно.
-        self.assertFalse(
-            Matrix._extract_aimd_snapshot(
-                {"aimd": {"state": "recovery", "effective_cap": 12}},
-                {},
-                [{"category": "aimd", "fields": {"event": "additive_increase", "effective_cap": 12}}],
-            )["aimd_degraded"]
-        )
-        self.assertTrue(
-            Matrix._extract_aimd_snapshot(
-                {"aimd": {"state": "multiplicative_decrease", "effective_cap": 10}},
-                {},
-                [],
-            )["aimd_degraded"]
-        )
-        self.assertTrue(
-            Matrix._extract_aimd_snapshot(
-                {},
-                {},
-                [
-                    {"category": "aimd", "fields": {"event": "additive_increase", "effective_cap": 20}},
-                    {"category": "aimd", "fields": {"action": "adjust", "effective_cap": 10}},
-                ],
-            )["aimd_degraded"]
-        )
-        self.assertTrue(
-            Matrix._extract_aimd_snapshot(
-                {},
-                {},
-                [{"category": "aimd", "fields": {"backoff_count": 1}}],
-            )["aimd_degraded"]
-        )
+
+class FrameDiscardTests(_MatrixRunMixin, unittest.TestCase):
+    def test_frame_discard_happy_path_on_filtered_to_off(self):
+        stand = ThinProbeV2Stand()
+        report = self.run_matrix(stand, scenarios=["frame-discard"])
+        scenario = report["scenarios"]["frame-discard"]
+        self.assertEqual(scenario["status"], "pass", scenario)
+        self.assertEqual(len(scenario["metrics"]["frame_discards"]), 1)
+        self.assertEqual(scenario["metrics"]["leaked_commits"], 0)
+
+    def test_frame_discard_fails_when_commit_leaks_after_discard(self):
+        stand = ThinProbeV2Stand()
+
+        def leak_commit(s):
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "phase",
+                "msg": "frame_discard",
+                "fields": {"protocol": "tcp", "reason": "policy_changed", "dropped_count": 2, "returned_count": 2},
+            })
+            s.entries.append({
+                "ts": str(len(s.entries)),
+                "category": "phase",
+                "msg": "frame_commit",
+                "fields": {"protocol": "tcp", "committed_count": 1},
+            })
+
+        stand.on_off_after_soft = leak_commit
+        report = self.run_matrix(stand, scenarios=["frame-discard"])
+        scenario = report["scenarios"]["frame-discard"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("frame_commit после сброса рамки", scenario["reason"])
+
+
+class SyncOverheadTests(_MatrixRunMixin, unittest.TestCase):
+    def test_sync_overhead_happy_path(self):
+        stand = FakeStand()
+        stand.entries.extend([
+            {
+                "ts": "s1",
+                "category": "sync",
+                "msg": "sync_step",
+                "fields": {
+                    "step": "tasks", "mode": "normal", "trigger_reason": "recon_low_watermark",
+                    "http_status": 200, "accepted": 0, "deduplicated": 0, "rejected": 0,
+                    "node_tasks_count": 40, "outbox_count": 0,
+                },
+            },
+            {
+                "ts": "s2",
+                "category": "sync",
+                "msg": "sync_step",
+                "fields": {
+                    "step": "tasks", "mode": "census_only", "trigger_reason": "refresh_tasks",
+                    "http_status": 200, "accepted": 0, "deduplicated": 0, "rejected": 0,
+                    "node_tasks_count": 40, "outbox_count": 0,
+                },
+            },
+            {
+                "ts": "s3",
+                "category": "sync",
+                "msg": "sync_step",
+                "fields": {
+                    "step": "observations", "mode": "normal", "trigger_reason": "outbox_ready",
+                    "http_status": 200, "accepted": 5, "deduplicated": 0, "rejected": 0,
+                    "node_tasks_count": 35, "outbox_count": 0,
+                },
+            },
+        ])
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "pass", scenario)
+        self.assertEqual(scenario["metrics"]["census_only_steps"], 1)
+        self.assertEqual(scenario["metrics"]["off_census_polls"], 0)
+
+    def test_sync_overhead_fails_on_empty_outbox_observations_post(self):
+        stand = FakeStand()
+        stand.entries.append({
+            "ts": "s1",
+            "category": "sync",
+            "msg": "sync_step",
+            "fields": {
+                "step": "observations", "mode": "normal", "http_status": 200,
+                "accepted": 0, "deduplicated": 0, "rejected": 0, "outbox_count": 0,
+            },
+        })
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("пустые POST /nodes/v1/observations", scenario["reason"])
+
+    def test_sync_overhead_fails_when_census_only_wipes_recon_tasks(self):
+        stand = FakeStand()
+        stand.entries.extend([
+            {
+                "ts": "s1",
+                "category": "sync",
+                "msg": "sync_step",
+                "fields": {"step": "tasks", "mode": "normal", "node_tasks_count": 25, "outbox_count": 0},
+            },
+            {
+                "ts": "s2",
+                "category": "sync",
+                "msg": "sync_step",
+                "fields": {"step": "tasks", "mode": "census_only", "node_tasks_count": 0, "outbox_count": 0},
+            },
+        ])
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("обнулил запас recon-задач", scenario["reason"])
+
+
+    def test_sync_overhead_fails_when_no_sync_step_events(self):
+        stand = FakeStand()
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("отсутствуют события sync_step", scenario["reason"])
+
+    def test_sync_overhead_fails_on_census_only_polling_in_off_phase(self):
+        stand = FakeStand()
+        stand.entries.append({
+            "ts": "s1",
+            "category": "sync",
+            "msg": "sync_step",
+            "fields": {"step": "tasks", "mode": "normal", "node_tasks_count": 10, "outbox_count": 0},
+        })
+        orig_apply = stand.apply_profile
+
+        def emit_off_census_poll(profile, *, allow_ips, wifi, **kwargs):
+            orig_apply(profile, allow_ips=allow_ips, wifi=wifi, **kwargs)
+            if profile == "off" and wifi == "on" and len(stand.entries) > 2:
+                stand.entries.append({
+                    "ts": "s-off",
+                    "category": "sync",
+                    "msg": "sync_step",
+                    "fields": {
+                        "step": "tasks", "mode": "census_only",
+                        "trigger_reason": "periodic_census", "node_tasks_count": 10, "outbox_count": 0,
+                    },
+                })
+
+        stand.apply_profile = emit_off_census_poll
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("census_only поллинг в фазе OFF", scenario["reason"])
+
+
+class StoreV5MigrationTests(_MatrixRunMixin, unittest.TestCase):
+    def test_store_v5_migration_happy_path(self):
+        stand = FakeStand()
+        stand.entries.append({
+            "ts": "m1",
+            "category": "store",
+            "msg": "store_migration",
+            "fields": {
+                "from_version": "5",
+                "to_version": "6",
+                "preserved_outbox": 3,
+                "dropped_legacy_tables": ["wallet_state", "operator_profiles"],
+                "dropped_legacy_tables_count": 2,
+                "manual_anchors_reset": True,
+            },
+        })
+        report = self.run_matrix(stand, scenarios=["store-v5-migration"])
+        scenario = report["scenarios"]["store-v5-migration"]
+        self.assertEqual(scenario["status"], "pass", scenario)
+        self.assertEqual(scenario["metrics"]["schema_version"], "6")
+        self.assertEqual(scenario["metrics"]["store_migration"]["preserved_outbox"], 3)
+
+    def test_store_v5_migration_fails_when_legacy_table_remains(self):
+        stand = FakeStand()
+        stand.db_tables.append("wallet_state")
+        report = self.run_matrix(stand, scenarios=["store-v5-migration"])
+        scenario = report["scenarios"]["store-v5-migration"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("wallet_state", scenario["reason"])
+
+    def test_store_v5_migration_fails_when_v6_table_missing(self):
+        stand = FakeStand()
+        stand.db_tables.remove("node_tasks_meta")
+        report = self.run_matrix(stand, scenarios=["store-v5-migration"])
+        scenario = report["scenarios"]["store-v5-migration"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("node_tasks_meta", scenario["reason"])

@@ -25,6 +25,7 @@ COMMAND_NAVIGATE = "navigate"
 COMMAND_MOCK_STATE = "mock_state"
 COMMAND_RESET_STATE = "reset_state"
 COMMAND_DUMP_DIAGNOSTICS = "dump_diagnostics"
+COMMAND_SIMULATE_RUNTIME = "simulate_runtime"
 COMMAND_SET_CENTER_URL = "set_center_url"
 
 WIRE_COMMANDS = frozenset(
@@ -33,6 +34,7 @@ WIRE_COMMANDS = frozenset(
         COMMAND_MOCK_STATE,
         COMMAND_RESET_STATE,
         COMMAND_DUMP_DIAGNOSTICS,
+        COMMAND_SIMULATE_RUNTIME,
         COMMAND_SET_CENTER_URL,
     }
 )
@@ -41,17 +43,10 @@ NAVIGATE_TARGETS = frozenset(
     {
         "home",
         "main",
-        "check",
         "settings",
         "region",
-        "anchors",
         "diaglog",
-        "benchmark",
-        "calibration",
-        "calibration_advanced",
         "update",
-        "advanced",
-        "help",
         "battery_onboarding",
         "region_onboarding",
         "mandatory_update",
@@ -63,10 +58,37 @@ MOCK_PRESETS = frozenset(
         "clear",
         "none",
         "offline",
+        "degraded",
         "degraded_cellular",
         "vpn_active",
+        "care_pause",
         "center_sync_error",
+        "disabled_protocols",
     }
+)
+
+SIMULATE_RUNTIME_ACTIONS = frozenset(
+    {
+        "complete_onboarding",
+        "set_context",
+        "set_channel",
+        "set_power",
+    }
+)
+
+_SIMULATE_RUNTIME_EXTRA_KEYS = (
+    "region_iso",
+    "operator_mcc_mnc",
+    "operator_name",
+    "roaming",
+    "phase",
+    "work_status",
+    "cellular_available",
+    "vpn_active",
+    "network_conflict",
+    "is_charging",
+    "screen_active",
+    "policy_pause_reason",
 )
 
 _BROADCAST_COMPLETED = re.compile(r"Broadcast completed:\s*result=(-?\d+)")
@@ -115,6 +137,20 @@ def _normalize_preset(preset: str | None) -> str:
     return normalized
 
 
+def _normalize_simulate_action(action: str | None) -> str:
+    normalized = (action or "").strip().lower().replace("-", "_")
+    if normalized not in SIMULATE_RUNTIME_ACTIONS:
+        allowed = ", ".join(sorted(SIMULATE_RUNTIME_ACTIONS))
+        raise StandError(f"Неизвестный simulate_runtime action: {action!r}. Допустимые: {allowed}")
+    return normalized
+
+
+def _normalize_extra_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).strip()
+
+
 def _normalize_center_url(center_url: str | None) -> str:
     raw = (center_url or "").strip()
     if not raw:
@@ -139,6 +175,8 @@ def build_broadcast_command(
     error_message: str | None = None,
     output_path: str | None = None,
     center_url: str | None = None,
+    action: str | None = None,
+    runtime_extras: dict[str, Any] | None = None,
 ) -> list[str]:
     """Собирает argv для `adb shell am broadcast` с extras контракта debug-хуков."""
     wire_command = _normalize_command(command)
@@ -155,6 +193,17 @@ def build_broadcast_command(
         path = (output_path or "").strip()
         if path:
             extras.extend(["--es", "output_path", path])
+    elif wire_command == COMMAND_SIMULATE_RUNTIME:
+        extras.extend(["--es", "action", _normalize_simulate_action(action)])
+        if runtime_extras:
+            unknown = sorted(set(runtime_extras) - set(_SIMULATE_RUNTIME_EXTRA_KEYS))
+            if unknown:
+                raise StandError(
+                    f"Неизвестные extras для simulate_runtime: {', '.join(unknown)}"
+                )
+            for key in _SIMULATE_RUNTIME_EXTRA_KEYS:
+                if key in runtime_extras and runtime_extras[key] is not None:
+                    extras.extend(["--es", key, _normalize_extra_value(runtime_extras[key])])
     elif wire_command == COMMAND_SET_CENTER_URL:
         extras.extend(["--es", "center_url", _normalize_center_url(center_url)])
 
@@ -278,6 +327,14 @@ class DebugHooksClient:
 
     def reset_state(self) -> DebugHookResult:
         return self.run_command(COMMAND_RESET_STATE)
+
+    def simulate_runtime(self, action: str, **runtime_extras: Any) -> DebugHookResult:
+        filtered = {k: v for k, v in runtime_extras.items() if v is not None}
+        return self.run_command(
+            COMMAND_SIMULATE_RUNTIME,
+            action=action,
+            runtime_extras=filtered or None,
+        )
 
     def set_center_url(self, center_url: str | None) -> DebugHookResult:
         return self.run_command(COMMAND_SET_CENTER_URL, center_url=center_url)
