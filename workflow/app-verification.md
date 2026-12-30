@@ -245,7 +245,7 @@ python3 scripts/app-verify.py --json bs-matrix \
 | `pps-pacer` *(prerelease)* | Удержание PPS без `Wallet` (`pacer_rate` в `diag.log`, `max_rate <= 20`, отсутствие артефактов `wallet`), отсутствие ложного `Pass` на `fast_reject` в `yota-rst`, снижение темпа AIMD под давлением `cgnat-cap` без паузы `work_status` и восстановление до `Healthy`. |
 | `frame-discard` *(prerelease)* | Инвариант рамки `PendingCommitWindow` (`ADR-0010`) при снятии БС `filtered → off`: фиксация `frame_discard` с `reason=policy_changed` и отсутствие `frame_commit` после перехода в `OFF`. |
 | `sync-overhead` *(prerelease)* | Инкрементальная `node_tasks` + `census_only` и низкий оверхед на Центр: отсутствие `rejected`, `0` пустых `POST /nodes/v1/observations` при пустом `outbox`, сохранение `recon`-запаса при `census_only`, отсутствие `census_only` поллинга в фазе `OFF`. |
-| `store-v5-migration` *(prerelease)* | Проверка схемы `rumap.db` v6 (`store_meta`, `node_tasks`, `node_tasks_meta`, `observation_outbox`, `anchors_cache`), `schema_version=6`, отсутствие 6 удалённых legacy-таблиц v5 и валидность события `store_migration` в `diag.log`. |
+| `store-v5-migration` *(prerelease)* | Проверка схемы `rumap.db` v6 (`store_meta`, `node_tasks`, `node_tasks_meta`, `observation_outbox`, `anchors_cache`), `schema_version=6`, отсутствие 9 удалённых legacy-таблиц v5 (`legacyTablesToDropInV6`) и валидность события `store_migration` в `diag.log`. |
 
 ## Регламент Gate 2 (живая верификация 2-вкладочного `rumap-android` на `ssh home`)
 

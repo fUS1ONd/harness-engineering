@@ -328,7 +328,7 @@ class DebugHooksClientTests(unittest.TestCase):
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(runner.calls[0][:2], ["adb", "-s"])
 
-    def test_simulate_runtime_client_and_cli(self) -> None:
+    def test_simulate_runtime_client(self) -> None:
         runner = _FakeRunner(
             CommandResult(
                 returncode=0,
@@ -605,6 +605,48 @@ class DebugCliTests(unittest.TestCase):
             recorded = args_log.read_text(encoding="utf-8")
             self.assertIn("dev.json", recorded)
             self.assertIn("legacy.json", recorded)
+
+    def test_cli_debug_simulate_runtime_forwards_action_and_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            args_log = root / "adb_args.txt"
+            line = _broadcast_stdout(
+                {"ok": True, "command": "simulate_runtime", "detail": "set_context"}
+            ).replace("'", "'\\''")
+            adb = root / "adb"
+            adb.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_log}'\nprintf '%s' '{line}'\n",
+                encoding="utf-8",
+            )
+            adb.chmod(0o755)
+            out = io.StringIO()
+            err = io.StringIO()
+            rc = run_cli(
+                [
+                    "--adb-bin",
+                    str(adb),
+                    "--json",
+                    "debug",
+                    "simulate-runtime",
+                    "--action",
+                    "set_context",
+                    "--region-iso",
+                    "RU-MOW",
+                    "--roaming",
+                    "false",
+                ],
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["command"], "simulate_runtime")
+            recorded = args_log.read_text(encoding="utf-8")
+            self.assertIn("simulate_runtime", recorded)
+            self.assertIn("set_context", recorded)
+            self.assertIn("RU-MOW", recorded)
+            self.assertIn("roaming", recorded)
 
 
 if __name__ == "__main__":

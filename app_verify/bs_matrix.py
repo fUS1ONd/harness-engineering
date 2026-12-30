@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import ipaddress
 import json
 import math
 import os
@@ -140,6 +139,9 @@ STORE_V6_FORBIDDEN_LEGACY_TABLES = frozenset({
     "candidates_cache",
     "scan_state",
     "scan_contexts",
+    "lease_targets",
+    "lease_profiles",
+    "outbox_events",
 })
 AIMD_LOAD_KEYS = ("pps", "effective_cap", "current_rate", "rate", "pacing_rps", "concurrency", "max_rate")
 DEFAULT_CGNAT_PRESSURE = CgnatCapOptions(
@@ -163,14 +165,6 @@ class ScenarioSkipped(StandError):
 def require(condition: bool, reason: str) -> None:
     if not condition:
         raise StandError(reason)
-
-
-def is_domain_target(target: str) -> bool:
-    try:
-        ipaddress.ip_network(target.strip(), strict=False)
-        return False
-    except ValueError:
-        return True
 
 
 class PointsV2MockServer:
@@ -1821,6 +1815,10 @@ class Matrix:
                 if row.get("category") == "sync" and row.get("msg") == "sync_step"
             ]
             self.metrics["sync_steps_total"] = len(sync_rows)
+            require(
+                bool(sync_rows),
+                "Сценарий sync-overhead: в diag.log отсутствуют события sync_step",
+            )
 
             last_normal_tasks_count = 0
             empty_outbox_posts = 0
@@ -1874,12 +1872,34 @@ class Matrix:
                 row for row in fresh_off_sync
                 if str((row.get("fields") or {}).get("mode") or "").strip().lower() == "census_only"
             ]
+            off_empty_observations = [
+                row for row in fresh_off_sync
+                if str((row.get("fields") or {}).get("step") or "").strip().lower() == "observations"
+                and int((row.get("fields") or {}).get("accepted") or 0) == 0
+                and int((row.get("fields") or {}).get("deduplicated") or 0) == 0
+                and int((row.get("fields") or {}).get("outbox_count") or 0) == 0
+            ]
+            off_unexpected_tasks = [
+                row for row in fresh_off_sync
+                if str((row.get("fields") or {}).get("step") or "").strip().lower() == "tasks"
+                and str((row.get("fields") or {}).get("trigger_reason") or "").strip().lower() != "off_heartbeat"
+            ]
             require(
                 not off_census_polls,
                 f"Сценарий sync-overhead: обнаружен census_only поллинг в фазе OFF ({len(off_census_polls)})",
             )
+            require(
+                not off_empty_observations,
+                f"Сценарий sync-overhead: обнаружен пустой POST /nodes/v1/observations в фазе OFF ({len(off_empty_observations)})",
+            )
+            require(
+                not off_unexpected_tasks,
+                f"Сценарий sync-overhead: обнаружен лишний запрос /nodes/v1/tasks в фазе OFF ({len(off_unexpected_tasks)})",
+            )
             self.metrics["census_only_steps"] = census_only_steps
             self.metrics["off_census_polls"] = len(off_census_polls)
+            self.metrics["off_empty_observations"] = len(off_empty_observations)
+            self.metrics["off_unexpected_tasks"] = len(off_unexpected_tasks)
 
             step_label = "stability"
             stability = self.collect_stability()

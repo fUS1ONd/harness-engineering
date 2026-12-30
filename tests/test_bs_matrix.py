@@ -27,7 +27,7 @@ from app_verify.bs_matrix import (
 )
 from app_verify.cli import run_cli
 from app_verify.core import LogAnomaly, LogReport, StandError, StandStatus
-from app_verify.net_emulation import DEFAULT_SNI_POLICY, CgnatCapOptions, NetStatus, TspuSimStatus
+from app_verify.net_emulation import DEFAULT_SNI_POLICY, NetStatus, TspuSimStatus
 from app_verify.remnawave import TemporarySubscription, _config as remnawave_config
 from app_verify.vpn_clients import HappSigillError, VpnClientStatus
 
@@ -364,7 +364,7 @@ class FakeStand:
         return {"deleted": True}
 
 
-class MatrixRunTests(unittest.TestCase):
+class _MatrixRunMixin:
     def run_matrix(self, stand, *, doze_guard=0.0, nudge_interval=0.0, **options):
         with ExitStack() as stack:
             for name, value in {
@@ -381,6 +381,9 @@ class MatrixRunTests(unittest.TestCase):
                 stack.enter_context(patch(f"app_verify.bs_matrix.{name}", value))
             stack.enter_context(patch.dict(os.environ, {"APP_VERIFY_VPN_SUBSCRIPTION_URL": ""}))
             return run_bs_matrix(stand, apk=Path(__file__), phase_timeout=0.01, **options)
+
+
+class MatrixRunTests(_MatrixRunMixin, unittest.TestCase):
 
     def test_full_matrix_observes_transitions_real_actions_and_x86_happ_skip(self):
         stand = FakeStand()
@@ -1553,7 +1556,7 @@ class ThinProbeV2Stand(ProfileMatrixStand):
                 })
 
 
-class TwoTabUiTests(MatrixRunTests):
+class TwoTabUiTests(_MatrixRunMixin, unittest.TestCase):
     def test_two_tab_ui_happy_path_checks_tabs_dialogs_and_mock_presets(self):
         stand = FakeStand()
         report = self.run_matrix(stand, scenarios=["two-tab-ui"])
@@ -1580,7 +1583,7 @@ class TwoTabUiTests(MatrixRunTests):
                 self.assertEqual(stand.mock_preset, "clear")
 
 
-class PpsPacerTests(MatrixRunTests):
+class PpsPacerTests(_MatrixRunMixin, unittest.TestCase):
     def test_pps_pacer_happy_path_verifies_no_wallet_aimd_decrease_and_recovery(self):
         stand = ThinProbeV2Stand()
         report = self.run_matrix(stand, scenarios=["pps-pacer"])
@@ -1668,7 +1671,7 @@ class PpsPacerTests(MatrixRunTests):
         self.assertIn("ушло в паузу", scenario["reason"])
 
 
-class FrameDiscardTests(MatrixRunTests):
+class FrameDiscardTests(_MatrixRunMixin, unittest.TestCase):
     def test_frame_discard_happy_path_on_filtered_to_off(self):
         stand = ThinProbeV2Stand()
         report = self.run_matrix(stand, scenarios=["frame-discard"])
@@ -1701,7 +1704,7 @@ class FrameDiscardTests(MatrixRunTests):
         self.assertIn("frame_commit после сброса рамки", scenario["reason"])
 
 
-class SyncOverheadTests(MatrixRunTests):
+class SyncOverheadTests(_MatrixRunMixin, unittest.TestCase):
     def test_sync_overhead_happy_path(self):
         stand = FakeStand()
         stand.entries.extend([
@@ -1780,7 +1783,44 @@ class SyncOverheadTests(MatrixRunTests):
         self.assertIn("обнулил запас recon-задач", scenario["reason"])
 
 
-class StoreV5MigrationTests(MatrixRunTests):
+    def test_sync_overhead_fails_when_no_sync_step_events(self):
+        stand = FakeStand()
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("отсутствуют события sync_step", scenario["reason"])
+
+    def test_sync_overhead_fails_on_census_only_polling_in_off_phase(self):
+        stand = FakeStand()
+        stand.entries.append({
+            "ts": "s1",
+            "category": "sync",
+            "msg": "sync_step",
+            "fields": {"step": "tasks", "mode": "normal", "node_tasks_count": 10, "outbox_count": 0},
+        })
+        orig_apply = stand.apply_profile
+
+        def emit_off_census_poll(profile, *, allow_ips, wifi, **kwargs):
+            orig_apply(profile, allow_ips=allow_ips, wifi=wifi, **kwargs)
+            if profile == "off" and wifi == "on" and len(stand.entries) > 2:
+                stand.entries.append({
+                    "ts": "s-off",
+                    "category": "sync",
+                    "msg": "sync_step",
+                    "fields": {
+                        "step": "tasks", "mode": "census_only",
+                        "trigger_reason": "periodic_census", "node_tasks_count": 10, "outbox_count": 0,
+                    },
+                })
+
+        stand.apply_profile = emit_off_census_poll
+        report = self.run_matrix(stand, scenarios=["sync-overhead"])
+        scenario = report["scenarios"]["sync-overhead"]
+        self.assertEqual(scenario["status"], "fail")
+        self.assertIn("census_only поллинг в фазе OFF", scenario["reason"])
+
+
+class StoreV5MigrationTests(_MatrixRunMixin, unittest.TestCase):
     def test_store_v5_migration_happy_path(self):
         stand = FakeStand()
         stand.entries.append({
